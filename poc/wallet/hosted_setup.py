@@ -148,10 +148,20 @@ class HostedSetup:
                     self.errors[folder.name] = "Connection interrupted. Your saved setup will retry while unlocked."
 
     def _configuration_args(self):
-        return [self.bundle, "--operator-key", self.key, *(["--development-http"] if self.development else [])]
+        return [self.bundle, "--operator-key", self.key,
+                *(["--network", "testnet"] if self.wallet.network == "testnet" else []),
+                *(["--development-http"] if self.development else [])]
 
-    def _attach(self, folder, name):
+    def _attach(self, folder, name, expected_policy=None):
         info = json.loads(self.native("setup-info", folder))
+        policy = (info.get("threshold"), info.get("member_count"))
+        if policy not in ((2, 3), (2, 4), (3, 4)) or (expected_policy and policy != expected_policy):
+            raise ValueError("Native setup policy differs from the requested vault")
+        if info.get("network") != self.wallet.network:
+            raise ValueError("Hosted vault belongs to another network")
+        if self.wallet.network == "testnet" and (type(info.get("birth_height")) is not int
+                                                 or info["birth_height"] < 4_465_026):
+            raise ValueError("Hosted Testnet vault has no valid birth height")
         vault = info["vault"]
         target = self.wallet.data / "vaults" / vault
         if target.exists() and target != folder:
@@ -159,9 +169,12 @@ class HostedSetup:
         membership = folder / "membership.json"
         value = {"vault": vault, "slot": info["own_slot"], "name": name,
                  "profile": self.wallet.require_profile()["id"], "members": info["member_count"],
-                 "threshold": 2, "transport": "hosted"}
+                 "threshold": info["threshold"], "transport": "hosted", "network": self.wallet.network}
+        if self.wallet.network == "testnet":
+            value["birth_height"] = info["birth_height"]
         if membership.exists():
-            if json.loads(membership.read_text()) != value:
+            saved = json.loads(membership.read_text())
+            if {**saved, "network": saved.get("network", "regtest")} != value:
                 raise ValueError("Saved hosted membership differs from native setup")
         else:
             self._write(membership, json.dumps(value).encode())
@@ -179,6 +192,8 @@ class HostedSetup:
         root = self.wallet.data / "vaults"
         root.mkdir(mode=0o700, exist_ok=True)
         metadata = {"profile": self.wallet.require_profile()["id"], "name": name, "action": action, "binding": binding}
+        if self.wallet.network == "testnet":
+            metadata["network"] = "testnet"
         for folder in sorted(root.iterdir()):
             path = folder / "pending.json"
             if path.is_file() and json.loads(path.read_text()) == metadata:
@@ -194,7 +209,7 @@ class HostedSetup:
         return folder
 
     def create(self, policy, name):
-        if policy not in ("2-of-3", "2-of-4") or not isinstance(name, str) or not 1 <= len(name.strip().encode()) <= 80:
+        if policy not in ("2-of-3", "2-of-4", "3-of-4") or not isinstance(name, str) or not 1 <= len(name.strip().encode()) <= 80:
             raise ValueError("Choose a supported policy and a vault name")
         if not self.issuer and (not self.enrollment or not self.enrollment.is_file()):
             raise ValueError("A scoped enrollment grant or configured issuer is required")
@@ -203,7 +218,7 @@ class HostedSetup:
             self.native("identity", folder, 1)
         if (folder / "secrets" / "hosted-context.sealed").is_file():
             self.native("setup-step", folder)
-            return self._attach(folder, name.strip())
+            return self._attach(folder, name.strip(), tuple(map(int, policy.split("-of-"))))
         grant = self.enrollment
         if self.issuer:
             identity = json.loads(self.native("identity-public", folder))
@@ -217,11 +232,15 @@ class HostedSetup:
                 self.native("setup-step", folder)
             else:
                 self.native("setup-create", folder, self.bundle, "@private", policy,
-                            "--operator-key", self.key, *(["--development-http"] if self.development else []), private=raw)
+                            "--operator-key", self.key,
+                            *(["--network", "testnet"] if self.wallet.network == "testnet" else []),
+                            *(["--development-http"] if self.development else []), private=raw)
         else:
             self.native("setup-create", folder, self.bundle, grant, policy,
-                        "--operator-key", self.key, *(["--development-http"] if self.development else []))
-        return self._attach(folder, name.strip())
+                        "--operator-key", self.key,
+                        *(["--network", "testnet"] if self.wallet.network == "testnet" else []),
+                        *(["--development-http"] if self.development else []))
+        return self._attach(folder, name.strip(), tuple(map(int, policy.split("-of-"))))
 
     def join(self, invite):
         if not isinstance(invite, str) or not invite.startswith("loki-hosted-v1:") or len(invite) > 8192:
@@ -272,8 +291,9 @@ class HostedSetup:
         confirmations = [{"slot": slot, "confirmed": all_agreed or (slot == local["slot"] and bool(native.get("agreed_fingerprint"))),
                           "matches": True} for slot in range(1, local["members"] + 1)]
         result = {"phase": ui_phase, "setup_phase": phase, "handoff": native.get("handoff", "pending"),
-                  "transport": "hosted", "network": "regtest", "name": local["name"], "vault": vault,
-                  "slot": local["slot"], "threshold": 2, "total_members": local["members"],
+                  "transport": "hosted", "network": local.get("network", "regtest"),
+                  "birth_height": local.get("birth_height"), "name": local["name"], "vault": vault,
+                  "slot": local["slot"], "threshold": local["threshold"], "total_members": local["members"],
                   "members": len(native.get("joined_slots", [])), "missing_slots": native.get("missing_slots", []),
                   "fingerprint": info.get("fingerprint"), "confirmations": confirmations, "profile": self.wallet.profile_data,
                   "error": self.errors.get(vault), "account_linked": False, "invites": [],

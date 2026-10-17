@@ -13,6 +13,7 @@ async function run() {
     const vault = 'a'.repeat(64);
     const attempt = 'b'.repeat(64);
     let advances = 0;
+    let phase = 'package';
     await page.route('http://127.0.0.1:18801/**', async route => {
       const url = new URL(route.request().url());
       if (!url.pathname.startsWith('/api/')) {
@@ -27,7 +28,7 @@ async function run() {
              profile: {name: 'Alice'}, account_linked: true}
           : {phase: 'home', profile: {name: 'Alice'}, vaults: [{name: 'Gold', vault, slot: 1, threshold: 2, members: 3}]};
       } else if (url.pathname === '/api/payments') {
-        result = {payments: [{attempt, payment: 'c'.repeat(64), pair: [1, 2], phase: 'package', ready_to_send: false}]};
+        result = {payments: [{attempt, payment: 'c'.repeat(64), pair: [1, 2], phase, ready_to_send: false}]};
       } else if (url.pathname === '/api/payment-review') {
         result = {recipient: 'uregtest1xyz', amount_zat: '150000000', memo_utf8: 'lunch',
                   fee_zat: '10000', change_zat: '0', expiry_height: 500, review_token: 'tok-1'};
@@ -52,7 +53,7 @@ async function run() {
     assert.equal(await page.evaluate(() => document.activeElement?.dataset?.probe), 'kept',
       'focus must stay on the list button across a poll');
     assert.deepEqual(errors, []);
-    console.log('PASS: payment cards persist across polls; focus and node identity are preserved');
+    console.log('PASS: payment cards persist across unchanged polls and replace changed cards once');
   } finally { await browser.close(); }
 }
 

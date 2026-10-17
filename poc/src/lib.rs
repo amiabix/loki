@@ -20,6 +20,7 @@ mod coordinator;
 pub mod distributed_setup;
 pub mod intent;
 pub mod member_state;
+pub mod network;
 #[cfg(test)]
 mod nonce_binding;
 pub mod payment_manifest;
@@ -36,6 +37,7 @@ pub mod signing_session;
 pub mod state;
 pub mod vault;
 pub mod verify;
+pub mod wallet_store;
 pub mod witness;
 pub mod zip2005;
 

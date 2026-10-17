@@ -28,20 +28,17 @@ async function run() {
     // Create comes before the relay diagnostics in document order.
     const order = await page.evaluate(() => {
       const create = document.querySelector('#create');
-      const relay = document.querySelector('#relay-disclosure');
+      const relay = document.querySelector('#home-relays');
       return !!(create.compareDocumentPosition(relay) & Node.DOCUMENT_POSITION_FOLLOWING);
     });
     assert.equal(order, true, 'Create must appear before relay diagnostics');
 
-    // The fake one-option policy selector is gone; members=3 still sent.
-    assert.equal(await page.locator('#create select[name="members"]').count(), 0, 'policy selector must be removed');
-    assert.equal(await page.locator('#create input[name="members"]').getAttribute('value'), '3');
+    // The policy choice is a real 3-option selector (2-of-3, 2-of-4, 3-of-4).
+    assert.equal(await page.locator('#create select[name="policy"] option').count(), 3, 'three real policy options');
 
-    // Relay + restore are collapsed disclosures, not prominent cards.
-    for (const id of ['#relay-disclosure', '#restore-disclosure']) {
-      assert.equal(await page.locator(id).evaluate(e => e.tagName.toLowerCase()), 'details', `${id} is a details`);
-      assert.equal(await page.locator(id).evaluate(e => e.open), false, `${id} starts collapsed`);
-    }
+    // Restore is a collapsed disclosure; relays is a secondary section below create.
+    assert.equal(await page.locator('#restore-disclosure').evaluate(e => e.tagName.toLowerCase()), 'details', 'restore is a details');
+    assert.equal(await page.locator('#restore-disclosure').evaluate(e => e.open), false, 'restore starts collapsed');
 
     // Create is primary; Join is secondary.
     assert.equal(await page.locator('#create button').evaluate(b => b.classList.contains('secondary')), false);
@@ -49,7 +46,7 @@ async function run() {
 
     // Empty state copy.
     assert.match(await page.locator('#vault-list').textContent(), /No vaults on this device/);
-    console.log('PASS: home leads with create/join; relay+restore collapsed; no fake policy selector');
+    console.log('PASS: home leads with create/join; restore collapsed; real multi-policy selector');
   } finally { await browser.close(); }
 }
 

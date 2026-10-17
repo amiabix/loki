@@ -35,9 +35,9 @@ async function run() {
     // Opening it reveals the prose.
     await joinAside.locator('summary').click();
     assert.equal(await joinBody.isVisible(), true, 'expanding shows the prose');
-    // A short instruction we did NOT collapse stays plainly visible.
-    assert.equal(await page.getByText('2 of 3 members must approve a payment.').isVisible(), true,
-      'short instructions must not be collapsed');
+    // A control we did NOT collapse (the create form) stays plainly visible.
+    assert.equal(await page.getByText('Members needed to approve').isVisible(), true,
+      'the create form must not be collapsed');
     console.log('PASS: educational asides collapse by default; instructions stay visible');
   } finally { await browser.close(); }
 }
