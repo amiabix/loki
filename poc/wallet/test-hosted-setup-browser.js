@@ -43,6 +43,8 @@ async function run() {
       assert.equal(await page.locator('#connect-account').isVisible(), false);
       phase = 'active';
       await page.waitForFunction(() => !document.getElementById('active').hidden);
+      assert.equal(await page.locator('#new-payment-open').isVisible(), true);
+      await page.locator('#new-payment-open').click();
       assert.equal(await page.locator('#payment-draft').isVisible(), true);
       assert.equal(await page.locator('#payment-signers option').count(), threshold === 3 ? 4 : count === 4 ? 6 : 3);
       assert.equal(await page.locator('#payment-signers').inputValue(), threshold === 3 ? 'ABC' : 'AB');
@@ -86,6 +88,7 @@ async function run() {
     peerCount = 3;
     await operator.locator('#relay-check').click();
     await operator.waitForFunction(() => document.getElementById('relay-state').textContent.includes('All peer configs are present'));
+    await operator.locator('#new-payment-open').click();
     assert.equal(await operator.locator('#payment-draft').isVisible(), true);
     await operator.close();
     const dashboard = await browser.newPage();

@@ -53,11 +53,9 @@ async function run() {
       return d && !d.open;
     });
     assert.equal(stagesCollapsed, true, 'IDs and protocol stages collapsed in the overview');
-    // Pending work precedes the new-payment form.
-    assert.equal(await page.evaluate(() => {
-      const list = document.querySelector('#payment-list'), form = document.querySelector('#payment-draft');
-      return !!(list.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING);
-    }), true, 'payment list precedes the new-payment form');
+    // The New payment form is collapsed until chosen (overview stays calm).
+    assert.equal(await page.locator('#payment-draft').isVisible(), false, 'new-payment form hidden until chosen');
+    assert.equal(await page.locator('#new-payment-open').isVisible(), true, 'New payment action is visible');
 
     // Open the focused review: overview is replaced.
     await page.getByRole('button', {name: 'Review payment'}).click();

@@ -46,6 +46,8 @@ function selectVault(vault) {
   $('download-final').hidden = true;
   $('draft-result').hidden = true;
   $('payment-draft').reset();
+  $('payment-draft').hidden = true;
+  $('new-payment-open').hidden = false;
   $('amount-zat').textContent = 'Up to 8 decimal places.';
   $('payment-list').replaceChildren();
   $('payment-updates').hidden = true;
@@ -708,7 +710,7 @@ const steps = {
   locked: ['', 'Unlock your profile'],
   home: ['', 'Your vaults'],
   waiting_for_members: ['Setup · step 2 of 6', 'Waiting for the other members'],
-  compare_roster: ['Setup · step 3 of 6', 'Compare the roster fingerprint'],
+  compare_roster: ['Setup · step 3 of 6', 'Call the other members and compare this code'],
   creating_keys: ['Setup · step 4 of 6', 'Creating the group keys'],
   back_up: ['Setup · step 5 of 6', 'Write down your recovery words'],
   waiting_for_backups: ['Setup · step 5 of 6', 'Waiting for the other members to check their cards'],
@@ -884,7 +886,9 @@ async function refresh() {
         $('payment-unavailable').hidden = paymentAvailable;
         $('show-address').hidden = !paymentAvailable;
         if (!paymentAvailable) $('address').textContent = 'Receive address is available after payment activation.';
-        $('payment-draft').hidden = !paymentAvailable;
+        /* the New payment form opens only when its action is chosen */
+        $('new-payment-open').hidden = !paymentAvailable;
+        if (!paymentAvailable) $('payment-draft').hidden = true;
         $('refresh-payments').hidden = !paymentAvailable;
         $('payment-list').hidden = !paymentAvailable;
         const relayPhase = state.relay_setup?.phase;
@@ -1142,6 +1146,11 @@ $('review-approve').addEventListener('click', async () => {
   } catch (error) { message(error.message, true); button.disabled = false; }
 });
 /* Home offers Create and Join as two entry choices; only the chosen form opens. */
+$('new-payment-open').addEventListener('click', () => {
+  $('payment-draft').hidden = false;
+  $('new-payment-open').hidden = true;
+  $('payment-draft').elements.recipient.focus();
+});
 $('choose-create').addEventListener('click', () => {
   $('create').hidden = false; $('join').hidden = true;
   $('create').querySelector('input, select')?.focus();
