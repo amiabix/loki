@@ -44,7 +44,7 @@ async function run() {
       return route.fulfill({json: result, status: result.error ? 400 : 200});
     });
     await page.goto('http://127.0.0.1:18801/#test-token');
-    await page.getByText('Join with an invite instead').click();
+    await page.locator('#choose-join').click();
     assert.equal(await page.locator('#join textarea').isVisible(), true);
     await page.locator('.vault-row').filter({hasText: 'Gold'}).click();
     await page.locator('#active').waitFor({state: 'visible'});

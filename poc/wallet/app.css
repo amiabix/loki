@@ -194,13 +194,15 @@ body { margin: 0; }
 
 /* the focused review view: the exact transaction, nothing competing */
 #review-back { margin: 0 0 14px; }
-.review-head { margin: 0 0 10px; font-family: var(--serif); font-weight: 400; font-size: clamp(22px, 3vw, 28px); color: var(--text); }
+.review-head { margin: 0 0 10px; font-family: Geist, sans-serif; font-weight: 600; font-size: clamp(20px, 2.6vw, 26px); color: var(--text); }
 #review-view .pay-amount { font-size: clamp(30px, 6vw, 40px); margin: 4px 0 10px; }
 #review-view .pay-field { font-size: 14.5px; }
 
-/* Create is the one primary action on home, set apart from the vault list */
-.home-create { margin-top: 22px; padding-top: 20px; border-top: 1px solid var(--line-soft); }
-#join-disclosure { margin-top: 16px; }
+/* Home: Create and Join sit beside each other; only the chosen form opens */
+.entry-choices { display: flex; gap: 12px; margin-top: 22px; padding-top: 20px; border-top: 1px solid var(--line-soft); }
+.entry-choices button { margin: 0; flex: 1 1 0; justify-content: center; }
+.entry-form { margin-top: 18px; }
+@media (max-width: 520px) { .entry-choices { flex-direction: column; } }
 
 /* A single soft wash behind the content for depth — the scanlines and the
    eight-hairline corner frame were the loudest part of the HUD skin and are
@@ -243,10 +245,10 @@ main > .row {
 
 main > .row h1 {
   margin: 0;
-  font-family: var(--serif);
-  font-weight: 400;
-  font-size: clamp(28px, 3.4vw, 40px);
-  line-height: 1.08;
+  font-family: Geist, sans-serif;
+  font-weight: 600;
+  font-size: clamp(24px, 3vw, 32px);
+  line-height: 1.12;
 }
 
 /* ── header ───────────────────────────────────────────────────────────────── */
@@ -311,8 +313,8 @@ header:not(:has(.band)) span {
 
 .who h1 {
   margin: 0;
-  font-family: var(--serif);
-  font-weight: 400;
+  font-family: Geist, sans-serif;
+  font-weight: 600;
   font-size: 17px;
   letter-spacing: 0;
   overflow-wrap: anywhere;
@@ -346,12 +348,12 @@ header:not(:has(.band)) span {
 }
 
 .step-title {
-  margin: 0 auto 24px;
+  margin: 0 auto 22px;
   max-width: var(--card);
-  font-family: var(--serif);
-  font-weight: 400;
-  font-size: clamp(28px, 3.4vw, 40px);
-  line-height: 1.08;
+  font-family: Geist, sans-serif;
+  font-weight: 600;
+  font-size: clamp(24px, 3vw, 32px);
+  line-height: 1.12;
   letter-spacing: -.01em;
   font-variant-numeric: lining-nums tabular-nums;
 }
@@ -370,10 +372,10 @@ header:not(:has(.band)) span {
 
 main h1 {
   margin: 0 0 6px;
-  font-family: var(--serif);
-  font-weight: 400;
-  font-size: clamp(26px, 3vw, 34px);
-  line-height: 1.1;
+  font-family: Geist, sans-serif;
+  font-weight: 600;
+  font-size: clamp(24px, 3vw, 32px);
+  line-height: 1.12;
   letter-spacing: -.01em;
 }
 
@@ -418,33 +420,18 @@ main h1 {
 /* a still card with a quiet shadow — no entrance animation */
 .card:not([hidden]) { box-shadow: var(--shadow-card); }
 
+/* headings earn their weight from type and spacing, not accent bars or rules */
 .card h2, .card h3 {
-  display: flex;
-  align-items: center;
-  gap: 10px;
   margin: 0 0 14px;
-  font-size: 15px;
+  font-size: 17px;
   font-weight: 600;
-  letter-spacing: .005em;
+  letter-spacing: -.005em;
   color: var(--text);
 }
 /* a second section heading in the same card needs air above it */
-.card h2 ~ h2, .card h2 ~ h3 { margin-top: 32px; }
-.card h2::before, .card h3::before {
-  content: "";
-  width: 3px;
-  height: 11px;
-  flex: none;
-  background: var(--accent);
-}
-.card h2::after, .card h3::after {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: linear-gradient(90deg, var(--line), transparent);
-}
+.card h2 ~ h2, .card h2 ~ h3 { margin-top: 34px; }
 
-.card p { margin: 0 0 4px; font-size: 13px; line-height: 1.65; color: var(--dim); max-width: 68ch; }
+.card p { margin: 0 0 6px; font-size: 15px; line-height: 1.6; color: var(--dim); max-width: 68ch; }
 
 /* the optional account link is a <details> card: its summary is the heading */
 details.card > summary {
@@ -476,7 +463,7 @@ details.card[open] > summary::before { transform: rotate(135deg); }
 label {
   display: block;
   margin: 18px 0 7px;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: normal;
   color: var(--dim);
@@ -486,9 +473,9 @@ label small, small {
   display: block;
   margin-top: 6px;
   font-family: Geist, sans-serif;
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 400;
-  letter-spacing: .02em;
+  letter-spacing: .01em;
   text-transform: none;
   color: var(--faint);
 }

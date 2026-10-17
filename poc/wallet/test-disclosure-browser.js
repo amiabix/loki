@@ -25,20 +25,22 @@ async function run() {
     });
     await page.goto('http://127.0.0.1:18801/#test-token');
     await page.locator('#home').waitFor({state: 'visible'});
-    // The "Join a vault" explanation is collapsed behind a disclosure by default.
-    // (The details sits in the card section, a sibling of #join, so locate it by content.)
-    const joinAside = page.locator('details.aside').filter({hasText: 'Paste the invite'});
-    assert.equal(await joinAside.count(), 1, 'join explanation must be wrapped in details.aside');
-    const joinBody = joinAside.locator('p').first();
-    assert.equal(await joinBody.isVisible(), false, 'educational prose must be hidden until expanded');
-    assert.equal(await joinAside.locator('summary').isVisible(), true, 'the disclosure summary is visible');
-    // Opening it reveals the prose.
-    await joinAside.locator('summary').click();
-    assert.equal(await joinBody.isVisible(), true, 'expanding shows the prose');
-    // A control we did NOT collapse (the create form) stays plainly visible.
-    assert.equal(await page.getByText('Members needed to approve').isVisible(), true,
-      'the create form must not be collapsed');
-    console.log('PASS: educational asides collapse by default; instructions stay visible');
+    // Restore is a quiet collapsed disclosure, its body hidden until opened.
+    const restore = page.locator('#restore-disclosure');
+    const restoreBody = restore.locator('p').first();
+    assert.equal(await restoreBody.isVisible(), false, 'restore prose hidden until expanded');
+    assert.equal(await restore.locator('summary').isVisible(), true, 'restore summary visible');
+    await restore.locator('summary').click();
+    assert.equal(await restoreBody.isVisible(), true, 'expanding shows the restore prose');
+    // The Create/Join entry choices are not collapsed — they are the way in.
+    assert.equal(await page.locator('#choose-create').isVisible(), true, 'Create choice is visible');
+    assert.equal(await page.locator('#choose-join').isVisible(), true, 'Join choice is visible');
+    // Only the chosen form opens.
+    assert.equal(await page.locator('#create').isVisible(), false, 'create form closed until chosen');
+    await page.locator('#choose-create').click();
+    assert.equal(await page.locator('#create').isVisible(), true, 'choosing Create opens its form');
+    assert.equal(await page.locator('#join').isVisible(), false, 'the other form stays closed');
+    console.log('PASS: restore stays a quiet disclosure; create/join are side-by-side entry choices');
   } finally { await browser.close(); }
 }
 

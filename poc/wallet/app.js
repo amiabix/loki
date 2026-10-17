@@ -1141,6 +1141,15 @@ $('review-approve').addEventListener('click', async () => {
     closeReview();
   } catch (error) { message(error.message, true); button.disabled = false; }
 });
+/* Home offers Create and Join as two entry choices; only the chosen form opens. */
+$('choose-create').addEventListener('click', () => {
+  $('create').hidden = false; $('join').hidden = true;
+  $('create').querySelector('input, select')?.focus();
+});
+$('choose-join').addEventListener('click', () => {
+  $('join').hidden = false; $('create').hidden = true;
+  $('join').querySelector('textarea')?.focus();
+});
 $('back').addEventListener('click', () => { selectVault(null); refresh(); });
 $('lock').addEventListener('click', async () => {
   try { await api('lock', {}); selectVault(null); await refresh(); }
