@@ -32,6 +32,7 @@ pub mod rpc;
 pub mod scan;
 pub mod scanstate;
 pub mod seal_kdf;
+pub mod signer;
 pub mod setup_transport;
 pub mod setup_ceremony;
 pub mod signing_session;
