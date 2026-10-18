@@ -6,6 +6,7 @@ if [[ $# != 1 || $1 != /* || -e $1 ]]; then
   exit 2
 fi
 root=$1
+listen_base=${LOKI_LISTEN_BASE:-39100}
 deploy=$(cd "$(dirname "$0")" && pwd -P)
 workspace=$(cd "$deploy/.." && pwd -P)
 if [[ $(cd "$(dirname "$root")" && pwd -P) != "$(dirname "$root")" ]]; then
@@ -16,7 +17,13 @@ fi
 cargo build --release --locked --manifest-path "$workspace/Cargo.toml" \
   -p loki-relay-server -p loki-setup-admission
 bin="$workspace/target/release"
-"$bin/loki-owned-test-inputs" init "$root" "$bin/loki-relay-server"
+if [[ -n ${LOKI_PUBLIC_HOST:-} ]]; then
+  "$bin/loki-owned-test-inputs" init "$root" "$bin/loki-relay-server" \
+    "$listen_base" "$LOKI_PUBLIC_HOST" "${LOKI_HTTPS_BASE:-39400}"
+else
+  [[ $listen_base == 39100 ]] || { echo 'custom listen base requires LOKI_PUBLIC_HOST' >&2; exit 2; }
+  "$bin/loki-owned-test-inputs" init "$root" "$bin/loki-relay-server"
+fi
 
 # The member app invokes this private issuer with its device key and bundle.
 printf -v quoted_bin '%q' "$bin/loki-owned-test-inputs"
@@ -32,15 +39,16 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
-python3 - "$root" "$bin" > "$root/pids" <<'PY'
+python3 - "$root" "$bin" "$listen_base" > "$root/pids" <<'PY'
 import subprocess
 import sys
 from pathlib import Path
 
-root, binaries = map(Path, sys.argv[1:])
+root, binaries = map(Path, sys.argv[1:3])
+base = int(sys.argv[3])
 commands = [
     ([str(binaries / 'loki-relay-server'), 'serve', '--root', str(root / f'relay-{slot}'),
-      '--listen', f'127.0.0.1:{39100 + slot}'], root / f'relay-{slot}.log')
+      '--listen', f'127.0.0.1:{base + slot}'], root / f'relay-{slot}.log')
     for slot in (1, 2, 3)
 ]
 commands.append(([
@@ -51,7 +59,7 @@ commands.append(([
     '--issuer-key-file', str(root / 'inputs/issuer-public-key'),
     *[part for slot in (1, 2, 3) for part in
       (f'--relay-{slot}-provision-file', str(root / f'inputs/relay-{slot}-provision'))],
-    '--listen', '127.0.0.1:39104', '--development',
+    '--listen', f'127.0.0.1:{base + 4}', '--development',
 ], root / 'admission.log'))
 for command, log in commands:
     with log.open('w') as output:
@@ -60,7 +68,8 @@ for command, log in commands:
     print(child.pid, flush=True)
 PY
 while read -r pid; do pids+=("$pid"); done < "$root/pids"
-for port in 39101 39102 39103 39104; do
+for offset in 1 2 3 4; do
+  port=$((listen_base + offset))
   ready=0
   for _ in {1..100}; do
     for pid in "${pids[@]}"; do kill -0 "$pid" 2>/dev/null || { echo "service exited; see $root/*.log" >&2; exit 1; }; done

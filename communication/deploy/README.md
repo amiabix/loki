@@ -1,5 +1,8 @@
 # feat(setup): hosted operator deployment
 
+For the WS5 Tailscale HTTPS deployment and consumer URLs, see
+[WS5-ENDPOINTS.md](WS5-ENDPOINTS.md).
+
 ## Single-host loopback TEST bringup
 
 This toolkit runs three owned relays and one admission service on one host at

@@ -43,7 +43,20 @@ fn signed(
     ]))?)
 }
 
-fn init(root: &Path, relay_bin: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn init(
+    root: &Path,
+    relay_bin: &Path,
+    listen_base: u16,
+    public: Option<(&str, u16)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let port = |base: u16, slot: u16| {
+        base.checked_add(slot)
+            .ok_or_else(|| io::Error::other("port exceeds 65535"))
+    };
+    port(listen_base, 4)?;
+    if let Some((_, base)) = public {
+        port(base, 5)?;
+    }
     fs::create_dir(root)?;
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     let inputs = root.join("inputs");
@@ -58,22 +71,29 @@ fn init(root: &Path, relay_bin: &Path) -> Result<(), Box<dyn std::error::Error>>
         let secret = random()?;
         let provision = inputs.join(format!("relay-{slot}-provision-unsorted"));
         private(&provision, &secret)?;
-        let status = Command::new(relay_bin)
+        let mut command = Command::new(relay_bin);
+        command
             .args(["init", "--root"])
             .arg(root.join(format!("relay-{slot}")))
             .args(["--provision-capability-file"])
             .arg(&provision)
             .args([
                 "--listen",
-                &format!("127.0.0.1:{}", 39100 + slot),
+                &format!("127.0.0.1:{}", port(listen_base, slot)?),
                 "--total-bytes",
                 "268435456",
                 "--mailbox-bytes",
                 "67108864",
                 "--mailbox-count",
                 "1024",
-            ])
-            .status()?;
+            ]);
+        if let Some((host, base)) = public {
+            command.args([
+                "--public-origin",
+                &format!("https://{host}:{}", port(base, slot)?),
+            ]);
+        }
+        let status = command.status()?;
         if !status.success() {
             return Err(io::Error::other("relay init failed").into());
         }
@@ -121,7 +141,10 @@ fn init(root: &Path, relay_bin: &Path) -> Result<(), Box<dyn std::error::Error>>
         Value::Integer(1.into()),
         Value::Array(routes.into_iter().map(|(_, route, _)| route).collect()),
         Value::Array(vec![
-            Value::Bytes(b"http://127.0.0.1:39104".to_vec()),
+            Value::Bytes(match public {
+                Some((host, base)) => format!("https://{host}:{}", port(base, 4)?).into_bytes(),
+                None => format!("http://127.0.0.1:{}", port(listen_base, 4)?).into_bytes(),
+            }),
             Value::Bytes(admission.verifying_key().to_bytes().to_vec()),
         ]),
         Value::Array(vec![Value::Integer(1.into())]),
@@ -192,8 +215,16 @@ fn grant(root: &Path, args: &[String]) -> Result<(), Box<dyn std::error::Error>>
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
-        [command, root, relay] if command == "init" => init(Path::new(root), Path::new(relay)),
+        [command, root, relay] if command == "init" => {
+            init(Path::new(root), Path::new(relay), 39100, None)
+        }
+        [command, root, relay, listen_base, host, https_base] if command == "init" => init(
+            Path::new(root),
+            Path::new(relay),
+            listen_base.parse()?,
+            Some((host, https_base.parse()?)),
+        ),
         [command, root, rest @ ..] if command == "grant" => grant(Path::new(root), rest),
-        _ => Err(io::Error::other("usage: loki-owned-test-inputs init ROOT RELAY_BIN | grant ROOT --device-key HEX --operator-bundle PATH --policy 2-of-N").into()),
+        _ => Err(io::Error::other("usage: loki-owned-test-inputs init ROOT RELAY_BIN [LISTEN_BASE HTTPS_HOST HTTPS_BASE] | grant ROOT --device-key HEX --operator-bundle PATH --policy 2-of-N").into()),
     }
 }
