@@ -1,0 +1,8 @@
+/target/
+/pkg/
+/pkg-node/
+/pkg-web/
+/pkg-threaded/
+/proof-fixture.json
+/*.log
+/__pycache__/

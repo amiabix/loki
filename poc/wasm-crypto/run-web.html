@@ -1,0 +1,28 @@
+<!doctype html><meta charset="utf-8"><title>Loki wasm proving benchmark</title><pre id="result">running</pre>
+<script type="module">
+const output = document.querySelector('#result');
+try {
+  const threads = Number(new URL(location.href).searchParams.get('threads') || 1);
+  const crypto = await import(threads ? './pkg-threaded/loki_crypto.js' : './pkg-web/loki_crypto.js');
+  await crypto.default();
+  if (threads) await crypto.initThreadPool(threads);
+  for (const name of ['apiVersion', 'zip2005Version', 'createProfile', 'unlock', 'sealShare', 'unsealShare', 'dkgPart1', 'dkgPart2',
+    'dkgPart3', 'commit', 'makeSigningPackage', 'createRandomizer', 'sign', 'aggregate',
+    'deriveFvk', 'externalAddress', 'trialDecrypt', 'buildCandidate', 'candidateSighash',
+    'spendIndex', 'applySignature', 'prove']) {
+    if (typeof crypto[name] !== 'function') throw new Error(`missing browser API: ${name}`);
+  }
+  const sealed = crypto.createProfile('browser smoke passphrase');
+  const profile = crypto.unlock(sealed, 'browser smoke passphrase');
+  if (profile.publicKey().length !== 32) throw new Error('browser profile failed');
+  profile.free();
+  const fixture = await (await fetch('./proof-fixture.json')).json();
+  const start = performance.now();
+  const raw = crypto.prove(Uint8Array.from(fixture.signedPczt), Uint8Array.from(fixture.sighash),
+    Uint8Array.from(fixture.anchor), [{ ...fixture.witness,
+      siblings: fixture.witness.siblings.map(value => Uint8Array.from(value)) }]);
+  output.textContent = JSON.stringify({ threads, rawTxBytes: raw.length, proveMs: Math.round(performance.now() - start) });
+} catch (error) {
+  output.textContent = `ERROR: ${error?.stack || error}`;
+}
+</script>
