@@ -17,6 +17,7 @@
 pub mod candidate;
 #[cfg(test)]
 mod coordinator;
+pub mod coordinator_boundary;
 pub mod distributed_setup;
 pub mod intent;
 pub mod member_state;
