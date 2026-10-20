@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Make one funded 2-of-3 Testnet self-payment on the the build host relay stack."""
+"""Make one funded 2-of-3 Testnet payment over the hosted relay stack from testnet_hosted_setup.py."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -9,17 +10,23 @@ import shlex
 import subprocess
 import time
 
-ROOT = Path.home() / "tn-ceremony-state"
-BIN = Path.home() / "loki/poc/target/debug"
-ADDRESS = "utest1489sr06ervmjft2fv0gyhy7u9esv7lxmx787g62e5cvyg70pyzy3crn7h22g9e4kqhcfvq5l055esh9rrcrhs67fc5sp2wc0lsfzsq7s"
-AMOUNT = 5_000_000
-MEMO = "loki testnet"
-WORK = ROOT / "member-1/payments/testnet-self-1"
+REPO = Path(__file__).resolve().parents[2]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--root", type=Path, default=Path.home() / "tn-ceremony-state",
+                    help="testnet_hosted_setup.py --root")
+parser.add_argument("--bin", type=Path, default=REPO / "poc/target/debug")
+parser.add_argument("--recipient", required=True, help="Testnet unified address to pay")
+parser.add_argument("--amount", type=int, default=5_000_000)
+parser.add_argument("--memo", default="loki testnet")
+parser.add_argument("--work", default="testnet-self-1", help="member 1 payment directory name")
+ARGS = parser.parse_args()
+ROOT, BIN, ADDRESS, AMOUNT, MEMO = ARGS.root, ARGS.bin, ARGS.recipient, ARGS.amount, ARGS.memo
+WORK = ROOT / "member-1/payments" / ARGS.work
 PENDING = re.compile(r"error: waiting for member [1-3] (Commitment|Package|Share); sync relay inbox and retry\n")
 
 
 def run(argv, timeout=180, pending=False):
-    result = subprocess.run(list(map(str, argv)), cwd=Path.home() / "loki/poc",
+    result = subprocess.run(list(map(str, argv)), cwd=REPO / "poc",
                             capture_output=True, text=True, timeout=timeout)
     if result.returncode:
         if pending and PENDING.fullmatch(result.stderr):
@@ -30,7 +37,7 @@ def run(argv, timeout=180, pending=False):
 
 def member(slot):
     root = ROOT / f"member-{slot}"
-    return root, root / "passphrase", ROOT / f"roster-{slot}.json"
+    return root, root / "passphrase", root / "roster.json"
 
 
 def payment(slot, work, action, *extra, pending=False, timeout=180):
@@ -66,8 +73,9 @@ def await_confirmation(txid):
             sync(1)
             result = run([BIN / "loki_member_payment", "confirm-mined", *member(1), WORK, txid])
         except RuntimeError as error:
-            if (not str(error).endswith(": error: transaction is not mined in this wallet")
-                    and not str(error).endswith(": error: lightwalletd tip is behind the scanned wallet")):
+            if not str(error).endswith((": error: transaction is not mined in this wallet",
+                                        ": error: lightwalletd tip is behind the scanned wallet",
+                                        "; wait for it to catch up", "; run again")):
                 raise
             print(json.dumps({"stage": "await-confirmation", "txid": txid}), flush=True)
             time.sleep(30)

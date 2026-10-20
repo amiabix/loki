@@ -1876,6 +1876,12 @@ impl HostedSetup {
         Ok(Self::native_roster(roster, policy)?.fingerprint())
     }
     fn native_roster(roster: &Roster, policy: &SetupPolicy) -> Result<crate::member_state::Roster, String> {
+        crate::member_state::Roster::from_bytes(&serde_json::to_vec(&Self::native_roster_json(roster, policy)?).map_err(|_| ERROR)?)
+            .map_err(|_| "setup_roster".into())
+    }
+    /// The certified roster document the payment tools load as `roster.json`; its
+    /// fingerprint is the one every member agreed to.
+    pub(crate) fn native_roster_json(roster: &Roster, policy: &SetupPolicy) -> Result<serde_json::Value, String> {
         let mut value = serde_json::json!({"vault":hex::encode(roster.vault), "threshold":policy.threshold,
             "members":roster.members.iter().map(|peer| serde_json::json!({"id":peer.id,
                 "signing":hex::encode(peer.signing), "encryption":hex::encode(peer.encryption)})).collect::<Vec<_>>()});
@@ -1887,8 +1893,7 @@ impl HostedSetup {
                 value["birth_height"] = serde_json::json!(TESTNET_NU7_BIRTH);
             }
         }
-        crate::member_state::Roster::from_bytes(&serde_json::to_vec(&value).map_err(|_| ERROR)?)
-            .map_err(|_| "setup_roster".into())
+        Ok(value)
     }
     fn saved_approval(&self) -> Result<Option<(Roster, [u8; 32], Vec<u8>)>, String> {
         let Some(generation) = self.approval.latest() else {

@@ -236,7 +236,7 @@ on THS's default `127.0.0.1:18232`; the app then uses the lightwalletd THS runs 
 that node unless `LOKI_LIGHTWALLETD=http://host:port` names another. **Refresh balance** only scans the chain;
 the local **Fund Vault** action uses the separate THS faucet described below.
 
-## Emergency recovery and exit (regtest beta)
+## Emergency recovery and exit (regtest and Testnet beta)
 
 Two members who each saved a **final** `loki-vault.card` and their 24 words can
 spend without the old devices, old unlock passphrases, setup courier, or payment
@@ -255,8 +255,13 @@ cargo build --locked --bins
 python3 wallet/recovery_tool.py --rpc 127.0.0.1:18232
 ```
 
+For a Testnet vault, omit `--rpc`: the tool reads the network from the cards
+and uses the lightwalletd in `LOKI_LIGHTWALLETD` (default
+`https://testnet.zec.rocks:443`); no node is needed. Its immediate check usually
+reports the sweep as not yet mined, because a Testnet block takes about a minute.
+
 Enter each member's final card **file** and 24 words when prompted, then the
-new vault's receive address. The tool restores both members, scans the regtest
+new vault's receive address. The tool restores both members, scans the
 chain, creates a sweep of all currently unspent source notes, displays the
 Rust signer's exact review to each member, and broadcasts only after both
 approve. Check the transaction ID and the new vault's balance after it is

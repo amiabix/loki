@@ -459,7 +459,8 @@ impl HostedSetup {
                     .map_err(|_| ERROR)?;
             }
         }
-        let roster=serde_json::to_vec(&serde_json::json!({"vault":hex::encode(accepted.roster().vault),"threshold":accepted.context().policy().threshold,"members":accepted.roster().members.iter().map(|peer|serde_json::json!({"id":peer.id,"signing":hex::encode(peer.signing),"encryption":hex::encode(peer.encryption)})).collect::<Vec<_>>()})).map_err(|_| ERROR)?;
+        let roster = Self::native_roster_json(accepted.roster(), accepted.context().policy())?;
+        let roster = serde_json::to_vec(&roster).map_err(|_| ERROR)?;
         crate::relay_member::exchange::atomic_publish(&self.root, "roster.json", &roster)
             .map_err(|_| ERROR)?;
         Ok(())

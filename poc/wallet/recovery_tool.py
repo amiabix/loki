@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Guided, relay-free regtest exit for two members with final cards and words."""
+"""Guided, relay-free exit for two members with final cards and words (regtest or Testnet).
+
+The vault's network comes from its cards. Testnet uses one lightwalletd
+(LOKI_LIGHTWALLETD, default https://testnet.zec.rocks:443) and needs no node.
+"""
 
 import argparse
 import getpass
@@ -158,7 +162,7 @@ class RecoveryTool:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rpc", help="regtest node host:port; default 127.0.0.1:18232")
+    parser.add_argument("--rpc", help="regtest node host:port; default 127.0.0.1:18232 (not used on Testnet)")
     args = parser.parse_args()
     if not SETUP.is_file() or not PAYMENT.is_file():
         parser.error("Install/build the Loki member tools before recovery")

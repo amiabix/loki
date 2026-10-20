@@ -81,6 +81,8 @@ def main():
     parser.add_argument("--inputs", type=Path, default=Path("/tmp/loki-tn-inputs"))
     parser.add_argument("--member-bin", type=Path, default=REPO / "poc/target/debug/loki_setup_member")
     parser.add_argument("--grant-bin", type=Path, default=REPO / "communication/target/release/loki-owned-test-inputs")
+    parser.add_argument("--relay-base-port", type=int, default=39100,
+                        help="relays listen on base+1..base+3 (bringup.sh uses 39100)")
     args = parser.parse_args()
     root, inputs = args.root.resolve(), args.inputs.resolve()
     private_dir(root)
@@ -184,7 +186,7 @@ def main():
             or {item["own_slot"] for item in evidence} != {1, 2, 3}
             or any(item["handoff"] != "ready" or item["development"] is not True for item in evidence)
             or {route["endpoint"] for route in evidence[0]["relays"]} !=
-            {f"http://127.0.0.1:{port}" for port in (39201, 39202, 39203)}):
+            {f"http://127.0.0.1:{args.relay_base_port + slot}" for slot in (1, 2, 3)}):
         raise RuntimeError("incomplete Testnet activation evidence")
     print(json.dumps({"address": evidence[0]["address"], "group_ak": evidence[0]["group_ak"],
                       "vault": evidence[0]["vault"], "policy": evidence[0]["policy"]}), flush=True)
