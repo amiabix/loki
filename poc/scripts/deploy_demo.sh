@@ -24,7 +24,7 @@ PUBLIC="${PUBLIC_URL:?set PUBLIC_URL to the HTTPS address of the web wallet}"
 [[ ! -e "$DATA" ]] || { echo "refusing to replace existing vault data: $DATA" >&2; exit 1; }
 [[ -x "$BIN" ]] || { echo "missing member app binary: $BIN" >&2; exit 1; }
 
-declare -a TOK SLUG
+declare -a TOK
 
 mine() { curl -s -u unused:unused -H 'Content-Type: application/json' \
   -d "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"generate\",\"params\":[$1]}" "$RPC" >/dev/null 2>&1; }
@@ -96,15 +96,14 @@ curl -fsS -X POST "$THS/api/v1/faucet/address" -H 'Content-Type: application/jso
 mine 12
 
 echo "[6/6] writing access map + serving the web wallet"
-acc="{}"
+# One entry per member: local port + its X-Loki-Token. Server-side only; the login route
+# verifies the member's passphrase before binding a browser session to it.
+acc="[]"
 for i in $(seq 1 $N); do
-  slug=$(openssl rand -hex 16); SLUG[$i]=$slug
-  acc=$(echo "$acc" | jq --arg s "$slug" --argjson id $i --argjson port $((BASE+i)) --arg tok "${TOK[$i]}" \
-    '. + {($s): {id:$id, port:$port, token:$tok}}')
+  acc=$(echo "$acc" | jq --argjson id $i --argjson port $((BASE+i)) --arg tok "${TOK[$i]}" \
+    '. + [{id:$id, port:$port, token:$tok}]')
 done
 echo "{\"access\": $acc}" | jq . > "$WEB/.access.json"
-: > "$DATA/links.txt"
-for i in $(seq 1 $N); do echo "Member $i  $PUBLIC/#${SLUG[$i]}" >> "$DATA/links.txt"; done
 
 cd "$WEB"
 [ -d node_modules/@webgpu/types ] || npm install --no-audit --no-fund --silent
@@ -113,5 +112,7 @@ setsid npx next start -p 3001 >"$DATA/web.log" 2>&1 &
 sleep 4
 
 echo
-echo "=== DEPLOYED. Access links: $DATA/links.txt ==="
+echo "=== DEPLOYED. One shared URL: $PUBLIC ==="
+echo "Each tester signs in with their member number + passphrase (hand these out privately):"
+cat "$DATA/passphrases.txt"
 echo "=== vault $V funded; web wallet on :3001 ==="

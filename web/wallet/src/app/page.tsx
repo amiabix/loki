@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { BlackHoleBackground } from "@/components/BlackHoleBackground";
-import { api } from "@/lib/api";
+import { api, listMembers, login, logout } from "@/lib/api";
 import { useCeremonyStatus, usePayments, useStatus } from "@/lib/hooks";
 import type {
   CeremonyStatus,
@@ -25,7 +25,6 @@ const short = (s: string, head = 8, tail = 6) =>
 // ─── navigation state ────────────────────────────────────────────────────────
 
 type View =
-  | { id: "account" }
   | { id: "home" }
   | { id: "create-vault" }
   | { id: "join-vault" }
@@ -38,35 +37,23 @@ type View =
 // ─── root ─────────────────────────────────────────────────────────────────────
 
 export default function App() {
-  // The tester's capability slug comes from the URL fragment (never sent to the server except
-  // as the X-Loki-Access header by api()). It fixes which single signer this browser controls.
-  const [member] = useState(() =>
-    typeof window === "undefined" ? "" : window.location.hash.replace(/^#/, "").trim(),
-  );
-  const [view, setView] = useState<View>({ id: "account" });
-  const { data: status, error: statusError, refresh: refreshStatus } = useStatus(member);
+  // null = still checking the session cookie; false = show login; true = signed in.
+  const [authed, setAuthed] = useState<boolean | null>(null);
+  const [view, setView] = useState<View>({ id: "home" });
+  const { data: status, error: statusError, refresh: refreshStatus } = useStatus(authed === true);
 
-  // When status resolves, redirect to the right view if we're on "account" gating.
   useEffect(() => {
-    if (!status) return;
-    if (status.phase === "home" && view.id === "account") {
-      setView({ id: "home" });
-    }
-  }, [status, view.id]);
+    api("status").then(() => setAuthed(true)).catch(() => setAuthed(false));
+  }, []);
 
-  if (!member) {
-    return (
-      <>
-        <BlackHoleBackground />
-        <div className="scrim pointer-events-none fixed inset-0 -z-[5]" />
-        <main className="flex h-dvh w-screen items-center justify-center px-6">
-          <p className="max-w-md text-center text-sm text-white/70">
-            Open your personal access link to sign in to your Loki signer.
-          </p>
-        </main>
-      </>
-    );
-  }
+  const signOut = async () => {
+    await logout();
+    setView({ id: "home" });
+    setAuthed(false);
+  };
+
+  if (authed === null) return <Splash sub="Connecting…" />;
+  if (!authed) return <Login onLoggedIn={() => { setAuthed(true); refreshStatus(); }} />;
 
   const network = status?.network ?? "testnet";
   const profile = status?.profile;
@@ -79,7 +66,7 @@ export default function App() {
       {/* top bar */}
       <header className="fixed inset-x-0 top-0 z-30 flex items-center justify-between px-6 py-4">
         <button
-          onClick={() => view.id !== "home" && view.id !== "account" && setView({ id: "home" })}
+          onClick={() => view.id !== "home" && setView({ id: "home" })}
           className="text-sm font-semibold tracking-[0.3em] text-white/80 hover:text-white transition"
         >
           LOKI
@@ -88,15 +75,17 @@ export default function App() {
           <span className="rounded-full border border-amber/40 bg-amber/10 px-2.5 py-0.5 text-[11px] font-medium uppercase tracking-wider text-amber">
             {network} — not real funds
           </span>
+          <button onClick={signOut} className="text-xs text-muted hover:text-danger transition">
+            Log out
+          </button>
         </div>
       </header>
 
       {/* main view */}
       <main className="flex h-dvh w-screen items-center justify-center px-6 pt-16">
-        <Screen key={`${member}-${view.id}`}>
+        <Screen key={view.id}>
           <ViewRouter
             view={view}
-            member={member}
             status={status}
             statusError={statusError}
             profile={profile}
@@ -128,7 +117,6 @@ function Screen({ children }: { children: React.ReactNode }) {
 
 function ViewRouter({
   view,
-  member,
   status,
   statusError,
   profile,
@@ -136,36 +124,20 @@ function ViewRouter({
   onStatusRefresh,
 }: {
   view: View;
-  member: string;
   status: StatusResponse | undefined;
   statusError: string | null;
   profile: { name: string; id: string } | undefined;
   onNavigate: (v: View) => void;
   onStatusRefresh: () => void;
 }) {
-  if (statusError && view.id === "account") {
-    return (
-      <div className="on-shader text-center">
-        <h1 className="text-6xl font-semibold tracking-tight">Loki</h1>
-        <p className="mt-6 text-sm text-amber">{statusError}</p>
-        <p className="mt-2 text-xs text-muted">Backend starting… retrying automatically.</p>
-      </div>
-    );
+  if (statusError && !status) {
+    return <Splash sub={statusError} />;
   }
 
   switch (view.id) {
-    case "account":
-      return (
-        <AccountGate
-          status={status}
-          member={member}
-          onUnlocked={() => { onNavigate({ id: "home" }); onStatusRefresh(); }}
-        />
-      );
     case "home":
       return (
         <Home
-          member={member}
           profile={profile}
           vaults={status?.vaults ?? []}
           onNavigate={onNavigate}
@@ -175,7 +147,6 @@ function ViewRouter({
     case "create-vault":
       return (
         <CreateVault
-          member={member}
           onBack={() => onNavigate({ id: "home" })}
           onCreated={(vault) => onNavigate({ id: "ceremony", vault })}
         />
@@ -183,7 +154,6 @@ function ViewRouter({
     case "join-vault":
       return (
         <JoinVault
-          member={member}
           onBack={() => onNavigate({ id: "home" })}
           onJoined={(vault) => onNavigate({ id: "ceremony", vault })}
         />
@@ -191,7 +161,6 @@ function ViewRouter({
     case "ceremony":
       return (
         <CeremonyView
-          member={member}
           vault={view.vault}
           onDone={() => { onNavigate({ id: "home" }); onStatusRefresh(); }}
         />
@@ -199,7 +168,6 @@ function ViewRouter({
     case "overview":
       return (
         <VaultOverview
-          member={member}
           vault={view.vault}
           onSend={() => onNavigate({ id: "send", vault: view.vault })}
           onHistory={() => onNavigate({ id: "history", vault: view.vault })}
@@ -209,7 +177,6 @@ function ViewRouter({
     case "send":
       return (
         <Send
-          member={member}
           vault={view.vault}
           onBack={() => onNavigate({ id: "overview", vault: view.vault })}
           onDraft={(attempt) => onNavigate({ id: "review", vault: view.vault, attempt })}
@@ -218,7 +185,6 @@ function ViewRouter({
     case "review":
       return (
         <ReviewApprove
-          member={member}
           vault={view.vault}
           attempt={view.attempt}
           onBack={() => onNavigate({ id: "history", vault: view.vault })}
@@ -227,7 +193,6 @@ function ViewRouter({
     case "history":
       return (
         <History
-          member={member}
           vault={view.vault}
           onReview={(attempt) => onNavigate({ id: "review", vault: view.vault, attempt })}
           onBack={() => onNavigate({ id: "overview", vault: view.vault })}
@@ -291,146 +256,102 @@ function ErrMsg({ msg }: { msg: string | null }) {
   return <p className="mt-3 text-sm text-danger">{msg}</p>;
 }
 
-// ─── account gate ─────────────────────────────────────────────────────────────
+// ─── sign in ──────────────────────────────────────────────────────────────────
 
-function AccountGate({
-  status,
-  member,
-  onUnlocked,
-}: {
-  status: StatusResponse | undefined;
-  member: string;
-  onUnlocked: () => void;
-}) {
-  if (!status) {
-    return (
-      <div className="on-shader text-center">
-        <h1 className="text-6xl font-semibold tracking-tight">Loki</h1>
-        <p className="mt-6 text-sm text-muted animate-pulse">Connecting…</p>
-      </div>
-    );
-  }
-  if (status.phase === "new_profile") return <CreateProfile member={member} onCreated={onUnlocked} />;
-  if (status.phase === "locked") return <UnlockProfile member={member} onUnlocked={onUnlocked} />;
-  // phase === "home" — already handled by useEffect redirect
-  return null;
+function FullScreen({ children }: { children: React.ReactNode }) {
+  return (
+    <>
+      <BlackHoleBackground />
+      <div className="scrim pointer-events-none fixed inset-0 -z-[5]" />
+      <main className="flex h-dvh w-screen items-center justify-center px-6">{children}</main>
+    </>
+  );
 }
 
-function CreateProfile({ member, onCreated }: { member: string; onCreated: () => void }) {
-  const [name, setName] = useState("");
-  const [passphrase, setPassphrase] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-
-  const submit = async () => {
-    setBusy(true); setErr(null);
-    try {
-      await api(member, "profile-create", { name, passphrase });
-      onCreated();
-    } catch (e) { setErr((e as Error).message); }
-    finally { setBusy(false); }
-  };
-
+function Splash({ sub }: { sub: string }) {
   return (
     <div className="on-shader text-center">
       <h1 className="text-6xl font-semibold tracking-tight">Loki</h1>
-      <p className="mt-3 text-muted">Create your profile</p>
-      <div className="mx-auto mt-8 max-w-sm space-y-3">
-        <input
-          autoFocus
-          placeholder="Profile name"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          className="glass w-full rounded-full px-6 py-3 text-center outline-none placeholder:text-muted focus:border-mint/50"
-        />
-        <input
-          type="password"
-          placeholder="Passphrase"
-          value={passphrase}
-          onChange={(e) => setPassphrase(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && name && passphrase && !busy && submit()}
-          className="glass w-full rounded-full px-6 py-3 text-center outline-none placeholder:text-muted focus:border-mint/50"
-        />
-        <Btn onClick={submit} disabled={!name || !passphrase || busy}>
-          {busy ? "Creating…" : "Create profile →"}
-        </Btn>
-        <ErrMsg msg={err} />
-      </div>
+      <p className="mt-6 text-sm text-muted animate-pulse">{sub}</p>
     </div>
   );
 }
 
-function UnlockProfile({ member, onUnlocked }: { member: string; onUnlocked: () => void }) {
+function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
+  const [members, setMembers] = useState<number[]>([]);
+  const [member, setMember] = useState<number | "">("");
   const [passphrase, setPassphrase] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
+  useEffect(() => {
+    listMembers()
+      .then((ms) => { setMembers(ms); if (ms.length) setMember(ms[0]); })
+      .catch(() => {});
+  }, []);
+
   const submit = async () => {
+    if (member === "") return;
     setBusy(true); setErr(null);
     try {
-      await api(member, "unlock", { passphrase });
-      onUnlocked();
+      await login(Number(member), passphrase);
+      onLoggedIn();
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
   };
 
   return (
-    <div className="on-shader text-center">
-      <h1 className="text-6xl font-semibold tracking-tight">Loki</h1>
-      <p className="mt-3 text-muted">Unlock your wallet</p>
-      <div className="mx-auto mt-8 max-w-sm space-y-3">
-        <input
-          type="password"
-          autoFocus
-          placeholder="Wallet passphrase"
-          value={passphrase}
-          onChange={(e) => setPassphrase(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && passphrase && !busy && submit()}
-          className="glass w-full rounded-full px-6 py-3 text-center outline-none placeholder:text-muted focus:border-mint/50"
-        />
-        <Btn onClick={submit} disabled={!passphrase || busy}>
-          {busy ? "Unlocking…" : "Unlock →"}
-        </Btn>
-        <ErrMsg msg={err} />
+    <FullScreen>
+      <div className="on-shader text-center">
+        <h1 className="text-6xl font-semibold tracking-tight">Loki</h1>
+        <p className="mt-3 text-muted">Sign in to your signer</p>
+        <div className="mx-auto mt-8 max-w-sm space-y-3">
+          <select
+            value={member}
+            onChange={(e) => setMember(e.target.value === "" ? "" : Number(e.target.value))}
+            className="glass w-full rounded-full px-6 py-3 text-center outline-none focus:border-mint/50 bg-transparent"
+          >
+            {members.map((m) => (
+              <option key={m} value={m} className="bg-black text-white">
+                Member {m}
+              </option>
+            ))}
+          </select>
+          <input
+            type="password"
+            placeholder="Passphrase"
+            value={passphrase}
+            onChange={(e) => setPassphrase(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && member !== "" && passphrase && !busy && submit()}
+            className="glass w-full rounded-full px-6 py-3 text-center outline-none placeholder:text-muted focus:border-mint/50"
+          />
+          <Btn onClick={submit} disabled={member === "" || !passphrase || busy}>
+            {busy ? "Signing in…" : "Sign in →"}
+          </Btn>
+          <ErrMsg msg={err} />
+        </div>
       </div>
-    </div>
+    </FullScreen>
   );
 }
 
 // ─── home ─────────────────────────────────────────────────────────────────────
 
 function Home({
-  member,
   profile,
   vaults,
   onNavigate,
   onRefresh,
 }: {
-  member: string;
   profile: { name: string; id: string } | undefined;
   vaults: VaultSummary[];
   onNavigate: (v: View) => void;
   onRefresh: () => void;
 }) {
-  const [locking, setLocking] = useState(false);
-
-  const lock = async () => {
-    setLocking(true);
-    try {
-      await api(member, "lock", {});
-      onNavigate({ id: "account" });
-    } finally { setLocking(false); }
-  };
-
   return (
     <div>
-      <div className="mb-6 flex items-center justify-between">
-        <div>
-          <h2 className="text-2xl font-semibold">{profile?.name ?? "Wallet"}</h2>
-        </div>
-        <button onClick={lock} disabled={locking} className="text-xs text-muted hover:text-danger transition">
-          {locking ? "Locking…" : "Lock"}
-        </button>
+      <div className="mb-6">
+        <h2 className="text-2xl font-semibold">{profile?.name ?? "Wallet"}</h2>
       </div>
 
       {vaults.length > 0 ? (
@@ -470,11 +391,9 @@ function Home({
 // ─── create vault ─────────────────────────────────────────────────────────────
 
 function CreateVault({
-  member,
   onBack,
   onCreated,
 }: {
-  member: string;
   onBack: () => void;
   onCreated: (vault: string) => void;
 }) {
@@ -485,7 +404,7 @@ function CreateVault({
   const submit = async () => {
     setBusy(true); setErr(null);
     try {
-      const res = await api<{ vault: string }>(member, "create", { name, members: 3 });
+      const res = await api<{ vault: string }>("create", { name, members: 3 });
       onCreated(res.vault);
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
@@ -521,11 +440,9 @@ function CreateVault({
 // ─── join vault ───────────────────────────────────────────────────────────────
 
 function JoinVault({
-  member,
   onBack,
   onJoined,
 }: {
-  member: string;
   onBack: () => void;
   onJoined: (vault: string) => void;
 }) {
@@ -536,7 +453,7 @@ function JoinVault({
   const submit = async () => {
     setBusy(true); setErr(null);
     try {
-      const res = await api<{ vault: string }>(member, "join", { invite });
+      const res = await api<{ vault: string }>("join", { invite });
       onJoined(res.vault);
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
@@ -591,15 +508,13 @@ const PHASE_LABEL: Record<CeremonyStatus["phase"], string> = {
 };
 
 function CeremonyView({
-  member,
   vault,
   onDone,
 }: {
-  member: string;
   vault: string;
   onDone: () => void;
 }) {
-  const { data: cs, error } = useCeremonyStatus(member, vault, true);
+  const { data: cs, error } = useCeremonyStatus(vault, true);
 
   if (error) {
     return (
@@ -636,7 +551,6 @@ function CeremonyView({
         )}
         {cs.phase === "compare_roster" && (
           <CompareRoster
-            member={member}
             vault={vault}
             fingerprint={cs.fingerprint}
             confirmations={cs.confirmations ?? []}
@@ -648,10 +562,10 @@ function CeremonyView({
           </div>
         )}
         {cs.phase === "back_up" && (
-          <BackupPhase member={member} vault={vault} finalStep={false} />
+          <BackupPhase vault={vault} finalStep={false} />
         )}
         {cs.phase === "final_backup" && (
-          <BackupPhase member={member} vault={vault} finalStep={true} />
+          <BackupPhase vault={vault} finalStep={true} />
         )}
       </div>
     </div>
@@ -712,12 +626,10 @@ function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
 }
 
 function CompareRoster({
-  member,
   vault,
   fingerprint,
   confirmations,
 }: {
-  member: string;
   vault: string;
   fingerprint: string | undefined;
   confirmations: { slot: number; confirmed: boolean; matches: boolean }[];
@@ -728,7 +640,7 @@ function CompareRoster({
   const agree = async () => {
     setBusy(true); setErr(null);
     try {
-      await api(member, "agree", { vault, fingerprint });
+      await api("agree", { vault, fingerprint });
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
   };
@@ -771,11 +683,9 @@ function CompareRoster({
 }
 
 function BackupPhase({
-  member,
   vault,
   finalStep,
 }: {
-  member: string;
   vault: string;
   finalStep: boolean;
 }) {
@@ -790,7 +700,7 @@ function BackupPhase({
   const fetchWords = async () => {
     setBusy(true); setErr(null);
     try {
-      const res = await api<{ words: string[] }>(member, "backup", { vault });
+      const res = await api<{ words: string[] }>("backup", { vault });
       setWords(res.words);
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
@@ -799,7 +709,7 @@ function BackupPhase({
   const fetchFinalCard = async () => {
     setBusy(true); setErr(null);
     try {
-      const res = await api<{ card: string }>(member, `final-card?vault=${encodeURIComponent(vault)}`);
+      const res = await api<{ card: string }>(`final-card?vault=${encodeURIComponent(vault)}`);
       setCard(res.card);
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
@@ -810,11 +720,11 @@ function BackupPhase({
     try {
       const enteredWords = entry.trim().split(/\s+/);
       if (finalStep) {
-        await api(member, "verify-final-backup", { vault, words: enteredWords, card: cardEntry.trim() });
+        await api("verify-final-backup", { vault, words: enteredWords, card: cardEntry.trim() });
       } else {
-        await api(member, "verify", { vault, words: enteredWords });
+        await api("verify", { vault, words: enteredWords });
         // then finalize-backup
-        await api(member, "finalize-backup", { vault, words: enteredWords });
+        await api("finalize-backup", { vault, words: enteredWords });
       }
       setDone(true);
     } catch (e) { setErr((e as Error).message); }
@@ -892,13 +802,11 @@ function BackupPhase({
 // ─── vault overview ───────────────────────────────────────────────────────────
 
 function VaultOverview({
-  member,
   vault,
   onSend,
   onHistory,
   onBack,
 }: {
-  member: string;
   vault: VaultSummary;
   onSend: () => void;
   onHistory: () => void;
@@ -913,16 +821,16 @@ function VaultOverview({
     let active = true;
     // Load independently: a hosted vault's balance can be unavailable (needs a scan /
     // roster the signer can't open), but the address must still render.
-    api<{ address: string }>(member, "address", { vault: vault.vault })
+    api<{ address: string }>("address", { vault: vault.vault })
       .then((r) => active && setAddress(r.address))
       .catch((e) => active && setLoadErr((e as Error).message));
-    api<{ balance_zat: number }>(member, "balance", { vault: vault.vault })
+    api<{ balance_zat: number }>("balance", { vault: vault.vault })
       .then((r) => active && setBalance(r))
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, [member, vault.vault]);
+  }, [vault.vault]);
 
   const copy = async () => {
     if (!address) return;
@@ -978,12 +886,10 @@ function VaultOverview({
 // ─── send ─────────────────────────────────────────────────────────────────────
 
 function Send({
-  member,
   vault,
   onBack,
   onDraft,
 }: {
-  member: string;
   vault: VaultSummary;
   onBack: () => void;
   onDraft: (attempt: string) => void;
@@ -1000,7 +906,7 @@ function Send({
     try {
       const amount_zat = String(Math.round(parseFloat(amountTaz) * 1e8));
       const res = await api<{ attempt: string; fee_zat: string; change_zat: string }>(
-        member, "payment-draft", { vault: vault.vault, recipient, amount_zat, memo }
+        "payment-draft", { vault: vault.vault, recipient, amount_zat, memo }
       );
       setDraft(res);
     } catch (e) { setErr((e as Error).message); }
@@ -1011,7 +917,7 @@ function Send({
     if (!draft) return;
     setBusy(true); setErr(null);
     try {
-      await api(member, "payment-publish", { vault: vault.vault, attempt: draft.attempt });
+      await api("payment-publish", { vault: vault.vault, attempt: draft.attempt });
       onDraft(draft.attempt);
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
@@ -1071,12 +977,10 @@ function Send({
 // ─── review / approve ─────────────────────────────────────────────────────────
 
 function ReviewApprove({
-  member,
   vault,
   attempt,
   onBack,
 }: {
-  member: string;
   vault: VaultSummary;
   attempt: string;
   onBack: () => void;
@@ -1089,12 +993,12 @@ function ReviewApprove({
 
   const fetchReview = useCallback(async () => {
     try {
-      const r = await api<PaymentReview>(member, "payment-review", { vault: vault.vault, attempt });
+      const r = await api<PaymentReview>("payment-review", { vault: vault.vault, attempt });
       setReview(r);
     } catch {
       // not ready yet — poll
     }
-  }, [member, vault.vault, attempt]);
+  }, [vault.vault, attempt]);
 
   useEffect(() => {
     if (approved) return;
@@ -1112,7 +1016,7 @@ function ReviewApprove({
     if (!review) return;
     setBusy(true); setErr(null);
     try {
-      await api(member, "payment-approve", { vault: vault.vault, attempt, review_token: review.review_token });
+      await api("payment-approve", { vault: vault.vault, attempt, review_token: review.review_token });
       setApproved(true);
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
@@ -1167,17 +1071,15 @@ const PHASE_PILL: Record<string, string> = {
 };
 
 function History({
-  member,
   vault,
   onReview,
   onBack,
 }: {
-  member: string;
   vault: VaultSummary;
   onReview: (attempt: string) => void;
   onBack: () => void;
 }) {
-  const { data, error } = usePayments(member, vault.vault, true);
+  const { data, error } = usePayments(vault.vault, true);
   const [finishing, setFinishing] = useState<string | null>(null);
   const [verifying, setVerifying] = useState<string | null>(null);
   const [txids, setTxids] = useState<Record<string, string>>({});
@@ -1187,7 +1089,7 @@ function History({
   const finish = async (attempt: string) => {
     setFinishing(attempt); setErr(null);
     try {
-      const res = await api<{ phase: string; txid: string }>(member, "payment-finish", { vault: vault.vault, attempt });
+      const res = await api<{ phase: string; txid: string }>("payment-finish", { vault: vault.vault, attempt });
       setTxids((p) => ({ ...p, [attempt]: res.txid }));
       // start polling verify
       setVerifying(attempt);
@@ -1202,7 +1104,7 @@ function History({
     if (!txid) return;
     const tick = async () => {
       try {
-        const res = await api<{ phase: string }>(member, "payment-verify", { vault: vault.vault, attempt, txid });
+        const res = await api<{ phase: string }>("payment-verify", { vault: vault.vault, attempt, txid });
         if (res.phase === "confirmed") {
           setVerified((p) => ({ ...p, [attempt]: true }));
           setVerifying(null);
@@ -1212,7 +1114,7 @@ function History({
       setTimeout(tick, 1500);
     };
     setTimeout(tick, 1500);
-  }, [verifying, txids, member, vault.vault]);
+  }, [verifying, txids, vault.vault]);
 
   const payments = data?.payments ?? [];
 

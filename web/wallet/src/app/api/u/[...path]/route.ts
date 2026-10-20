@@ -1,19 +1,17 @@
-import { memberBySlug } from "@/lib/members";
+import { memberById } from "@/lib/members";
+import { memberForSession, sessionId } from "@/lib/session";
 
 /**
- * Proxy `/api/u/<path>` → the member_app process on 127.0.0.1:<port>, resolving the caller's
- * member from the `X-Loki-Access` capability slug (server-side) and injecting that member's
- * `X-Loki-Token`. The slug is the only thing the tester holds, so they can act as exactly one
- * signer — the client cannot name a member, closing the member-switcher bypass.
+ * Proxy `/api/u/<path>` → the member_app on 127.0.0.1:<port>. The caller's member is resolved
+ * from the httpOnly session cookie (set at login), server-side, and that member's X-Loki-Token
+ * is injected here — the browser never sends or sees a member id or token, so it can only ever
+ * act as the one member its session is bound to.
  */
 async function proxy(req: Request, path: string[]) {
-  const slug = req.headers.get("x-loki-access") ?? "";
-  let m;
-  try {
-    m = memberBySlug(slug);
-  } catch (e) {
-    return Response.json({ error: (e as Error).message }, { status: 401 });
-  }
+  const memberId = memberForSession(sessionId(req.headers.get("cookie")));
+  const m = memberId === null ? null : memberById(memberId);
+  if (!m) return Response.json({ error: "not signed in" }, { status: 401 });
+
   const search = new URL(req.url).search;
   const url = `http://127.0.0.1:${m.port}/api/${path.join("/")}${search}`;
   const init: RequestInit = {
