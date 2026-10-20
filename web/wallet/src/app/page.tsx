@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { BlackHoleBackground } from "@/components/BlackHoleBackground";
 import { api, fund, listSlots, login, logout, signup, type Slot } from "@/lib/api";
+import * as passkey from "@/lib/passkey";
 import { useCeremonyStatus, usePayments, useStatus } from "@/lib/hooks";
 import type {
   CeremonyStatus,
@@ -284,8 +285,12 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [passphrase, setPassphrase] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [bio, setBio] = useState(false);
+  const [enableBio, setEnableBio] = useState(true);
+  const [usePass, setUsePass] = useState(false); // returning user chose passphrase over Touch ID
 
   useEffect(() => {
+    setBio(passkey.supported());
     listSlots()
       .then((s) => {
         setSlots(s);
@@ -297,18 +302,29 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
 
   const slot = slots.find((s) => s.id === member);
   const claiming = slot?.available ?? true; // new tester claiming an open signer
+  const hasKey = bio && member !== "" && !claiming && passkey.hasPasskey(Number(member));
+  const touchId = hasKey && !usePass;
 
-  const ready = member !== "" && !!passphrase && (!claiming || !!name.trim());
-  const submit = async () => {
-    if (!ready) return;
+  const done = (fn: () => Promise<unknown>) => async () => {
     setBusy(true); setErr(null);
-    try {
-      if (claiming) await signup(Number(member), name, passphrase);
-      else await login(Number(member), passphrase);
-      onLoggedIn();
-    } catch (e) { setErr((e as Error).message); }
+    try { await fn(); onLoggedIn(); }
+    catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
   };
+
+  const ready = member !== "" && !!passphrase && (!claiming || !!name.trim());
+  const submit = done(async () => {
+    if (!ready) throw new Error("fill in the fields");
+    if (claiming) {
+      await signup(Number(member), name, passphrase);
+      if (bio && enableBio) await passkey.enable(Number(member), passphrase).catch(() => {});
+    } else {
+      await login(Number(member), passphrase);
+    }
+  });
+  const bioSignIn = done(async () => {
+    await login(Number(member), await passkey.unlock(Number(member)));
+  });
 
   return (
     <FullScreen>
@@ -316,7 +332,7 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
         <div className="mb-6 flex justify-center">
           <span className="pill text-muted">
             <span className="dot bg-mint text-mint" />
-            regtest signer
+            shielded signer
           </span>
         </div>
         <h1 className="text-5xl font-semibold tracking-tight">Loki</h1>
@@ -326,7 +342,7 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
         <div className="mt-8 space-y-3">
           <select
             value={member}
-            onChange={(e) => setMember(e.target.value === "" ? "" : Number(e.target.value))}
+            onChange={(e) => { setMember(e.target.value === "" ? "" : Number(e.target.value)); setUsePass(false); }}
             className="glass w-full rounded-full px-6 py-3 text-center outline-none focus:border-mint/50 bg-transparent"
           >
             {slots.map((s) => (
@@ -335,26 +351,46 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
               </option>
             ))}
           </select>
-          {claiming && (
-            <input
-              autoFocus
-              placeholder="Your name"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="glass w-full rounded-full px-6 py-3 text-center outline-none placeholder:text-muted focus:border-mint/50"
-            />
+
+          {touchId ? (
+            <>
+              <Btn onClick={bioSignIn} disabled={busy}>
+                {busy ? "Waiting for Touch ID…" : "Sign in with Touch ID"}
+              </Btn>
+              <button onClick={() => setUsePass(true)} className="text-xs text-muted hover:text-white transition">
+                use passphrase instead
+              </button>
+            </>
+          ) : (
+            <>
+              {claiming && (
+                <input
+                  autoFocus
+                  placeholder="Your name"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  className="glass w-full rounded-full px-6 py-3 text-center outline-none placeholder:text-muted focus:border-mint/50"
+                />
+              )}
+              <input
+                type="password"
+                placeholder={claiming ? "Choose a passphrase" : "Passphrase"}
+                value={passphrase}
+                onChange={(e) => setPassphrase(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && ready && !busy && submit()}
+                className="glass w-full rounded-full px-6 py-3 text-center outline-none placeholder:text-muted focus:border-mint/50"
+              />
+              {claiming && bio && (
+                <label className="flex items-center justify-center gap-2 text-xs text-muted">
+                  <input type="checkbox" checked={enableBio} onChange={(e) => setEnableBio(e.target.checked)} />
+                  Enable Touch ID / Face ID for next time
+                </label>
+              )}
+              <Btn onClick={submit} disabled={!ready || busy}>
+                {busy ? "Working…" : claiming ? "Create signer →" : "Sign in →"}
+              </Btn>
+            </>
           )}
-          <input
-            type="password"
-            placeholder={claiming ? "Choose a passphrase" : "Passphrase"}
-            value={passphrase}
-            onChange={(e) => setPassphrase(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && ready && !busy && submit()}
-            className="glass w-full rounded-full px-6 py-3 text-center outline-none placeholder:text-muted focus:border-mint/50"
-          />
-          <Btn onClick={submit} disabled={!ready || busy}>
-            {busy ? "Working…" : claiming ? "Create signer →" : "Sign in →"}
-          </Btn>
           <ErrMsg msg={err} />
         </div>
       </div>
