@@ -58,8 +58,6 @@ pub mod setup_transport;
 pub mod setup_ceremony;
 pub mod signer;
 pub mod signing_session;
-// Reusable rerandomized FROST signing driver over a WS3 Transport (frostd).
-pub mod sign_transport;
 pub mod state;
 pub mod transport;
 pub mod tx_finalize;
