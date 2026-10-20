@@ -17,7 +17,9 @@ FROSTD=http://127.0.0.1:2744
 NETWORK="${NETWORK:-testnet}"
 # testnet scans a public lightwalletd (no local node); regtest uses the loopback one.
 LWD="${LWD:-https://testnet.zec.rocks:443}"
-N=10 BASE=3600
+# How many signers testers can claim. Bounded by host resources, not the protocol; a single
+# vault still caps at the 16-member FROST limit. Raise with SIGNERS=N.
+N="${SIGNERS:-30}" BASE=3600
 PUBLIC="${PUBLIC_URL:?set PUBLIC_URL to the HTTPS address of the web wallet}"
 [[ "$PUBLIC" == https://* ]] || { echo "PUBLIC_URL must use HTTPS" >&2; exit 1; }
 [[ ! -e "$DATA" ]] || { echo "refusing to replace existing data: $DATA" >&2; exit 1; }
@@ -32,7 +34,7 @@ for i in $(seq 1 $N); do
   setsid "$BIN" --data "$DATA/$i" --port $((BASE+i)) --network "$NETWORK" \
     --lightwalletd-url "$LWD" --frostd-url "$FROSTD" $peers >"$DATA/$i.log" 2>&1 &
 done
-sleep 6
+sleep 10
 for i in $(seq 1 $N); do
   TOK[$i]=$(sed -n 's|.*/#||p' "$DATA/$i.log" | head -1)
   [ -z "${TOK[$i]}" ] && { echo "signer $i did not print a token:"; tail -3 "$DATA/$i.log"; exit 1; }

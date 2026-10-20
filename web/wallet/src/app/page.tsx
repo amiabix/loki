@@ -315,12 +315,10 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const ready = member !== "" && !!passphrase && (!claiming || !!name.trim());
   const submit = done(async () => {
     if (!ready) throw new Error("fill in the fields");
-    if (claiming) {
-      await signup(Number(member), name, passphrase);
-      if (bio && enableBio) await passkey.enable(Number(member), passphrase).catch(() => {});
-    } else {
-      await login(Number(member), passphrase);
-    }
+    if (claiming) await signup(Number(member), name, passphrase);
+    else await login(Number(member), passphrase);
+    // Enrol Touch ID on this device if asked (works on signup and on any later device).
+    if (bio && enableBio && !hasKey) await passkey.enable(Number(member), passphrase).catch(() => {});
   });
   const bioSignIn = done(async () => {
     await login(Number(member), await passkey.unlock(Number(member)));
@@ -380,10 +378,10 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
                 onKeyDown={(e) => e.key === "Enter" && ready && !busy && submit()}
                 className="glass w-full rounded-full px-6 py-3 text-center outline-none placeholder:text-muted focus:border-mint/50"
               />
-              {claiming && bio && (
+              {bio && !hasKey && (
                 <label className="flex items-center justify-center gap-2 text-xs text-muted">
                   <input type="checkbox" checked={enableBio} onChange={(e) => setEnableBio(e.target.checked)} />
-                  Enable Touch ID / Face ID for next time
+                  Enable Touch ID / Face ID on this device
                 </label>
               )}
               <Btn onClick={submit} disabled={!ready || busy}>
@@ -504,7 +502,7 @@ function CreateVault({
               onChange={(e) => setMembers(Number(e.target.value))}
               className="glass mt-1 w-full rounded-full px-5 py-2.5 text-center text-sm text-foreground outline-none bg-transparent"
             >
-              {range(2, 10).map((n) => (
+              {range(2, 16).map((n) => (
                 <option key={n} value={n} className="bg-black text-white">{n}</option>
               ))}
             </select>
