@@ -9,7 +9,8 @@ the historical run below.
 ## 20 October 2026: node-less public Testnet separate-member payment
 
 The separate-member CLI mined a 2-of-3 payment on public Testnet with no local node.
-Every chain read and the broadcast went to `https://testnet.zec.rocks:443`.
+Every chain read and the broadcast made by the Loki CLI went to
+`https://testnet.zec.rocks:443`; the explorer cross-check below is a separate source.
 
 - Setup: two fresh 2-of-3 vaults were created with `loki_setup_member` (identity,
   roster, `run` over a local courier, backup create/verify, `address`,
