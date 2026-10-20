@@ -227,7 +227,7 @@ function Btn({
 }) {
   const base = "w-full rounded-full px-7 py-3 font-medium transition disabled:opacity-40";
   const styles: Record<string, string> = {
-    mint: "bg-mint text-black hover:brightness-110",
+    mint: "bg-mint text-black hover:brightness-110 glow-mint",
     amber: "bg-amber/20 text-amber border border-amber/40 hover:bg-amber/30",
     danger: "bg-danger/20 text-danger border border-danger/40 hover:bg-danger/30",
     ghost: "border border-white/15 text-foreground hover:bg-white/10",
@@ -302,10 +302,16 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
 
   return (
     <FullScreen>
-      <div className="on-shader text-center">
-        <h1 className="text-6xl font-semibold tracking-tight">Loki</h1>
-        <p className="mt-3 text-muted">Sign in to your signer</p>
-        <div className="mx-auto mt-8 max-w-sm space-y-3">
+      <div className="panel w-full max-w-sm px-8 py-10 text-center">
+        <div className="mb-6 flex justify-center">
+          <span className="pill text-muted">
+            <span className="dot bg-mint text-mint" />
+            regtest signer
+          </span>
+        </div>
+        <h1 className="text-5xl font-semibold tracking-tight">Loki</h1>
+        <p className="mt-2 text-sm text-muted">Sign in to your signer</p>
+        <div className="mt-8 space-y-3">
           <select
             value={member}
             onChange={(e) => setMember(e.target.value === "" ? "" : Number(e.target.value))}

@@ -43,9 +43,43 @@ body {
 
 /* glass panel over the Black Hole */
 .glass {
-  background: rgba(10, 11, 15, 0.55);
-  border: 1px solid var(--border);
+  background: rgba(12, 13, 17, 0.6);
+  border: 1px solid rgba(255, 255, 255, 0.08);
   backdrop-filter: blur(14px);
+}
+
+/* Space-UI-style surface: a large, softly-bordered dark panel that gives content a defined
+   home over the shader. */
+.panel {
+  background: rgba(9, 10, 13, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 1.75rem;
+  backdrop-filter: blur(18px);
+  box-shadow: 0 24px 70px -24px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+/* small status pill (dark, bordered, optional colored dot) */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 9999px;
+  padding: 0.3rem 0.8rem;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  box-shadow: 0 0 8px currentColor;
+}
+
+/* soft glow for the one primary action, echoing Space UI's puffy CTA */
+.glow-mint {
+  box-shadow: 0 10px 34px -10px rgba(62, 230, 160, 0.55);
 }
 
 /* center-weighted scrim so content stays legible over the bright swirl */
