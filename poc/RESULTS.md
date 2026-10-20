@@ -6,6 +6,34 @@ artifact compatibility, pair selection, and current validation. This document re
 the historical run below.
 
 
+## 20 October 2026: node-less public Testnet separate-member payment
+
+The separate-member CLI mined a 2-of-3 payment on public Testnet with no local node.
+Every chain read and the broadcast went to `https://testnet.zec.rocks:443`.
+
+- Setup: two fresh 2-of-3 vaults were created with `loki_setup_member` (identity,
+  roster, `run` over a local courier, backup create/verify, `address`,
+  backup-finalize). The birth height, 4,522,219, came from `testnet-status`. Source
+  vault `utest18g5znprdvau8yp73wmjmthc73wq6hv7z4lj4remgwazraa65nnws92xkx4e68du23wzkmgdmnvsqaqk8jv3uml4n9ghked5mec0z4ct0`.
+- Funding: one external 12,500,000-zat Ironwood note. It became spendable after ten
+  confirmations, at height 4,522,292.
+- Payment: member 1 ran `prepare` for 5,000,000 zat to the independent recipient
+  vault, memo `loki node-less testnet`, fee 10,000, change 7,490,000. Members 1 and 2
+  ran `sign` at the same time. Member 3 ran `finish` and broadcast the transaction.
+- Txid `f30caee0673780829e5bf8f7952b2ee1ab0fc2124c4a1c567e05de82f90ea80c`, mined at
+  height 4,522,294 in block
+  `0000143267b4a928fd01704a4b19143237e12a6ab7b510089cfb31905f843684`.
+- After mining: `find-mined` reported the txid. `verify` (member 3) passed with 2
+  confirmations and later 5. `chain-check` passed for the mined block and the pinned
+  NU7 block. `receive` in the recipient vault independently decrypted the 5,000,000-zat
+  output. The CipherScan/ZecBlock explorer API, which is independent of zec.rocks,
+  reports the same height and block hash, with status `confirmed` and canonical.
+- During the run, zec.rocks once reported a tip 4 blocks behind its own estimate.
+  `connect_checked` refused it, as designed, and the next attempt succeeded.
+
+This run trusts one public lightwalletd for chain truth. That server can misreport
+confirmations or stall, but it cannot change the approved effects.
+
 > Historical experiment record. Node build/configuration details below describe the
 > original run. Current local-chain setup uses THS; see [harness/README.md](harness/README.md)
 > for current local-chain instructions.
