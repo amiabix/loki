@@ -78,6 +78,110 @@ HTTPS courier, independent relay operators, the recovery tool on Testnet, and th
 dashboard beyond relay setup. Confirmation counts in the UI come from the wallet
 scan of the same lightwalletd.
 
+## 20 October 2026: hosted setup, separate devices and recovery on public Testnet
+
+Three more Testnet journeys ran in one orb with no local node. Every chain read and
+broadcast went to `https://testnet.zec.rocks:443`. CipherScan, which is independent of
+zec.rocks, reports every txid below as confirmed at the same height and block.
+
+### Hosted setup and hosted relay payment
+
+- Stack: `communication/deploy/bringup.sh` started three relays and the admission
+  service, each with its own root, from a signed development bundle and the TEST
+  enrollment issuer.
+- `communication/harness/testnet_hosted_setup.py` ran the 2-of-3 Testnet ceremony
+  through admission and the relays: invites, joins, fingerprint agreement, DKG,
+  backups, final cards and activation votes. Vault `97dd9f27…d42a`, address
+  `utest170nry8pyk4e4plgarvg2tn96fequ6efx906zyzzdn95wfzkgc069j23ynpen2cu8trezm897kfgj2lw9k69f8vz6k5pd8jxz7v2ldjxt`.
+- Funding: 3,000,000 zat from the CLI recipient vault, txid
+  `8705552415443a6e84ef9cc353ad106578daeeafc4486f59fa215864d86102c7`, height 4,522,407.
+- Payment: `testnet_hosted_payment.py` sent the proposal, commitments, package and
+  shares over the relays. Members 1 and 2 checked the review and approved; member 3
+  finished. 1,000,000 zat to the CLI recipient vault, txid
+  `6c12462e6c39b11625f097005ea22bc62330502d924d50696621b328b50571e3`, mined at 4,522,427
+  in block `0000238af71a74263ea40941ee6ea3aad7e8eef5525cc3f58366a938c1975aa6`.
+  `confirm-mined` passed. The recipient's `receive` decrypted the output with 13
+  confirmations.
+- A second hosted payment funded the separate-device vault below (4,000,000 zat, txid
+  `d20ce9bfefcd60abc6ff729bc12f48f1f3b44c9e0522809b63afc520d55528a4`, height 4,522,455).
+- Bug fixed: hosted activation wrote `roster.json` without the network and birth
+  height that the certified fingerprint covers, so every payment tool refused a hosted
+  Testnet vault ("roster differs from sealed vault certificate"). Activation now writes
+  the document the fingerprint is computed from. The first vault's roster was
+  corrected by hand to that document. A fresh ceremony (vault `921250f7…ff46`) then
+  synced without any manual change.
+- Not proven: the hosted path through the member app's browser UI (the CLI harness
+  drove it), HTTPS between members and services (the bundle is development HTTP on
+  loopback), independent operators (one operator ran all four services), and a
+  production enrollment provider.
+
+### Separate devices, HTTPS setup courier, independently run relays
+
+- Each relay ran in its own container with its own state directory, signing key, run
+  ID and provisioning capability, initialized with public origin
+  `https://relayN.loki.test`. It listened only on its container's loopback, behind a
+  Caddy TLS front in the same network namespace. Certificates came from a private test
+  CA. Each relay's operator handed each member only its public manifest and
+  provisioning capability.
+- Each member ran `member_app.py --network testnet` in its own container, with its
+  own network namespace and its own private `/data`. The creator served the setup
+  courier with `--invite-port 8787 --invite-origin https://courier.loki.test` behind a
+  TLS front. Members trusted the system roots plus the test CA. From member 2's
+  container, member 1's app and raw courier ports and relay 1's backend port were all
+  refused, and a relay connection without the test CA failed verification. No
+  container could see another's state.
+- Vault `0db0bce5…1bd3` (fingerprint `c1607c74…3964`, identical in all three
+  devices). Setup covered joins over the HTTPS courier, agreement, DKG, the 24-word
+  check, activation and the final card check. All three devices showed address
+  `utest1lnwfdf87xg8pastku2202qazwyaymv4r5rfgaqxw5f9y6g35y0wzjaz2f3vrm2u0yvgwhef6thvdlhcx222t97ytczyyljmhcg657rrc`.
+- Relays: each device provisioned from its operator kit. The recipient-encrypted
+  relay configs were carried between devices. Every device reported three inboxes,
+  two peers and three live relays.
+- Payment: device 1 proposed 1,500,000 zat to hosted vault `921250f7…ff46`, memo
+  `loki separate devices`. Each device's payment worker delivered and committed over
+  the relays. Devices 1 and 2 showed identical verified reviews and approved, and
+  device 3 sent. Txid `36c2d37e8bef2c443b25bfebbf339c4af30c43ccb2170bdaddacab16b21cec35`
+  was mined at 4,522,475 in block
+  `00000c26c63e5886c453d954839802ee98efba91542842d0da41ac4951574a9d`.
+  - All three devices marked it confirmed, and each showed the 2,490,000-zat change
+    balance.
+  - Devices 1 and 2 found the txid from the input nullifiers.
+  - The recipient's `receive` decrypted the output with 8 confirmations.
+- What this simulation does not prove: the containers share one kernel, clock,
+  hardware and internet path, and the host's root user could read every device's
+  state. The relay operators were one person, not independent organizations. The
+  certificates came from a private CA, not a public one. The apps were driven through
+  their own loopback HTTP API, the same routes the page uses, not through a browser.
+  The program code was one read-only mount shared by every container. Invites, relay
+  kits and relay config files were carried between devices by the test driver, which
+  stood in for the members' out-of-band channels.
+
+### Recovery on Testnet
+
+- `wallet/recovery_tool.py` (its `RecoveryTool.sweep`, with approvals answered by a
+  callback that checked the recipient in each review) restored members 1 and 3 of the
+  browser-app vault `e9710685…1ec4` from their final cards and 24 words, each under a
+  new passphrase. Each member checked the same review, and the tool broadcast the
+  sweep of all 4,980,000 zat (fee 10,000) to hosted vault `97dd9f27…d42a`. Txid
+  `ac2f0c4081bd10e6630e2432706c0e49fae952747e9054cdd2a2e33001b457e9` was mined at 4,522,427.
+  Its immediate check said "not mined", as expected one block early. The recipient
+  vault's own sync then reported the txid at that height and included the swept
+  amount in its balance.
+- No code change was needed; the tool reads the network from the cards. Not proven:
+  the interactive prompts (the class was driven directly), the member app's "Restore
+  your membership" on Testnet, and a restored member signing an ordinary relay
+  payment.
+
+### Observed but not changed
+
+zec.rocks often disagreed with itself by one block between calls: "wallet scan at N
+differs from lightwalletd tip N-1; run again" and "lightwalletd tip is behind the
+scanned wallet". As agreed, Loki fails and asks to run again. App actions such as
+draft, send and balance failed on this several times and succeeded when retried. On
+Testnet, the app's payment list shows a worker-verified payment as "broadcast" until
+that member's next wallet sync sees it mined. The sync runs every 60 s while a vault
+is open in the page.
+
 > Historical experiment record. Node build/configuration details below describe the
 > original run. Current local-chain setup uses THS; see [harness/README.md](harness/README.md)
 > for current local-chain instructions.

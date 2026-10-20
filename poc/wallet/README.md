@@ -84,8 +84,10 @@ Hosted setup also accepts `--network testnet` with the signed operator bundle
 and enrollment issuer described below. Its certified roster uses the NU7
 activation block (4,465,026) as the scan start for every member. This is safe
 for deposits but can make the first scan slow. A local-courier Testnet payment
-through three browser apps was mined end to end (see `../RESULTS.md`); a hosted
-Testnet payment has not been. Use disposable test funds.
+through three browser apps was mined end to end, and so were a hosted Testnet setup
+and relay payment driven by `communication/harness/testnet_hosted_*.py` (see
+`../RESULTS.md`). The hosted path has not been run through the browser. Use
+disposable test funds.
 
 ## Local regtest
 
