@@ -38,7 +38,7 @@ use zeroize::Zeroizing;
 use zip321::{Payment, TransactionRequest};
 
 use crate::{member_state::MemberState, network::VaultNetwork};
-use zcash_client_backend::proto::service::{BlockId, Empty};
+use zcash_client_backend::proto::service::{BlockId, Empty, LightdInfo};
 use zcash_protocol::consensus::Parameters;
 
 type Database = WalletDb<Connection, VaultNetwork, SystemClock, UnwrapErr<SysRng>>;
@@ -197,19 +197,153 @@ pub fn lightwalletd_endpoint(url: &str) -> Result<tonic::transport::Endpoint, St
 
 pub type Lightwalletd = zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient<tonic::transport::Channel>;
 
-/// The lightwalletd a member syncs from: `LOKI_LIGHTWALLETD`, or on regtest the one THS runs
-/// beside the `LOKI_RPC` node (THS shifts RPC 18232 and lightwalletd 9067 by one offset).
+/// Public Testnet's lightwalletd when `LOKI_LIGHTWALLETD` names none.
+pub const TESTNET_LIGHTWALLETD: &str = "https://testnet.zec.rocks:443";
+
+/// Testnet's NU7 activation block hash in display order, as both zec.rocks and the ZecBlock
+/// explorer report it. A server on another chain or fork cannot return it.
+const TESTNET_NU7_HASH: &str = "000089ba27100beede16d64b34e3d1b626b428cb7ee9fe6dcfdc217ce24e78af";
+
+/// The lightwalletd a member syncs from: `LOKI_LIGHTWALLETD`; else on Testnet the public
+/// default; else on regtest the one THS runs beside the `LOKI_RPC` node (THS shifts RPC 18232
+/// and lightwalletd 9067 by one offset).
 pub fn lightwalletd_url(network: VaultNetwork) -> Option<String> {
     if let Ok(url) = std::env::var("LOKI_LIGHTWALLETD") {
         return Some(url);
     }
-    if network != VaultNetwork::Regtest {
-        return None;
+    if network == VaultNetwork::Testnet {
+        return Some(TESTNET_LIGHTWALLETD.into());
     }
     let rpc = std::env::var("LOKI_RPC").unwrap_or_else(|_| "127.0.0.1:18232".into());
     let (host, port) = rpc.rsplit_once(':')?;
     let port = port.parse::<u16>().ok()?.checked_sub(18232 - 9067)?;
     Some(format!("http://{host}:{port}"))
+}
+
+/// Connects to lightwalletd and refuses a server on another chain. On Testnet it also
+/// refuses a server that is off the NU7 branch, more than three blocks behind its own
+/// estimate of the tip, without an Ironwood tree, or with a different NU7 activation block.
+pub async fn connect_checked(
+    url: &str,
+    network: VaultNetwork,
+) -> Result<(Lightwalletd, LightdInfo), String> {
+    // rustls 0.23 has no default crypto provider; install one before any TLS handshake.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let channel = lightwalletd_endpoint(url)?
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .connect()
+        .await
+        .map_err(|e| format!("connect to lightwalletd: {e}"))?;
+    let mut client = Lightwalletd::new(channel);
+    let info = client
+        .get_lightd_info(Empty {})
+        .await
+        .map_err(|e| format!("lightwalletd info: {e}"))?
+        .into_inner();
+    // lightwalletd names regtest "test" too, so tell the chains apart by Sapling activation.
+    let sapling = network
+        .activation_height(zcash_protocol::consensus::NetworkUpgrade::Sapling)
+        .map(u64::from);
+    if info.chain_name != "test" || Some(info.sapling_activation_height) != sapling {
+        return Err(format!(
+            "lightwalletd serves another chain ({} with Sapling at {}), not this {} vault's",
+            info.chain_name,
+            info.sapling_activation_height,
+            network.label()
+        ));
+    }
+    if network == VaultNetwork::Testnet {
+        check_testnet_tip(&info)?;
+        let tree = client
+            .get_tree_state(BlockId { height: info.block_height, hash: vec![] })
+            .await
+            .map_err(|e| format!("lightwalletd tree state: {e}"))?
+            .into_inner();
+        if tree.height != info.block_height
+            || tree.ironwood_tree.is_empty()
+            || tree.ironwood_tree().is_err()
+        {
+            return Err("lightwalletd did not provide the Ironwood tree state".into());
+        }
+        let nu7 = client
+            .get_block(BlockId { height: u64::from(crate::network::TESTNET_NU7_BIRTH), hash: vec![] })
+            .await
+            .map_err(|e| format!("lightwalletd NU7 block: {e}"))?
+            .into_inner();
+        check_testnet_nu7_block(&nu7.hash)?;
+    }
+    Ok((client, info))
+}
+
+fn check_testnet_tip(info: &LightdInfo) -> Result<(), String> {
+    if !info.consensus_branch_id.trim_start_matches("0x").eq_ignore_ascii_case("77190ad9") {
+        return Err(format!(
+            "lightwalletd reports consensus branch {}, not Testnet NU7 (77190ad9)",
+            info.consensus_branch_id
+        ));
+    }
+    if info.block_height < u64::from(crate::network::TESTNET_NU7_BIRTH)
+        || info.estimated_height.saturating_sub(info.block_height) > 3
+    {
+        return Err(format!(
+            "lightwalletd is at {} but estimates the Testnet tip at {}; wait for it to catch up",
+            info.block_height, info.estimated_height
+        ));
+    }
+    Ok(())
+}
+
+/// `hash` is a compact block's hash in wire (reversed) order.
+fn check_testnet_nu7_block(hash: &[u8]) -> Result<(), String> {
+    let mut display = hash.to_vec();
+    display.reverse();
+    if hex::encode(display) != TESTNET_NU7_HASH {
+        return Err("lightwalletd has a different Testnet NU7 activation block".into());
+    }
+    Ok(())
+}
+
+/// This member's wallet scanned exactly to lightwalletd's tip, checked against lightwalletd's
+/// tree state there, with the Ironwood frontier that payment witnesses and anchors use.
+pub async fn sync_to_tip(
+    member: &MemberState,
+    owner: &Path,
+    passphrase: &str,
+    url: &str,
+) -> Result<(VaultWallet, Lightwalletd, u32, NonEmptyFrontier<MerkleHashOrchard>), String> {
+    let (wallet, mut client) = sync_member_wallet(member, owner, passphrase, url).await?;
+    let height = wallet.scanned_height()?.ok_or("wallet has not scanned any blocks")?;
+    let info = client
+        .get_lightd_info(Empty {})
+        .await
+        .map_err(|e| format!("lightwalletd info: {e}"))?
+        .into_inner();
+    if info.block_height != u64::from(height) {
+        return Err(format!(
+            "wallet scan at {height} differs from lightwalletd tip {}; run again",
+            info.block_height
+        ));
+    }
+    let tree_state = client
+        .get_tree_state(BlockId { height: u64::from(height), hash: vec![] })
+        .await
+        .map_err(|e| format!("lightwalletd tree state: {e}"))?
+        .into_inner();
+    if tree_state.network != info.chain_name
+        || tree_state.height != u64::from(height)
+        || tree_state.hash != wallet.scanned_hash(BlockHeight::from_u32(height))?
+    {
+        return Err("wallet scan is on a different chain than lightwalletd; run again".into());
+    }
+    let frontier = tree_state
+        .ironwood_tree()
+        .map_err(|e| format!("Ironwood tree state: {e}"))?
+        .to_frontier()
+        .value()
+        .cloned()
+        .ok_or("scanned Ironwood tree is empty")?;
+    Ok((wallet, client, height, frontier))
 }
 
 /// Opens this member's wallet, creating it at the vault's birth if needed, and scans it to
@@ -220,34 +354,8 @@ pub async fn sync_member_wallet(
     passphrase: &str,
     url: &str,
 ) -> Result<(VaultWallet, Lightwalletd), String> {
-    // rustls 0.23 has no default crypto provider; install one before any TLS handshake.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let channel = lightwalletd_endpoint(url)?
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30))
-        .connect()
-        .await
-        .map_err(|e| format!("connect to lightwalletd: {e}"))?;
-    let mut client = Lightwalletd::new(channel);
+    let (mut client, info) = connect_checked(url, member.network).await?;
     let birth = member.wallet_birth();
-    let info = client
-        .get_lightd_info(Empty {})
-        .await
-        .map_err(|e| format!("lightwalletd info: {e}"))?
-        .into_inner();
-    // lightwalletd names regtest "test" too, so tell the chains apart by Sapling activation.
-    let sapling = member
-        .network
-        .activation_height(zcash_protocol::consensus::NetworkUpgrade::Sapling)
-        .map(u64::from);
-    if info.chain_name != "test" || Some(info.sapling_activation_height) != sapling {
-        return Err(format!(
-            "lightwalletd serves another chain ({} with Sapling at {}), not this {} vault's",
-            info.chain_name,
-            info.sapling_activation_height,
-            member.network.label()
-        ));
-    }
     if info.block_height < u64::from(birth) {
         return Err(format!("lightwalletd is below this vault's birth height {birth}"));
     }

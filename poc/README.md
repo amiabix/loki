@@ -21,26 +21,34 @@ result documents, which are the authority.
 
 The separate-member CLI accepts a `testnet` roster for a narrow two-member
 approval and a third-member finish. The local member app carries that network
-through create, join, backup, review, approval and send. Both paths need a fully
-synced local NU7 Testnet Zebra node. The CLI uses a shared courier directory
-and its volatile signing attempt; both approvers must be online. The browser
-path uses the relay-backed signer and needs each member's relay connection.
-Neither path has **yet** mined a public
-Testnet payment. Use disposable Testnet funds only, and do not call it a released
-wallet.
+through create, join, backup, review, approval and send. Neither path needs a
+local node: every chain read and broadcast goes to one lightwalletd,
+`LOKI_LIGHTWALLETD` or by default `https://testnet.zec.rocks:443`. The CLI uses
+a shared courier directory and its volatile signing attempt; both approvers must
+be online. The browser path uses the relay-backed signer and needs each member's
+relay connection. Use disposable Testnet funds only, and do not call it a
+released wallet.
 
-From `poc/`, first run `cargo build --locked --bins` and
-`python3 testnet.py --rpc http://127.0.0.1:18232 --cookie-file /path/to/zebra/.cookie`.
-The preflight checks genesis, NU7 branch, sync lag, and Ironwood tree availability.
-Set `LOKI_TESTNET_COOKIE_FILE` to the same owner-only cookie path; optionally set
-`LOKI_TESTNET_RPC` to a loopback `host:port` (default `127.0.0.1:18232`). Never put
-RPC credentials in a URL or command argument.
+From `poc/`, first run `cargo build --locked --bins --features relay-communication`
+and `target/debug/loki_setup_member testnet-status`. Every Testnet command makes
+the same checks before it trusts the server: chain `test` with Testnet's Sapling
+height, consensus branch `77190ad9`, a tip at most three blocks behind the
+server's own estimate, a parseable Ironwood tree, and the pinned NU7 activation
+block (4,465,026,
+`000089ba27100beede16d64b34e3d1b626b428cb7ee9fe6dcfdc217ce24e78af`).
+`testnet-status` prints the tip height to use as the vault's birth height.
+
+That server is the only source of chain truth. It can lie about confirmations or
+stall, but it cannot steal funds or change the approved effects, which every
+signer checks against its own wallet scan and the candidate. `verify` and
+`receive` ask it for one transaction by txid, which tells the server which
+payment the vault cares about. Both are acceptable for Testnet, not for mainnet.
 
 1. Each member runs `loki_setup_member identity <member-dir> <id> <passphrase-file>`
    on their own files and shares only the printed public identity. IDs are 1, 2,
    and 3. Keep each passphrase file at mode `0600`.
 2. Assemble one identical `roster.json` with a fresh random 32-byte hex `vault`,
-   `"threshold":2`, `"network":"testnet"`, `"birth_height":<preflight height>`,
+   `"threshold":2`, `"network":"testnet"`, `"birth_height":<testnet-status height>`,
    and the three printed identities in `members`. No one funds the vault until
    everyone has finished backup. Every member independently runs
    `loki_setup_member fingerprint roster.json` and compares the result through a
@@ -52,21 +60,23 @@ RPC credentials in a URL or command argument.
    address only after the confirmations. The exact argument order and recovery
    sequence are exercised in `tests/setup_processes.rs` and `run-member-payment.py`.
 4. Fund a single Ironwood note with a small amount of Testnet ZEC from an external
-   wallet, then run `loki_wallet_sync <member-dir> <passphrase-file> roster.json
-   <lightwalletd-url>` and check `loki_member_payment balance <member-dir>
-   <passphrase-file> roster.json`. Run `prepare <member-dir> <passphrase-file> roster.json
+   wallet, then run `loki_wallet_sync <member-dir> <passphrase-file> roster.json`
+   and check `loki_member_payment balance <member-dir> <passphrase-file>
+   roster.json`. Run `prepare <member-dir> <passphrase-file> roster.json
    <shared-payment-dir> <recipient-Testnet-UA> <amount-zat> <memo> AB`.
    Members 1 and 2 each run `loki_member_payment sign <their-member-dir>
    <their-passphrase-file> roster.json <shared-payment-dir>` at the same time and
    explicitly approve the reviewed effects. Member 3 runs the same prefix with
-   `finish` in place of `sign` and appends the same `<lightwalletd-url>`.
-   After mining, member 3 syncs the indexed wallet and runs `verify` with
-   the mined txid appended.
+   `finish` in place of `sign`. Spending commands require the wallet scan to
+   equal the server's tip; if a block arrives mid-command they stop with "run
+   again". After mining, `find-mined` with the same prefix reports the txid,
+   and member 3 runs `verify` with the mined txid appended.
 
 Testnet vault state binds the network and birth height into the roster fingerprint.
-Balance and spending use the same encrypted, indexed wallet database. Sync it before
-spending; the finisher checks its scanned block hash against lightwalletd and builds
-witnesses from the stored tree data. ZIP 2005 key derivation
+Balance and spending use the same encrypted, indexed wallet database. Each
+spending command syncs it to lightwalletd's tip, checks the scanned block hash
+against lightwalletd's tree state there, and builds witnesses and the anchor from
+that tree. ZIP 2005 key derivation
 and the recovery tool still need independent review and a public Testnet recovery
 spend before real custody use.
 

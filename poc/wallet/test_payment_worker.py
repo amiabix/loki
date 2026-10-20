@@ -137,6 +137,26 @@ class PaymentWorkerTest(unittest.TestCase):
         self.assertEqual(refused, ["review", "approve-reviewed", "finish", "approve", "sign"])
         self.assertFalse([call for call in self.calls if call[0] and call[2] != "features" and call[2] not in refused])
 
+    def test_worker_may_scan_the_testnet_wallet_before_commit_package_and_verify(self):
+        worker = self.wallet.payment_worker
+        results = []
+
+        def attempt():
+            worker.local.worker = True
+            for binary, action in (("loki_member_payment", "balance"),
+                                   ("loki_wallet_sync", "/member/vaults/" + self.vault),
+                                   ("loki_wallet_sync", "finish")):
+                try:
+                    worker.check(binary, action)
+                    results.append((action, "allowed"))
+                except PermissionError:
+                    results.append((action, "refused"))
+        thread = threading.Thread(target=attempt)
+        thread.start()
+        thread.join(10)
+        self.assertEqual(results, [("balance", "allowed"), ("/member/vaults/" + self.vault, "allowed"),
+                                   ("finish", "refused")])
+
     def test_lock_stops_a_running_native_step_within_five_seconds(self):
         os.environ["FAKE_SLOW"] = "commit"
         self.addCleanup(os.environ.pop, "FAKE_SLOW", None)

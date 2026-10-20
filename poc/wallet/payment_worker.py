@@ -27,7 +27,11 @@ ALLOWED = frozenset({
     ("loki_member_payment", "tip"),
     ("loki_member_payment", "chain-check"),
     ("loki_member_payment", "features"),
+    # Testnet scans the member wallet before commit, package and verify.
+    ("loki_member_payment", "balance"),
 })
+# Read-only chain sync; its first argument is a member directory, not a command.
+READ_ONLY_BINARIES = frozenset({"loki_wallet_sync"})
 NEVER = frozenset({"review", "approve-reviewed", "finish"})
 # Payment phases in which a payment still needs work from some member.
 SETTLED = frozenset({"confirmed", "draft"})
@@ -63,7 +67,8 @@ class PaymentWorker:
         return getattr(self.local, "worker", False)
 
     def check(self, binary_name, action):
-        if self.on_worker() and (action in NEVER or (binary_name, action) not in ALLOWED):
+        if self.on_worker() and (action in NEVER or ((binary_name, action) not in ALLOWED
+                                                     and binary_name not in READ_ONLY_BINARIES)):
             raise PermissionError(f"The payment worker may not run {binary_name} {action}")
 
     # ── locks: one per vault, user actions first ─────────────────────────────

@@ -17,16 +17,16 @@ use loki_poc::signer::local::LocalSigner;
 use loki_poc::signer::secure_element::SoftwareSecureElement;
 use loki_poc::signer::wysiwys;
 use loki_poc::signer::{CandidateRef, Network as SignerNetwork, Session, Signer};
-use loki_poc::wallet_store::{sync_member_wallet, Lightwalletd};
+use loki_poc::network::VaultNetwork;
+use loki_poc::wallet_store::{lightwalletd_url, sync_member_wallet, sync_to_tip, Lightwalletd};
 
 use orchard::keys::Scope;
 use reddsa_frost::frost::redpallas as frost;
-use zcash_client_backend::proto::service::{BlockId, Empty, RawTransaction};
+use zcash_client_backend::proto::service::{Empty, RawTransaction};
 use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::memo::MemoBytes;
 use zcash_protocol::value::Zatoshis;
 
-const URL: &str = "https://testnet.zec.rocks:443";
 const AMOUNT: u64 = 2_000_000;
 
 /// Copied verbatim from `loki_member_payment::prove` (lines 932-979): apply anchor +
@@ -83,48 +83,16 @@ fn run() -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
 
-    // 2. Incremental sync of member-1's wallet.
-    let (mut wallet, mut client): (_, Lightwalletd) =
-        rt.block_on(sync_member_wallet(&m1, &dir1, pass1s, URL))?;
-    let height = wallet
-        .scanned_height()?
-        .ok_or("wallet has not scanned any blocks")?;
+    // 2. Sync member-1's wallet to lightwalletd's tip and take the Ironwood frontier there.
+    let url = lightwalletd_url(VaultNetwork::Testnet).ok_or("no Testnet lightwalletd")?;
+    let (mut wallet, mut client, height, frontier) =
+        rt.block_on(sync_to_tip(&m1, &dir1, pass1s, &url))?;
     eprintln!("synced member-1 wallet to height {height}");
-
-    // 3. Node-less tree state -> frontier + anchor. Guard that the wallet scan is caught up
-    // to the tip and agrees with lightwalletd's tree state at `height` (same checks the
-    // reference `finish` uses), so the witnesses and anchor are consistent.
-    let info = rt
-        .block_on(client.get_lightd_info(Empty {}))
-        .map_err(|e| format!("lightwalletd info: {e}"))?
-        .into_inner();
-    if info.block_height != u64::from(height) {
-        return Err(format!(
-            "wallet scan at {height} is behind lightwalletd tip {}; rerun",
-            info.block_height
-        ));
-    }
-    let tree_state = rt
-        .block_on(client.get_tree_state(BlockId { height: u64::from(height), hash: vec![] }))
-        .map_err(|e| format!("tree state: {e}"))?
-        .into_inner();
-    if tree_state.network != info.chain_name
-        || tree_state.height != u64::from(height)
-        || tree_state.hash != wallet.scanned_hash(BlockHeight::from_u32(height))?
-    {
-        return Err("wallet scan is on a different chain than lightwalletd; rerun".into());
-    }
-    let tree = tree_state
-        .ironwood_tree()
-        .map_err(|e| format!("Ironwood tree state: {e}"))?;
-    let frontier = tree
-        .to_frontier()
-        .value()
-        .cloned()
-        .ok_or("scanned Ironwood tree is empty")?;
-    // Anchor the wallet-generated witnesses root to is the depth-padded commitment-tree
-    // root (`tree.root()`), NOT the natural-level `frontier.root(None)`.
-    let anchor = tree.root().to_bytes();
+    // 3. The anchor the wallet-generated witnesses root to is the depth-32 tree root,
+    // NOT the natural-level `frontier.root(None)`.
+    let anchor = frontier
+        .root(Some((orchard::NOTE_COMMITMENT_TREE_DEPTH as u8).into()))
+        .to_bytes();
 
     // 4. Select notes + ZIP-317 fee/change via the wallet's own proposal. The seam signs
     // one spend per single-use nonce, so a multi-note selection runs the two FROST rounds
@@ -328,7 +296,7 @@ fn run() -> Result<(), String> {
             .into_inner();
         eprintln!("poll {attempt}: chain tip {}", info.block_height);
         let (w2, _c2): (_, Lightwalletd) =
-            rt.block_on(sync_member_wallet(&m1, &dir1, pass1s, URL))?;
+            rt.block_on(sync_member_wallet(&m1, &dir1, pass1s, &url))?;
         if let Some(h) = w2.mined_height(txid)? {
             let tip = w2.scanned_height()?.unwrap_or(u32::from(h));
             confirmations = tip.saturating_sub(u32::from(h)) + 1;

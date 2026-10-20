@@ -3,27 +3,34 @@ use std::{env, fs, path::Path};
 use loki_poc::{
     member_state,
     payment_manifest::MAX_INPUTS,
-    wallet_store::sync_member_wallet,
+    wallet_store::{lightwalletd_url, sync_member_wallet},
 };
 use zcash_client_backend::proto::service::Empty;
+use zcash_primitives::transaction::TxId;
 use zeroize::Zeroizing;
 
 async fn sync(args: &[String]) -> Result<(), String> {
-    if args.len() != 4 {
-        return Err("usage: loki_wallet_sync <member-dir> <passphrase-file> <roster.json> <lightwalletd-url>".into());
+    if args.len() < 3 {
+        return Err("usage: loki_wallet_sync <member-dir> <passphrase-file> <roster.json> [lightwalletd-url] [txid...]".into());
     }
+    // Txids whose mined height the caller wants from this scan, in display order.
+    let txids = &args[if args.get(3).is_some_and(|arg| arg.contains("://")) { 4 } else { 3 }..];
     let member = member_state::open(
         Path::new(&args[0]),
         Path::new(&args[1]),
         Path::new(&args[2]),
     )?;
+    let url = match args.get(3).filter(|arg| arg.contains("://")) {
+        Some(url) => url.clone(),
+        None => lightwalletd_url(member.network).ok_or("set LOKI_LIGHTWALLETD")?,
+    };
     let passphrase =
         Zeroizing::new(fs::read_to_string(&args[1]).map_err(|e| format!("read passphrase: {e}"))?);
     let (mut wallet, mut client) = sync_member_wallet(
         &member,
         Path::new(&args[0]),
         passphrase.trim_end_matches(['\r', '\n']),
-        &args[3],
+        &url,
     )
     .await?;
     let height = wallet
@@ -39,6 +46,16 @@ async fn sync(args: &[String]) -> Result<(), String> {
     if chain_tip < u64::from(height) {
         return Err("lightwalletd tip is behind the scanned wallet".into());
     }
+    let mut mined = serde_json::Map::new();
+    for txid in txids {
+        let mut bytes: [u8; 32] = hex::decode(txid)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or("txid must be 32 hexadecimal bytes")?;
+        bytes.reverse();
+        let height = wallet.mined_height(TxId::from_bytes(bytes))?.map(u32::from);
+        mined.insert(txid.to_ascii_lowercase(), serde_json::json!(height));
+    }
     println!(
         "{}",
         serde_json::json!({
@@ -48,6 +65,7 @@ async fn sync(args: &[String]) -> Result<(), String> {
             "chain_tip": chain_tip,
             "balance_zat": balance,
             "max_spendable_zat": wallet.max_spendable(MAX_INPUTS),
+            "mined": mined,
         })
     );
     Ok(())

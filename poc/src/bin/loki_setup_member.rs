@@ -13,8 +13,9 @@ use std::{
 use bip39::{Language, Mnemonic};
 use blake2b_simd::Params;
 use loki_poc::{
-    distributed_setup::Member, member_state::Roster, network::VaultNetwork, rpc::Rpc,
-    setup_transport::Identity, state::MemberDir, vault, zip2005,
+    distributed_setup::Member, member_state::Roster, network::VaultNetwork,
+    setup_transport::Identity, state::MemberDir, vault,
+    wallet_store::{connect_checked, lightwalletd_url}, zip2005,
 };
 use rand_core::{OsRng, RngCore};
 use reddsa_frost::frost::redpallas as frost;
@@ -806,6 +807,16 @@ fn restore(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The public Testnet tip, from a lightwalletd that passes `connect_checked`.
+fn testnet_height() -> Result<u64, String> {
+    let url = lightwalletd_url(VaultNetwork::Testnet).ok_or("no Testnet lightwalletd")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("start lightwalletd client: {e}"))?;
+    Ok(runtime.block_on(connect_checked(&url, VaultNetwork::Testnet))?.1.block_height)
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     if args.len() != 5 {
         return Err("run <member-dir> <passphrase-file> <roster.json> <exchange-dir> <expected-fingerprint>".into());
@@ -822,12 +833,9 @@ fn run(args: &[String]) -> Result<(), String> {
     )?;
     let roster = Roster::load(Path::new(&args[2]))?;
     if roster.network == VaultNetwork::Testnet {
-        let tip = Rpc::testnet()?
-            .json("getblockcount", "[]")?
-            .as_u64()
-            .ok_or("Testnet node did not report a height")?;
+        let tip = testnet_height()?;
         if u64::from(roster.birth_height.ok_or("missing birth height")?) > tip + 1 {
-            return Err("Testnet birth height is ahead of the node".into());
+            return Err("Testnet birth height is ahead of lightwalletd".into());
         }
     }
     if hex::encode(roster.fingerprint()) != args[4] {
@@ -995,12 +1003,9 @@ fn main() {
         Some("identity-public") => identity_public(&args[1..]),
         Some("profile-create") => profile_create(&args[1..]),
         Some("profile-open") => profile_open(&args[1..]),
-        Some("testnet-status") if args.len() == 1 => (|| {
-            let rpc = Rpc::testnet()?;
-            let height = rpc.json("getblockcount", "[]")?.as_u64().ok_or("Testnet height missing")?;
+        Some("testnet-status") if args.len() == 1 => testnet_height().map(|height| {
             println!("{}", serde_json::json!({"network": "testnet", "height": height}));
-            Ok(())
-        })(),
+        }),
         Some("address") => address(&args[1..]),
         Some("validate-roster") => validate_roster(&args[1..]),
         Some("backup-create") => backup_create(&args[1..]),
