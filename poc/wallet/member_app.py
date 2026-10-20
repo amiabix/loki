@@ -2657,7 +2657,7 @@ def serve(wallet, port, dashboard_port=None, invite_port=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Member vault app")
     parser.add_argument("--network", choices=("regtest", "testnet"), default="regtest")
-    parser.add_argument("--lightwalletd-url", help="HTTPS Testnet lightwalletd endpoint for vault scan and broadcast")
+    parser.add_argument("--lightwalletd-url", help="lightwalletd endpoint for every chain read and broadcast (Testnet default: https://testnet.zec.rocks:443)")
     parser.add_argument("--wallet-sync-interval", type=float, default=60,
                         help="seconds between background Testnet wallet scans (default: 60)")
     parser.add_argument("--data", type=Path, required=True, help="private app data directory")
@@ -2695,6 +2695,9 @@ if __name__ == "__main__":
         origin = f"http://127.0.0.1:{args.invite_port}"
     if origin and not args.invite_port:
         parser.error("--invite-origin needs --invite-port to serve")
+    if args.lightwalletd_url:
+        # Every native command this app starts reads the chain from the same endpoint.
+        os.environ["LOKI_LIGHTWALLETD"] = args.lightwalletd_url
     serve(Accounts(args.data, args.exchange, invite_origin=origin, transport=args.transport,
                    operator_bundle=args.operator_bundle, operator_key=args.operator_key,
                    enrollment_grant=args.enrollment_grant, development_http=args.development_http,

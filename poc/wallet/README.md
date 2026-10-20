@@ -41,17 +41,19 @@ python3 -m unittest test_member_app test_wired_ui
 
 The same member app can create a Testnet vault, check backups, receive, review,
 approve, and send. Start one process per installation, with a separate private
-data directory and browser window. Balance and payment actions need a synced NU7
-Zcash Testnet node on loopback. Local courier creation also requires that node
-to choose the vault's birth block; hosted creation uses the fixed NU7 activation
-block. The node's RPC cookie must be an owner-only file.
+data directory and browser window. No local node is needed: balance, payment,
+confirmation and local courier creation (which takes the vault's birth block from
+the current tip) all use one lightwalletd. `--lightwalletd-url` names it and is
+passed to every native command as `LOKI_LIGHTWALLETD`; native commands otherwise
+default to `https://testnet.zec.rocks:443`. Hosted creation uses the fixed NU7
+activation block. Each command first checks that the server is on Testnet's NU7
+branch, close to its tip, and has the pinned NU7 activation block.
 
 ```sh
 cd poc
 cargo build --locked --bins --features relay-communication
-export LOKI_TESTNET_RPC=127.0.0.1:18232
-export LOKI_TESTNET_COOKIE_FILE=/path/to/your/testnet-rpc.cookie
 python3 wallet/member_app.py --network testnet \
+  --lightwalletd-url https://testnet.zec.rocks:443 \
   --data /path/to/member-1 --exchange /path/to/setup-courier --port 8801
 ```
 
@@ -70,8 +72,13 @@ locks the previous profile, so unlock an account to use its vaults. All accounts
 in one app use the app's selected network. Renaming, deleting, and moving
 accounts between networks are not available yet.
 
-For members on separate machines, each app needs its own local Testnet node or
-loopback RPC tunnel. The local setup courier needs a verified HTTPS front and
+That server is the only source of chain truth for the app. It can lie about
+confirmations or stall, but it cannot steal funds or change approved effects.
+Checking a payment asks it for that txid, so it learns which transaction the
+vault cares about. This is acceptable for Testnet, not for mainnet.
+
+For members on separate machines, each app needs only network access to
+lightwalletd. The local setup courier needs a verified HTTPS front and
 `--invite-port` plus `--invite-origin` on the creator's app, as described below.
 Hosted setup also accepts `--network testnet` with the signed operator bundle
 and enrollment issuer described below. Its certified roster uses the NU7
@@ -440,8 +447,8 @@ python3 wallet/member_app.py --data /PRIVATE/NEW/MEMBER --exchange /PRIVATE/LOCA
 ```
 
 Add `--network testnet` for a hosted Testnet vault, and use it on every member's
-app. Each member still supplies their own loopback Testnet RPC settings for
-balance and payment actions. A wrong-network invitation is refused before the
+app. Balance and payment actions use the lightwalletd described under Public
+Testnet UI; no local node is needed. A wrong-network invitation is refused before the
 member's identity or claim is saved.
 
 The exchange placeholder is retained for compatibility with local startup arguments; hosted vault creation and payment handoff do not use a shared courier. Supply a scoped `--enrollment-grant` only when it belongs to the saved pending creator identity. A configured issuer receives the public creator key, selected policy and operator bundle path and returns the signed bounded grant on stdout. The product's production authentication/enrollment provider remains a deployment decision. Operator capabilities and issuer private keys stay off the signer. Development loopback requires explicit `--development-http`; production verifies HTTPS and the signed bundle.

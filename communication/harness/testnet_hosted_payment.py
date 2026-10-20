@@ -11,7 +11,6 @@ import time
 
 ROOT = Path.home() / "tn-ceremony-state"
 BIN = Path.home() / "loki/poc/target/debug"
-LIGHTWALLETD = "https://testnet.zec.rocks:443"
 ADDRESS = "utest1489sr06ervmjft2fv0gyhy7u9esv7lxmx787g62e5cvyg70pyzy3crn7h22g9e4kqhcfvq5l055esh9rrcrhs67fc5sp2wc0lsfzsq7s"
 AMOUNT = 5_000_000
 MEMO = "loki testnet"
@@ -20,10 +19,8 @@ PENDING = re.compile(r"error: waiting for member [1-3] (Commitment|Package|Share
 
 
 def run(argv, timeout=180, pending=False):
-    env = os.environ.copy()
-    env["LOKI_LIGHTWALLETD"] = LIGHTWALLETD
     result = subprocess.run(list(map(str, argv)), cwd=Path.home() / "loki/poc",
-                            env=env, capture_output=True, text=True, timeout=timeout)
+                            capture_output=True, text=True, timeout=timeout)
     if result.returncode:
         if pending and PENDING.fullmatch(result.stderr):
             return None
@@ -48,7 +45,7 @@ def relay(slot, action, *extra):
 
 
 def sync(slot):
-    result = json.loads(run([BIN / "loki_wallet_sync", *member(slot), LIGHTWALLETD], timeout=600))
+    result = json.loads(run([BIN / "loki_wallet_sync", *member(slot)], timeout=600))
     print(json.dumps({"stage": "sync", "member": slot, **result}), flush=True)
     return result
 
@@ -169,7 +166,7 @@ def main():
             pump()
         print(json.dumps({"stage": "finish-check", "output": ready(3, "finish-check")}), flush=True)
         sync(3)
-        output = payment(3, works[3], "finish", LIGHTWALLETD, timeout=900)
+        output = payment(3, works[3], "finish", timeout=900)
         match = re.search(r"broadcast txid=([0-9a-f]{64})", output)
         if not match:
             raise RuntimeError(f"finish returned no broadcast txid: {output}")

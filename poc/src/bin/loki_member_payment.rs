@@ -20,7 +20,10 @@ use loki_poc::{
     payment_manifest::{validate_roster, MAX_INPUTS},
     rpc::Rpc,
     scan,
-    wallet_store::{lightwalletd_url, sync_member_wallet, VaultWallet},
+    wallet_store::{
+        connect_checked, lightwalletd_url, sync_member_wallet, sync_to_tip, Lightwalletd,
+        VaultWallet,
+    },
     signing_session::{
         aggregate_and_apply, commitments_from_message, AttemptId, Mailbox, MessageKind,
         OpenedMessage, PackagePayload, SessionContext, SigningSession,
@@ -35,7 +38,11 @@ use reddsa_frost::frost::redpallas as frost;
 use serde_json::json;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use zcash_client_backend::proto::service::{BlockId, Empty, RawTransaction};
+use zcash_client_backend::proto::{
+    compact_formats::CompactBlock,
+    service::{BlockId, BlockRange, LightdInfo, RawTransaction, TxFilter},
+};
+use zcash_primitives::block::BlockHash;
 use zcash_primitives::transaction::TxId;
 use zcash_client_backend::wallet::LockOwner;
 use zcash_protocol::consensus::BlockHeight;
@@ -86,11 +93,76 @@ fn manifest(path: &Path, network: VaultNetwork) -> Result<(SessionContext, Inten
     )
 }
 
-fn member_rpc(member: &MemberState) -> Result<Rpc, String> {
-    match member.network {
-        VaultNetwork::Regtest => Ok(Rpc::regtest()),
-        VaultNetwork::Testnet => Rpc::testnet(),
+/// A runtime and a checked public Testnet lightwalletd client.
+fn testnet_lightwalletd() -> Result<(tokio::runtime::Runtime, Lightwalletd, LightdInfo), String> {
+    let runtime = runtime()?;
+    let url = lightwalletd_url(VaultNetwork::Testnet).ok_or("no Testnet lightwalletd")?;
+    let (client, info) = runtime.block_on(connect_checked(&url, VaultNetwork::Testnet))?;
+    Ok((runtime, client, info))
+}
+
+/// A `GetTransaction` height: 0 means the mempool and `u64::MAX` a block off the main chain.
+fn mined_height(height: u64) -> Option<u32> {
+    match height {
+        0 | u64::MAX => None,
+        height => u32::try_from(height).ok(),
     }
+}
+
+/// A display-order (RPC) txid as the wallet's `TxId`.
+fn display_txid(txid: &str) -> Result<TxId, String> {
+    let mut bytes: [u8; 32] = hex::decode(txid)
+        .map_err(|_| "invalid txid")?
+        .try_into()
+        .map_err(|_| "txid must be 32 bytes")?;
+    bytes.reverse();
+    Ok(TxId::from_bytes(bytes))
+}
+
+/// A regtest transaction's raw bytes from the node.
+fn node_transaction(rpc: &Rpc, txid: &str) -> Result<Vec<u8>, String> {
+    hex::decode(
+        rpc.json("getrawtransaction", &format!("[\"{txid}\",0]"))?
+            .as_str()
+            .ok_or("node returned no transaction bytes")?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// A Testnet transaction's bytes, height, confirmations and block hash. lightwalletd supplies
+/// the bytes and height; this member's freshly synced wallet must index the transaction at
+/// that height and supplies the depth and the block hash, which lightwalletd's block must match.
+fn testnet_mined(
+    member: &MemberState,
+    owner: &Path,
+    pass: &str,
+    txid: TxId,
+) -> Result<(Vec<u8>, u32, u64, String), String> {
+    let runtime = runtime()?;
+    let url = lightwalletd_url(VaultNetwork::Testnet).ok_or("no Testnet lightwalletd")?;
+    let (wallet, mut client) = runtime.block_on(sync_member_wallet(member, owner, pass, &url))?;
+    let raw = runtime
+        .block_on(client.get_transaction(TxFilter { block: None, index: 0, hash: txid.as_ref().to_vec() }))
+        .map_err(|e| format!("lightwalletd transaction: {e}"))?
+        .into_inner();
+    let height = mined_height(raw.height).ok_or("transaction is not mined")?;
+    if wallet.mined_height(txid)? != Some(BlockHeight::from_u32(height)) {
+        return Err("payment confirmation is not in the wallet index at lightwalletd's height; run again".into());
+    }
+    let tip = wallet.scanned_height()?.ok_or("wallet has not scanned any blocks")?;
+    let confirmations = tip
+        .checked_sub(height)
+        .ok_or("wallet scan is behind the mined transaction; run again")?
+        + 1;
+    let hash = wallet.scanned_hash(BlockHeight::from_u32(height))?;
+    let block = runtime
+        .block_on(client.get_block(BlockId { height: u64::from(height), hash: vec![] }))
+        .map_err(|e| format!("lightwalletd block: {e}"))?
+        .into_inner();
+    if BlockHash::try_from_slice(&block.hash).map(|block| block.to_string()) != Some(hash.clone()) {
+        return Err("payment confirmation was reorganized; run again".into());
+    }
+    Ok((raw.data, height, u64::from(confirmations), hash))
 }
 
 /// This member's wallet, first synced from lightwalletd when one is configured.
@@ -110,10 +182,18 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|e| format!("start lightwalletd client: {e}"))
 }
 
-/// The wallet scan at the node's tip, checked against the node's own tree and block hash.
+/// The wallet scan at the chain tip, checked against the chain's own tree and block hash:
+/// the regtest node's, or on Testnet lightwalletd's.
 fn synced_wallet(
-    member: &MemberState, owner: &Path, pass: &str, rpc: &Rpc,
+    member: &MemberState, owner: &Path, pass: &str,
 ) -> Result<(VaultWallet, u32, NonEmptyFrontier<MerkleHashOrchard>), String> {
+    if member.network == VaultNetwork::Testnet {
+        let url = lightwalletd_url(VaultNetwork::Testnet).ok_or("no Testnet lightwalletd")?;
+        let (wallet, _, height, frontier) =
+            runtime()?.block_on(sync_to_tip(member, owner, pass, &url))?;
+        return Ok((wallet, height, frontier));
+    }
+    let rpc = Rpc::regtest();
     let wallet = wallet(member, owner, pass)?;
     let height = wallet.scanned_height()?.ok_or("wallet has not scanned any blocks")?;
     if rpc.json("getblockcount", "[]")?.as_u64() != Some(u64::from(height)) {
@@ -287,8 +367,7 @@ fn prepare(args: &[String], sweep: bool) -> Result<(), String> {
     }
     let work = Path::new(&args[3]);
     private_work(work)?;
-    let rpc = member_rpc(&member)?;
-    let (mut wallet, tip, _) = synced_wallet(&member, &owner, &pass, &rpc)?;
+    let (mut wallet, tip, _) = synced_wallet(&member, &owner, &pass)?;
     let recipient = vault::orchard_receiver_from_ua(&args[4], member.network.network_type())?;
     let memo_text = &args[if sweep { 5 } else { 6 }];
     let memo = MemoBytes::from_bytes(memo_text.as_bytes()).map_err(|e| format!("memo: {e:?}"))?;
@@ -422,8 +501,7 @@ fn candidate(
     {
         return Err("candidate needs one commitment batch from each selected peer".into());
     }
-    let rpc = member_rpc(member)?;
-    let (wallet, height, frontier) = synced_wallet(member, owner, pass, &rpc)?;
+    let (wallet, height, frontier) = synced_wallet(member, owner, pass)?;
     let notes = wallet
         .ironwood_inputs_at(BlockHeight::from_u32(height), frontier, &intent.input_nullifiers)?
         .into_iter()
@@ -938,9 +1016,6 @@ fn finish(args: &[String], broadcast: bool) -> Result<(), String> {
     }
     let (member, owner, pass) = state(args)?;
     let url = args.get(4).cloned().or_else(|| lightwalletd_url(member.network));
-    if broadcast && member.network == VaultNetwork::Testnet && url.is_none() {
-        return Err("Testnet finish requires a lightwalletd URL".into());
-    }
     let work = Path::new(&args[3]);
     private_work(work)?;
     let (context, intent) = manifest(&work.join("payment.json"), member.network)?;
@@ -1003,35 +1078,21 @@ fn finish(args: &[String], broadcast: bool) -> Result<(), String> {
     }
     let (mut wallet, height, frontier, lightwalletd) = match member.network {
         VaultNetwork::Regtest => {
-            let (wallet, height, frontier) = synced_wallet(&member, &owner, &pass, &Rpc::regtest())?;
+            let (wallet, height, frontier) = synced_wallet(&member, &owner, &pass)?;
             (wallet, height, frontier, None)
         }
         VaultNetwork::Testnet => {
             let runtime = runtime()?;
             let url = url.ok_or("Testnet finish requires a lightwalletd URL")?;
-            let (wallet, mut client) = runtime.block_on(sync_member_wallet(&member, &owner, &pass, &url))?;
-            let height = wallet.scanned_height()?.ok_or("wallet has not scanned any blocks")?;
-            let info = runtime.block_on(client.get_lightd_info(Empty {}))
-                .map_err(|e| format!("lightwalletd info: {e}"))?.into_inner();
-            if info.block_height != u64::from(height) {
-                return Err("wallet scan is behind lightwalletd; finish again".into());
-            }
-            let tree_state = runtime.block_on(client.get_tree_state(BlockId {
-                height: u64::from(height), hash: vec![],
-            })).map_err(|e| format!("lightwalletd tree state: {e}"))?.into_inner();
-            if tree_state.network != info.chain_name || tree_state.height != u64::from(height)
-                || tree_state.hash != wallet.scanned_hash(BlockHeight::from_u32(height))?
-            {
-                return Err("wallet scan is on a different chain; finish again".into());
-            }
-            let tree = tree_state.ironwood_tree()
-                .map_err(|e| format!("Ironwood tree state: {e}"))?;
-            let frontier = tree.to_frontier().value().cloned()
-                .ok_or("scanned Ironwood tree is empty")?;
+            let (wallet, client, height, frontier) =
+                runtime.block_on(sync_to_tip(&member, &owner, &pass, &url))?;
             (wallet, height, frontier, Some((runtime, client)))
         }
     };
-    let anchor = frontier.root(None).to_bytes();
+    // The anchor is the root of the full-depth tree, not of the frontier's natural level.
+    let anchor = frontier
+        .root(Some((orchard::NOTE_COMMITMENT_TREE_DEPTH as u8).into()))
+        .to_bytes();
     let witnesses = indices
         .iter()
         .copied()
@@ -1110,19 +1171,26 @@ fn verify(args: &[String]) -> Result<(), String> {
     }
     let (context, intent) = manifest(&work.join("payment.json"), member.network)?;
     check_manifest_roster(&member.roster, &context, &intent)?;
-    let rpc = member_rpc(&member)?;
-    let tx_json = rpc.json("getrawtransaction", &format!("[\"{txid}\",1]"))?;
-    let confirmations = tx_json["confirmations"].as_u64().unwrap_or(0);
-    if confirmations < 1 {
-        return Err("transaction is not mined".into());
-    }
-    let raw_hex = rpc.json("getrawtransaction", &format!("[\"{txid}\",0]"))?;
-    let raw = hex::decode(
-        raw_hex
-            .as_str()
-            .ok_or("node returned no transaction bytes")?,
-    )
-    .map_err(|e| e.to_string())?;
+    let (raw, height, confirmations, hash) = match member.network {
+        VaultNetwork::Regtest => {
+            let rpc = Rpc::regtest();
+            let tx_json = rpc.json("getrawtransaction", &format!("[\"{txid}\",1]"))?;
+            let confirmations = tx_json["confirmations"].as_u64().unwrap_or(0);
+            if confirmations < 1 {
+                return Err("transaction is not mined".into());
+            }
+            let raw = node_transaction(&rpc, txid)?;
+            let wallet = wallet(&member, &owner, &pass)?;
+            let height = wallet.mined_height(display_txid(txid)?)?
+                .ok_or("payment confirmation is not in the wallet index; run loki_wallet_sync")?;
+            let hash = wallet.scanned_hash(height)?;
+            if tx_json["blockhash"].as_str() != Some(hash.as_str()) {
+                return Err("payment confirmation was reorganized; run loki_wallet_sync".into());
+            }
+            (raw, u32::from(height), confirmations, hash)
+        }
+        VaultNetwork::Testnet => testnet_mined(&member, &owner, &pass, display_txid(txid)?)?,
+    };
     let tx = zcash_primitives::transaction::Transaction::read(
         &raw[..],
         zcash_protocol::consensus::BranchId::for_height(
@@ -1133,13 +1201,6 @@ fn verify(args: &[String]) -> Result<(), String> {
     .map_err(|e| format!("mined transaction parse: {e}"))?;
     if tx.txid().to_string() != *txid {
         return Err("mined transaction ID mismatch".into());
-    }
-    let wallet = wallet(&member, &owner, &pass)?;
-    let height = wallet.mined_height(tx.txid())?
-        .ok_or("payment confirmation is not in the wallet index; run loki_wallet_sync")?;
-    let hash = wallet.scanned_hash(height)?;
-    if tx_json["blockhash"].as_str() != Some(hash.as_str()) {
-        return Err("payment confirmation was reorganized; run loki_wallet_sync".into());
     }
     let mailbox = Mailbox::new(&work.join("mailbox")).map_err(|e| e.to_string())?;
     let package_message = if member.identity.public().id == context.signers[0] {
@@ -1216,10 +1277,7 @@ fn verify(args: &[String]) -> Result<(), String> {
     let mut paid = None;
     let mut changed = None;
     let ivks = scan::vault_ivks(&member.fvk);
-    let actions = tx_json["ironwood"]["actions"]
-        .as_array()
-        .ok_or("no mined Ironwood actions")?;
-    for raw in scan::parse_actions(actions, txid)? {
+    for raw in scan::raw_actions(bundle) {
         let Some((note, memo)) = ivks
             .iter()
             .find_map(|ivk| scan::try_decrypt_with_memo(ivk, &raw))
@@ -1258,20 +1316,8 @@ fn verify(args: &[String]) -> Result<(), String> {
     }
     // Where it was mined, so a later recheck can ask only whether that block is still
     // on the chain (`chain-check`).
-    // A node that does not report the block leaves the recheck to a full `verify`.
-    let location = tx_json["blockhash"]
-        .as_str()
-        .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .and_then(|block| {
-            let height = rpc
-                .json("getblock", &format!("[\"{block}\", 1]"))
-                .ok()?["height"]
-                .as_u64()?;
-            Some(format!(" block={block} height={height}"))
-        })
-        .unwrap_or_default();
     println!(
-        "verified mined txid={txid} confirmations={confirmations} amount={} fee={} change={} recipient_evidence={}{location}",
+        "verified mined txid={txid} confirmations={confirmations} amount={} fee={} change={} recipient_evidence={} block={hash} height={height}",
         intent.amount_zat, fee, intent.change_zat,
         if paid.is_some() { "decrypted" } else { "candidate-opening-and-mined-sighash" }
     );
@@ -1286,10 +1332,7 @@ fn confirm_mined(args: &[String]) -> Result<(), String> {
     if member.network != VaultNetwork::Testnet {
         return Err("confirm-mined requires a Testnet wallet".into());
     }
-    let mut bytes: [u8; 32] = hex::decode(&args[4]).map_err(|_| "invalid txid")?
-        .try_into().map_err(|_| "txid must be 32 bytes")?;
-    bytes.reverse();
-    let txid = TxId::from_bytes(bytes);
+    let txid = display_txid(&args[4])?;
     let wallet = wallet(&member, &owner, &pass)?;
     let height = wallet.mined_height(txid)?.ok_or("transaction is not mined in this wallet")?;
     let tip = wallet.scanned_height()?.ok_or("wallet has not scanned any blocks")?;
@@ -1299,21 +1342,32 @@ fn confirm_mined(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether block `hash` is still the chain's block at `height` (`getblockhash` only).
+/// Whether block `hash` is still the chain's block at `height`: the regtest node's
+/// `getblockhash`, or on Testnet lightwalletd's `GetBlock`.
 fn chain_check(args: &[String]) -> Result<(), String> {
     let [network, height, hash] = args else {
         return Err("chain-check <regtest|testnet> <height> <block-hash>".into());
     };
-    let rpc = match VaultNetwork::parse(network)? {
-        VaultNetwork::Regtest => Rpc::regtest(),
-        VaultNetwork::Testnet => Rpc::testnet()?,
-    };
+    let network = VaultNetwork::parse(network)?;
     let height: u64 = height.parse().map_err(|_| "chain-check height")?;
     if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("chain-check block hash must be 32 hexadecimal bytes".into());
     }
-    let current = rpc.json("getblockhash", &format!("[{height}]"))?;
-    if current.as_str() != Some(hash.to_ascii_lowercase().as_str()) {
+    let current = match network {
+        VaultNetwork::Regtest => Rpc::regtest()
+            .json("getblockhash", &format!("[{height}]"))?
+            .as_str()
+            .map(str::to_owned),
+        VaultNetwork::Testnet => {
+            let (runtime, mut client, _) = testnet_lightwalletd()?;
+            let block = runtime
+                .block_on(client.get_block(BlockId { height, hash: vec![] }))
+                .map_err(|e| format!("lightwalletd block: {e}"))?
+                .into_inner();
+            BlockHash::try_from_slice(&block.hash).map(|block| block.to_string())
+        }
+    };
+    if current.as_deref() != Some(hash.to_ascii_lowercase().as_str()) {
         return Err("mined block is no longer on the chain".into());
     }
     println!("chain-check=ok height={height}");
@@ -1347,6 +1401,34 @@ fn mined_spend_in_block(
     Ok(None)
 }
 
+/// The transaction in a compact block that spends every approved input. A block past the
+/// payment's expiry height cannot contain it, so it is never a match.
+fn mined_spend_in_compact_block(
+    block: &CompactBlock,
+    inputs: &[[u8; 32]],
+    expiry_height: u32,
+) -> Result<Option<String>, String> {
+    if inputs.is_empty() {
+        return Err("payment has no input nullifiers".into());
+    }
+    if block.height > u64::from(expiry_height) {
+        return Ok(None);
+    }
+    for tx in &block.vtx {
+        if inputs.iter().all(|input| {
+            tx.ironwood_actions.iter().any(|action| action.nullifier == input)
+        }) {
+            let txid: [u8; 32] = tx
+                .txid
+                .as_slice()
+                .try_into()
+                .map_err(|_| "mined spend has an invalid transaction ID")?;
+            return Ok(Some(TxId::from_bytes(txid).to_string()));
+        }
+    }
+    Ok(None)
+}
+
 /// Chain-derived txid discovery is a hint only. `verify` checks the exact
 /// approved candidate against the mined transaction before the app confirms it.
 fn find_mined(args: &[String]) -> Result<(), String> {
@@ -1358,7 +1440,45 @@ fn find_mined(args: &[String]) -> Result<(), String> {
     private_work(work)?;
     let (context, intent) = manifest(&work.join("payment.json"), member.network)?;
     check_manifest_roster(&member.roster, &context, &intent)?;
-    let rpc = member_rpc(&member)?;
+    if member.network == VaultNetwork::Testnet {
+        let (runtime, mut client, info) = testnet_lightwalletd()?;
+        let end = info.block_height.min(u64::from(intent.expiry_height));
+        if u64::from(intent.created_height) <= end {
+            let found = runtime.block_on(async {
+                let mut blocks = client
+                    .get_block_range(BlockRange {
+                        start: Some(BlockId { height: u64::from(intent.created_height), hash: vec![] }),
+                        end: Some(BlockId { height: end, hash: vec![] }),
+                        pool_types: vec![],
+                    })
+                    .await
+                    .map_err(|e| format!("lightwalletd block range: {e}"))?
+                    .into_inner();
+                while let Some(block) = blocks
+                    .message()
+                    .await
+                    .map_err(|e| format!("lightwalletd block range: {e}"))?
+                {
+                    let found = mined_spend_in_compact_block(
+                        &block,
+                        &intent.input_nullifiers,
+                        intent.expiry_height,
+                    )?;
+                    if found.is_some() {
+                        return Ok(found);
+                    }
+                }
+                Ok::<_, String>(None)
+            })?;
+            if let Some(txid) = found {
+                println!("mined txid={txid}");
+                return Ok(());
+            }
+        }
+        println!("not mined");
+        return Ok(());
+    }
+    let rpc = Rpc::regtest();
     let tip = rpc.json("getblockcount", "[]")?.as_u64()
         .ok_or("getblockcount did not return a height")?;
     for height in u64::from(intent.created_height)..=tip {
@@ -1376,7 +1496,7 @@ fn receive(args: &[String]) -> Result<(), String> {
     if args.len() != 5 {
         return Err("receive <recipient-member-dir> <passphrase-file> <roster.json> <payment-work-dir> <txid>".into());
     }
-    let (recipient, _, _) = state(args)?;
+    let (recipient, owner, pass) = state(args)?;
     let (_, intent) = manifest(&Path::new(&args[3]).join("payment.json"), recipient.network)?;
     let txid = &args[4];
     if txid.len() != 64 || !txid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -1391,18 +1511,39 @@ fn receive(args: &[String]) -> Result<(), String> {
     {
         return Err("this member does not control the payment recipient".into());
     }
-    let rpc = member_rpc(&recipient)?;
-    let tx = rpc.json("getrawtransaction", &format!("[\"{txid}\",1]"))?;
-    let confirmations = tx["confirmations"].as_u64().unwrap_or(0);
-    if confirmations < 1 {
-        return Err("recipient payment is not mined".into());
+    let (raw, confirmations) = match recipient.network {
+        VaultNetwork::Regtest => {
+            let rpc = Rpc::regtest();
+            let tx = rpc.json("getrawtransaction", &format!("[\"{txid}\",1]"))?;
+            let confirmations = tx["confirmations"].as_u64().unwrap_or(0);
+            if confirmations < 1 {
+                return Err("recipient payment is not mined".into());
+            }
+            (node_transaction(&rpc, txid)?, confirmations)
+        }
+        VaultNetwork::Testnet => {
+            let (raw, _, confirmations, _) =
+                testnet_mined(&recipient, &owner, &pass, display_txid(txid)?)?;
+            (raw, confirmations)
+        }
+    };
+    let tx = zcash_primitives::transaction::Transaction::read(
+        &raw[..],
+        zcash_protocol::consensus::BranchId::for_height(
+            &recipient.network,
+            BlockHeight::from_u32(intent.created_height),
+        ),
+    )
+    .map_err(|e| format!("mined transaction parse: {e}"))?;
+    if tx.txid().to_string() != *txid {
+        return Err("mined transaction ID mismatch".into());
     }
+    let bundle = tx
+        .ironwood_bundle()
+        .ok_or("mined transaction has no Ironwood bundle")?;
     let ivks = scan::vault_ivks(&recipient.fvk);
     let mut found = 0;
-    let actions = tx["ironwood"]["actions"]
-        .as_array()
-        .ok_or("no mined Ironwood actions")?;
-    for raw in scan::parse_actions(actions, txid)? {
+    for raw in scan::raw_actions(bundle) {
         for ivk in &ivks {
             if let Some((note, memo)) = scan::try_decrypt_with_memo(ivk, &raw) {
                 if note.recipient().to_raw_address_bytes().as_slice() == intent.recipient.as_slice()
@@ -1550,6 +1691,44 @@ mod tests {
         assert_eq!(
             approve(&args, true),
             Err("review token must be 32 bytes".into())
+        );
+    }
+
+    #[test]
+    fn get_transaction_sentinel_heights_are_not_mined() {
+        assert_eq!(mined_height(0), None);
+        assert_eq!(mined_height(u64::MAX), None);
+        assert_eq!(mined_height(4_465_026), Some(4_465_026));
+    }
+
+    #[test]
+    fn find_mined_ignores_blocks_past_expiry() {
+        use zcash_client_backend::proto::compact_formats::{CompactOrchardAction, CompactTx};
+        let inputs = [[1u8; 32], [2u8; 32]];
+        let mut txid = [0u8; 32];
+        txid[0] = 9;
+        let spend = |nullifiers: &[[u8; 32]]| CompactTx {
+            txid: txid.to_vec(),
+            ironwood_actions: nullifiers
+                .iter()
+                .map(|nf| CompactOrchardAction { nullifier: nf.to_vec(), ..Default::default() })
+                .collect(),
+            ..Default::default()
+        };
+        let block = |height, tx| CompactBlock { height, vtx: vec![tx], ..Default::default() };
+        // The compact txid is in wire order; the reported one is in display order.
+        let expected = Some(format!("{}09", "00".repeat(31)));
+        assert_eq!(
+            mined_spend_in_compact_block(&block(100, spend(&[[3; 32], [2; 32], [1; 32]])), &inputs, 100),
+            Ok(expected)
+        );
+        assert_eq!(
+            mined_spend_in_compact_block(&block(101, spend(&inputs)), &inputs, 100),
+            Ok(None)
+        );
+        assert_eq!(
+            mined_spend_in_compact_block(&block(100, spend(&[[1; 32]])), &inputs, 100),
+            Ok(None)
         );
     }
 

@@ -3,27 +3,31 @@ use std::{env, fs, path::Path};
 use loki_poc::{
     member_state,
     payment_manifest::MAX_INPUTS,
-    wallet_store::sync_member_wallet,
+    wallet_store::{lightwalletd_url, sync_member_wallet},
 };
 use zcash_client_backend::proto::service::Empty;
 use zeroize::Zeroizing;
 
 async fn sync(args: &[String]) -> Result<(), String> {
-    if args.len() != 4 {
-        return Err("usage: loki_wallet_sync <member-dir> <passphrase-file> <roster.json> <lightwalletd-url>".into());
+    if args.len() != 3 && args.len() != 4 {
+        return Err("usage: loki_wallet_sync <member-dir> <passphrase-file> <roster.json> [lightwalletd-url]".into());
     }
     let member = member_state::open(
         Path::new(&args[0]),
         Path::new(&args[1]),
         Path::new(&args[2]),
     )?;
+    let url = match args.get(3) {
+        Some(url) => url.clone(),
+        None => lightwalletd_url(member.network).ok_or("set LOKI_LIGHTWALLETD")?,
+    };
     let passphrase =
         Zeroizing::new(fs::read_to_string(&args[1]).map_err(|e| format!("read passphrase: {e}"))?);
     let (mut wallet, mut client) = sync_member_wallet(
         &member,
         Path::new(&args[0]),
         passphrase.trim_end_matches(['\r', '\n']),
-        &args[3],
+        &url,
     )
     .await?;
     let height = wallet

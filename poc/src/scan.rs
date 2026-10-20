@@ -499,6 +499,25 @@ pub fn parse_actions(actions: &[serde_json::Value], txid: &str) -> Result<Vec<Ra
     Ok(raws)
 }
 
+/// A parsed transaction's Ironwood actions, in the form the trial decryptors take.
+pub fn raw_actions<A: orchard::bundle::Authorization, V>(
+    bundle: &orchard::Bundle<A, V>,
+) -> Vec<RawAction> {
+    bundle
+        .actions()
+        .iter()
+        .map(|action| RawAction {
+            cv: action.cv_net().to_bytes(),
+            nullifier: action.nullifier().to_bytes(),
+            rk: action.rk().into(),
+            cmx: action.cmx().to_bytes(),
+            ephemeral_key: action.encrypted_note().epk_bytes,
+            enc_ciphertext: action.encrypted_note().enc_ciphertext.to_vec(),
+            out_ciphertext: action.encrypted_note().out_ciphertext,
+        })
+        .collect()
+}
+
 /// The node's own Ironwood anchor at `height`.
 pub fn chain_anchor(rpc: &crate::rpc::Rpc, height: u64) -> Result<[u8; 32], String> {
     let state = rpc.json("z_gettreestate", &format!("[\"{height}\"]"))?;

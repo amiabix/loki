@@ -14,31 +14,46 @@ ssh <build-host>
 
 ## Recommended for the demo: public Testnet
 
-No local node, no version skew with the Loki Python, and this is the path of
-the earlier confirmed Testnet payment.
+No local node and no version skew with the Loki Python. Every Testnet chain read
+and broadcast goes through one lightwalletd. Until the lightwalletd-only change,
+`prepare`, `sign`, `verify`, `receive`, `find-mined`, `chain-check`,
+`testnet-status` and local-courier setup also needed a loopback Zebra/Zakura
+node with an RPC cookie; only `loki_split_payment` ran node-less.
 
-- **lightwalletd**: `https://testnet.zec.rocks:443` — reachable from the build host
-  (TLS connects, HTTP 200).
-- **Broadcast**: `loki_member_payment finish` sends the raw tx to lightwalletd
-  via gRPC `SendTransaction` (`poc/src/bin/loki_member_payment.rs:1095-1101`).
-  The endpoint comes from `LOKI_LIGHTWALLETD`, else the default
-  `https://testnet.zec.rocks:443` (`poc/src/bin/loki_wallet_sync.rs:71`,
-  `poc/src/wallet_store.rs:202-213`).
-- **Confirm**: scan the public chain back with `loki_wallet_sync` /
-  `loki_member_payment verify` — no local mining; the public miners confirm.
+- **lightwalletd**: `LOKI_LIGHTWALLETD`, else the built-in default
+  `https://testnet.zec.rocks:443` (`wallet_store::lightwalletd_url`). The member
+  app's `--lightwalletd-url` sets `LOKI_LIGHTWALLETD` for every command it runs.
+- **Checks on connect** (`wallet_store::connect_checked`): chain `test` with
+  Testnet's Sapling height, consensus branch `77190ad9` (NU7), tip at most three
+  blocks behind the server's own estimate, a parseable Ironwood tree, and NU7
+  activation block 4,465,026 with hash
+  `000089ba27100beede16d64b34e3d1b626b428cb7ee9fe6dcfdc217ce24e78af` (checked
+  against the ZecBlock explorer as well as zec.rocks).
+- **Spend inputs** (`prepare`, `sign`, `finish`): `wallet_store::sync_to_tip`
+  scans the member wallet to the server's tip, checks the tree state's block
+  hash against the scan, and takes witnesses and the anchor from that tree.
+- **Broadcast**: `loki_member_payment finish` sends the raw transaction with gRPC
+  `SendTransaction`.
+- **Confirm**: `verify`/`receive` fetch the bytes with `GetTransaction` and count
+  confirmations from the member's own synced wallet; `find-mined` scans compact
+  blocks up to the payment's expiry; `chain-check` uses `GetBlock`. Public
+  miners confirm; there is no local mining.
 
-Verify the binaries build and connect (no funds spent). Binaries already built
-at `~/loki/poc/target/debug/`:
+The server is the only source of chain truth. It can lie about confirmations or
+stall, but it cannot steal funds or change approved effects. It also learns which
+txid a vault checks. That is acceptable for Testnet, not for mainnet.
+
+Verify the binaries build and connect (no funds spent):
 
 ```
 cd ~/loki/poc
+target/debug/loki_setup_member testnet-status
 cargo test --locked -p loki-poc --bin loki_wallet_sync -- \
   --ignored reaches_public_testnet_lightwalletd --nocapture
 ```
 
-Passing output means the client connected over TLS, called `GetLightdInfo`,
-and the server reported `chain_name == "test"` above NU7 height — i.e. the
-broadcast/scan endpoint is live.
+`testnet-status` prints `{"height":…,"network":"testnet"}` only after every
+connect check passes.
 
 Do NOT run a real payment unless the vault is funded; broadcasting spends.
 
@@ -78,9 +93,9 @@ This starts `ths --name loki start --no-open`, then asserts the chain reports
 `poc/demo/managed_ths.py` owns the env:
 
 - **start**: `ths --name <n> start --no-open --port-offset <k>` (`managed_ths.py:247`)
-- **broadcast**: `loki_member_payment finish` → bundled lightwalletd
-  `SendTransaction` (same code path as Testnet; `LOKI_LIGHTWALLETD` points at
-  the THS lightwalletd, `wallet_store.rs:200-213`)
+- **broadcast**: `loki_member_payment finish` → the regtest node's
+  `sendrawtransaction` (`LOKI_RPC`); the wallet still syncs from the THS
+  lightwalletd beside that node unless `LOKI_LIGHTWALLETD` names another
 - **confirm**: `ths --name <n> mine 3 --json` (`managed_ths.py:342-346`), then
   `loki_member_payment verify <txid>`
 
