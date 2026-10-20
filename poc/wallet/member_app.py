@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import contextmanager
 import fcntl
 from functools import wraps
 import hashlib
@@ -21,7 +21,6 @@ import os
 import re
 import secrets
 import shutil
-import sqlite3
 import ssl
 import subprocess
 import tempfile
@@ -472,6 +471,7 @@ class Wallet:
         self.setup_errors = {}
         self.relay_payment_ready = False
         self.scan_height = {}
+        self.mined_heights = {}
         self.synced_balance = {}
         self.sync_errors = {}
         self.wallet_sync_lock = threading.Lock()
@@ -1386,8 +1386,13 @@ class Wallet:
             if not self.lightwalletd_url:
                 raise ValueError("Set --lightwalletd-url to scan this Testnet vault")
             self.scan_height.pop(vault, None)
+            # Sent payments whose mined height the same scan should report for the payment list.
+            sent = sorted({status["txid"] for work, _ in self._payment_works(member_dir, vault)
+                           for status in [self.payment_phase(work)]
+                           if status.get("txid") and status["phase"] in (
+                               "broadcast", "confirmation_needs_recheck", "confirmed")})
             result = json.loads(self.command(member_dir, "@pass", member_dir / "roster.json",
-                                             self.lightwalletd_url, binary=WALLET_SYNC, timeout=600))
+                                             self.lightwalletd_url, *sent, binary=WALLET_SYNC, timeout=600))
             if result.get("network") != "testnet" or type(result.get("height")) is not int \
                     or type(result.get("chain_tip")) is not int or not 0 <= result["height"] <= result["chain_tip"] \
                     or type(result.get("balance_zat")) is not int or result["balance_zat"] < 0:
@@ -1400,6 +1405,11 @@ class Wallet:
         if result.get("vault") != vault:
             raise ValueError("Chain scan returned another vault")
         if self.network == "testnet":
+            mined = result.pop("mined", {})
+            if type(mined) is not dict or any(height is not None and type(height) is not int
+                                              for height in mined.values()):
+                raise ValueError("Wallet sync returned invalid mined heights")
+            self.mined_heights[vault] = mined
             self.scan_height[vault] = result["height"]
             result["synced_at"] = int(time.time())
             self.synced_balance[vault] = result
@@ -1487,24 +1497,22 @@ class Wallet:
         member_dir, local = self.vault_dir(vault)
         if not (member_dir / "final-backup-checked").is_file():
             raise ValueError("Vault is not active")
-        indexed = (closing(sqlite3.connect(f"{(member_dir / 'wallet.sqlite').as_uri()}?mode=ro", uri=True))
-                   if self.network == "testnet" and self.scan_height.get(vault) is not None else nullcontext(None))
+        # Testnet labels come from the last sync of this member's encrypted wallet.
+        mined = self.mined_heights.get(vault, {}) if self.scan_height.get(vault) is not None else {}
         items = []
-        with indexed as db:
-            for work, manifest in self._payment_works(member_dir, vault):
-                attempt = manifest["attempt"]
-                status = self.payment_phase(work)
-                phase = status["phase"]
-                if self.network == "testnet" and status.get("txid") and phase in (
-                        "broadcast", "confirmation_needs_recheck", "confirmed"):
-                    row = db.execute("SELECT mined_height FROM transactions WHERE txid = ?",
-                                     (bytes.fromhex(status["txid"])[::-1],)).fetchone() if db else None
-                    phase = "confirmed" if row and row[0] is not None and row[0] <= self.scan_height[vault] else "broadcast"
-                signers = selected_signers(manifest, local.get("threshold", 2), local["members"])
-                items.append({"attempt": attempt, "payment": manifest.get("payment"),
-                              "signers": signers, "phase": phase,
-                              "ready_to_send": self.payment_worker.is_ready(vault, attempt),
-                              **({"txid": status["txid"]} if status.get("txid") else {})})
+        for work, manifest in self._payment_works(member_dir, vault):
+            attempt = manifest["attempt"]
+            status = self.payment_phase(work)
+            phase = status["phase"]
+            if self.network == "testnet" and status.get("txid") and phase in (
+                    "broadcast", "confirmation_needs_recheck", "confirmed"):
+                height = mined.get(status["txid"])
+                phase = "confirmed" if height is not None and height <= self.scan_height[vault] else "broadcast"
+            signers = selected_signers(manifest, local.get("threshold", 2), local["members"])
+            items.append({"attempt": attempt, "payment": manifest.get("payment"),
+                          "signers": signers, "phase": phase,
+                          "ready_to_send": self.payment_worker.is_ready(vault, attempt),
+                          **({"txid": status["txid"]} if status.get("txid") else {})})
         relay_ready, relay_detail = self.payment_readiness()
         return {"payments": items,
                 "readiness": {"relay_ready": relay_ready, "relay_detail": relay_detail,

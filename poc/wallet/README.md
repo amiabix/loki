@@ -83,8 +83,9 @@ lightwalletd. The local setup courier needs a verified HTTPS front and
 Hosted setup also accepts `--network testnet` with the signed operator bundle
 and enrollment issuer described below. Its certified roster uses the NU7
 activation block (4,465,026) as the scan start for every member. This is safe
-for deposits but can make the first scan slow. A hosted Testnet payment through
-the browser has not yet been mined end to end; use disposable test funds.
+for deposits but can make the first scan slow. A local-courier Testnet payment
+through three browser apps was mined end to end (see `../RESULTS.md`); a hosted
+Testnet payment has not been. Use disposable test funds.
 
 ## Local regtest
 

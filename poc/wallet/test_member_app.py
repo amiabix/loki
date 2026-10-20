@@ -4,7 +4,6 @@ import base64
 import http.client
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -310,22 +309,17 @@ class MemberWalletTest(unittest.TestCase):
             (pending / "payment.json").write_text(json.dumps({**manifest, "attempt": pending_attempt}))
             wallet.payment_status(pending, "confirmed", "67" + "89" * 30 + "ab")
 
-            db = sqlite3.connect(member / "wallet.sqlite")
-            db.execute("CREATE TABLE transactions (txid BLOB, mined_height INTEGER)")
-            db.executemany("INSERT INTO transactions VALUES (?, ?)", [
-                (bytes.fromhex("01" + "23" * 30 + "45")[::-1], 4500010),
-                (bytes.fromhex("67" + "89" * 30 + "ab")[::-1], None),
-            ])
-            db.commit()
-            db.close()
-
+            mined, pending_txid = "01" + "23" * 30 + "45", "67" + "89" * 30 + "ab"
             fake = Path(temp) / "loki_wallet_sync"
+            # The sync is asked about both sent txids and reports only the first as mined.
             fake.write_text("#!/usr/bin/env python3\nimport os, sys\n"
-                            f"assert len(sys.argv) == 5 and sys.argv[1] == {str(member)!r}\n"
-                            f"assert sys.argv[3:] == [{str(member / 'roster.json')!r}, 'https://wallet.example']\n"
+                            f"assert sys.argv[1] == {str(member)!r}\n"
+                            f"assert sys.argv[3:] == [{str(member / 'roster.json')!r}, 'https://wallet.example', "
+                            f"{mined!r}, {pending_txid!r}]\n"
                             "assert os.path.isfile(sys.argv[2])\nprint(" + repr(json.dumps({
                 "vault": vault, "network": "testnet", "height": 4500010,
                 "chain_tip": 4500012, "balance_zat": 400000,
+                "mined": {mined: 4500010, pending_txid: None},
             })) + ")\n")
             fake.chmod(0o700)
             with patch.object(member_app, "WALLET_SYNC", fake):
