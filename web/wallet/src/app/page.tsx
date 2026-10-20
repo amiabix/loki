@@ -939,20 +939,23 @@ function VaultOverview({
       </GlassCard>
 
       {address && (
-        <div className="mb-3 grid grid-cols-2 gap-3">
+        <div className={`mb-3 grid gap-3 ${address.startsWith("uregtest1") ? "grid-cols-2" : "grid-cols-1"}`}>
           <button
             onClick={copy}
             className="rounded-full border border-white/15 py-2 text-sm hover:bg-white/10 transition"
           >
             {copied ? "✓ Copied" : "Copy address"}
           </button>
-          <button
-            onClick={requestFunds}
-            disabled={funding}
-            className="rounded-full border border-amber/40 bg-amber/10 py-2 text-sm text-amber hover:bg-amber/20 transition disabled:opacity-40"
-          >
-            {funding ? "Funding…" : "Request test funds"}
-          </button>
+          {/* Regtest has an on-demand faucet; testnet funds come from an external faucet. */}
+          {address.startsWith("uregtest1") && (
+            <button
+              onClick={requestFunds}
+              disabled={funding}
+              className="rounded-full border border-amber/40 bg-amber/10 py-2 text-sm text-amber hover:bg-amber/20 transition disabled:opacity-40"
+            >
+              {funding ? "Funding…" : "Request test funds"}
+            </button>
+          )}
         </div>
       )}
 

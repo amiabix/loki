@@ -14,7 +14,9 @@ BIN="$ROOT/poc/target/release/loki_member_app"
 WEB="$ROOT/web/wallet"
 DATA="$HOME/loki-demo-data"
 FROSTD=http://127.0.0.1:2744
-LWD=http://127.0.0.1:9067
+NETWORK="${NETWORK:-testnet}"
+# testnet scans a public lightwalletd (no local node); regtest uses the loopback one.
+LWD="${LWD:-https://testnet.zec.rocks:443}"
 N=10 BASE=3600
 PUBLIC="${PUBLIC_URL:?set PUBLIC_URL to the HTTPS address of the web wallet}"
 [[ "$PUBLIC" == https://* ]] || { echo "PUBLIC_URL must use HTTPS" >&2; exit 1; }
@@ -27,7 +29,7 @@ echo "[1/3] starting $N blank signer coordinators"
 mkdir -p "$DATA"
 peers=""; for i in $(seq 1 $N); do peers="$peers --peer $i=http://127.0.0.1:$((BASE+i))"; done
 for i in $(seq 1 $N); do
-  setsid "$BIN" --data "$DATA/$i" --port $((BASE+i)) --network regtest \
+  setsid "$BIN" --data "$DATA/$i" --port $((BASE+i)) --network "$NETWORK" \
     --lightwalletd-url "$LWD" --frostd-url "$FROSTD" $peers >"$DATA/$i.log" 2>&1 &
 done
 sleep 6
@@ -52,6 +54,12 @@ setsid npx next start -p 3001 >"$DATA/web.log" 2>&1 &
 sleep 4
 
 echo
-echo "=== DEPLOYED. Shared URL: $PUBLIC ==="
+echo "=== DEPLOYED ($NETWORK). Shared URL: $PUBLIC ==="
 echo "Each tester opens it, claims a signer (their name + a passphrase), then the group"
-echo "creates or joins a vault, runs the ceremony, and funds it from the vault screen."
+echo "creates or joins a vault and runs the ceremony."
+if [ "$NETWORK" = testnet ]; then
+  echo "Funding: copy the vault address and request TAZ from a testnet faucet"
+  echo "(e.g. https://faucet.testnet.valargroup.dev). Confirmations take a few minutes."
+else
+  echo "Funding: use 'Request test funds' on the vault screen (regtest faucet)."
+fi
