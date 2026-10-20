@@ -2695,6 +2695,8 @@ if __name__ == "__main__":
         origin = f"http://127.0.0.1:{args.invite_port}"
     if origin and not args.invite_port:
         parser.error("--invite-origin needs --invite-port to serve")
+    if args.network == "testnet" and not args.lightwalletd_url:
+        args.lightwalletd_url = "https://testnet.zec.rocks:443"
     if args.lightwalletd_url:
         # Every native command this app starts reads the chain from the same endpoint.
         os.environ["LOKI_LIGHTWALLETD"] = args.lightwalletd_url
