@@ -17,25 +17,41 @@ export async function api<T = unknown>(path: string, body?: unknown): Promise<T>
   return data as T;
 }
 
-/** The member ids offered on the login screen. */
-export async function listMembers(): Promise<number[]> {
+export type Slot = { id: number; available: boolean };
+
+/** The signer slots and whether each is still unclaimed. */
+export async function listSlots(): Promise<Slot[]> {
   const res = await fetch("/api/members");
-  return ((await res.json()).members ?? []) as number[];
+  return ((await res.json()).slots ?? []) as Slot[];
 }
 
-/** Log in as `member` with `passphrase`. The passphrase leaves the page only in this POST body. */
-export async function login(member: number, passphrase: string): Promise<void> {
-  const res = await fetch("/api/login", {
+async function post(path: string, body: unknown, fallback: string): Promise<void> {
+  const res = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ member, passphrase }),
+    body: JSON.stringify(body),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
-    throw new Error(data.error ?? "invalid login");
+    throw new Error(data.error ?? fallback);
   }
+}
+
+/** Claim an open slot by creating a profile with your name. Passphrase leaves the page only here. */
+export function signup(member: number, name: string, passphrase: string): Promise<void> {
+  return post("/api/signup", { member, name, passphrase }, "could not create signer");
+}
+
+/** Sign back in to an already-claimed slot. Passphrase leaves the page only in this POST body. */
+export function login(member: number, passphrase: string): Promise<void> {
+  return post("/api/login", { member, passphrase }, "invalid login");
 }
 
 export async function logout(): Promise<void> {
   await fetch("/api/logout", { method: "POST" });
+}
+
+/** Send regtest test funds to a vault address (faucet + mine), server-side on the deploy host. */
+export function fund(address: string): Promise<void> {
+  return post("/api/fund", { address }, "could not request funds");
 }

@@ -1,9 +1,9 @@
 import { connection } from "next/server";
-import { memberIds } from "@/lib/members";
+import { slots } from "@/lib/members";
 
-/** GET → the member ids for the login picker. Public: carries no port or token. */
+/** GET → the signer slots and whether each is still unclaimed. Public: no port/token/name. */
 export async function GET() {
-  // Read the runtime access map per request — opt out of build-time prerendering.
+  // Queries the member apps per request — opt out of build-time prerendering.
   await connection();
-  return Response.json({ members: memberIds() });
+  return Response.json({ slots: await slots() });
 }

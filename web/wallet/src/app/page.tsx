@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { BlackHoleBackground } from "@/components/BlackHoleBackground";
-import { api, listMembers, login, logout } from "@/lib/api";
+import { api, fund, listSlots, login, logout, signup, type Slot } from "@/lib/api";
 import { useCeremonyStatus, usePayments, useStatus } from "@/lib/hooks";
 import type {
   CeremonyStatus,
@@ -278,23 +278,33 @@ function Splash({ sub }: { sub: string }) {
 }
 
 function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
-  const [members, setMembers] = useState<number[]>([]);
+  const [slots, setSlots] = useState<Slot[]>([]);
   const [member, setMember] = useState<number | "">("");
+  const [name, setName] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    listMembers()
-      .then((ms) => { setMembers(ms); if (ms.length) setMember(ms[0]); })
+    listSlots()
+      .then((s) => {
+        setSlots(s);
+        const open = s.find((x) => x.available) ?? s[0];
+        if (open) setMember(open.id);
+      })
       .catch(() => {});
   }, []);
 
+  const slot = slots.find((s) => s.id === member);
+  const claiming = slot?.available ?? true; // new tester claiming an open signer
+
+  const ready = member !== "" && !!passphrase && (!claiming || !!name.trim());
   const submit = async () => {
-    if (member === "") return;
+    if (!ready) return;
     setBusy(true); setErr(null);
     try {
-      await login(Number(member), passphrase);
+      if (claiming) await signup(Number(member), name, passphrase);
+      else await login(Number(member), passphrase);
       onLoggedIn();
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
@@ -310,29 +320,40 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
           </span>
         </div>
         <h1 className="text-5xl font-semibold tracking-tight">Loki</h1>
-        <p className="mt-2 text-sm text-muted">Sign in to your signer</p>
+        <p className="mt-2 text-sm text-muted">
+          {claiming ? "Claim a signer to get started" : "Sign back in to your signer"}
+        </p>
         <div className="mt-8 space-y-3">
           <select
             value={member}
             onChange={(e) => setMember(e.target.value === "" ? "" : Number(e.target.value))}
             className="glass w-full rounded-full px-6 py-3 text-center outline-none focus:border-mint/50 bg-transparent"
           >
-            {members.map((m) => (
-              <option key={m} value={m} className="bg-black text-white">
-                Member {m}
+            {slots.map((s) => (
+              <option key={s.id} value={s.id} className="bg-black text-white">
+                Signer {s.id} {s.available ? "— available" : "— in use"}
               </option>
             ))}
           </select>
+          {claiming && (
+            <input
+              autoFocus
+              placeholder="Your name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="glass w-full rounded-full px-6 py-3 text-center outline-none placeholder:text-muted focus:border-mint/50"
+            />
+          )}
           <input
             type="password"
-            placeholder="Passphrase"
+            placeholder={claiming ? "Choose a passphrase" : "Passphrase"}
             value={passphrase}
             onChange={(e) => setPassphrase(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && member !== "" && passphrase && !busy && submit()}
+            onKeyDown={(e) => e.key === "Enter" && ready && !busy && submit()}
             className="glass w-full rounded-full px-6 py-3 text-center outline-none placeholder:text-muted focus:border-mint/50"
           />
-          <Btn onClick={submit} disabled={member === "" || !passphrase || busy}>
-            {busy ? "Signing in…" : "Sign in →"}
+          <Btn onClick={submit} disabled={!ready || busy}>
+            {busy ? "Working…" : claiming ? "Create signer →" : "Sign in →"}
           </Btn>
           <ErrMsg msg={err} />
         </div>
@@ -404,25 +425,32 @@ function CreateVault({
   onCreated: (vault: string) => void;
 }) {
   const [name, setName] = useState("");
+  const [members, setMembers] = useState(3);
+  const [threshold, setThreshold] = useState(2);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
+  // threshold can't exceed members
+  const t = Math.min(threshold, members);
   const submit = async () => {
     setBusy(true); setErr(null);
     try {
-      const res = await api<{ vault: string }>("create", { name, members: 3 });
+      const res = await api<{ vault: string }>("create", { name, members, threshold: t });
       onCreated(res.vault);
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
   };
 
+  const range = (lo: number, hi: number) => Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
+
   return (
     <div>
       <BackLink onClick={onBack} />
       <h2 className="mb-6 text-2xl font-semibold">Create vault</h2>
-      <GlassCard>
-        <p className="mb-4 text-sm text-muted">
-          This starts a 3-member ceremony. Share the invite codes with the other members.
+      <GlassCard className="space-y-3">
+        <p className="text-sm text-muted">
+          {members} people hold a share; any {t} of them must approve each payment. Share the
+          invite codes with the others to run the ceremony together.
         </p>
         <input
           autoFocus
@@ -432,6 +460,32 @@ function CreateVault({
           onKeyDown={(e) => e.key === "Enter" && name && !busy && submit()}
           className="glass w-full rounded-full px-6 py-3 outline-none placeholder:text-muted"
         />
+        <div className="grid grid-cols-2 gap-3">
+          <label className="text-left text-xs text-muted">
+            Members
+            <select
+              value={members}
+              onChange={(e) => setMembers(Number(e.target.value))}
+              className="glass mt-1 w-full rounded-full px-5 py-2.5 text-center text-sm text-foreground outline-none bg-transparent"
+            >
+              {range(2, 10).map((n) => (
+                <option key={n} value={n} className="bg-black text-white">{n}</option>
+              ))}
+            </select>
+          </label>
+          <label className="text-left text-xs text-muted">
+            Approvals needed
+            <select
+              value={t}
+              onChange={(e) => setThreshold(Number(e.target.value))}
+              className="glass mt-1 w-full rounded-full px-5 py-2.5 text-center text-sm text-foreground outline-none bg-transparent"
+            >
+              {range(2, members).map((n) => (
+                <option key={n} value={n} className="bg-black text-white">{n}</option>
+              ))}
+            </select>
+          </label>
+        </div>
       </GlassCard>
       <div className="mt-4">
         <Btn onClick={submit} disabled={!name || busy}>
@@ -822,6 +876,7 @@ function VaultOverview({
   const [balance, setBalance] = useState<{ balance_zat: number } | null>(null);
   const [copied, setCopied] = useState(false);
   const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [funding, setFunding] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -843,6 +898,17 @@ function VaultOverview({
     await navigator.clipboard.writeText(address);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
+  };
+
+  const requestFunds = async () => {
+    if (!address) return;
+    setFunding(true); setLoadErr(null);
+    try {
+      await fund(address);
+      const r = await api<{ balance_zat: number }>("balance", { vault: vault.vault });
+      setBalance(r);
+    } catch (e) { setLoadErr((e as Error).message); }
+    finally { setFunding(false); }
   };
 
   return (
@@ -873,12 +939,21 @@ function VaultOverview({
       </GlassCard>
 
       {address && (
-        <button
-          onClick={copy}
-          className="mb-3 w-full rounded-full border border-white/15 py-2 text-sm hover:bg-white/10 transition"
-        >
-          {copied ? "✓ Address copied" : "Copy receive address"}
-        </button>
+        <div className="mb-3 grid grid-cols-2 gap-3">
+          <button
+            onClick={copy}
+            className="rounded-full border border-white/15 py-2 text-sm hover:bg-white/10 transition"
+          >
+            {copied ? "✓ Copied" : "Copy address"}
+          </button>
+          <button
+            onClick={requestFunds}
+            disabled={funding}
+            className="rounded-full border border-amber/40 bg-amber/10 py-2 text-sm text-amber hover:bg-amber/20 transition disabled:opacity-40"
+          >
+            {funding ? "Funding…" : "Request test funds"}
+          </button>
+        </div>
       )}
 
       <div className="grid grid-cols-2 gap-3">
