@@ -119,7 +119,7 @@ required-features = ["relay-communication"]
 
 [[example]]
 # Test-only fixture: stands up owned development relay operators and issues grants
-# with fixed keys for the hosted app flow (`wallet/test_hosted_app_flow.py`).
+# with fixed keys for the legacy communication-relay hosted flow.
 name = "hosted_ops"
 required-features = ["relay-communication"]
 

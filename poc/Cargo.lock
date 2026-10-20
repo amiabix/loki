@@ -1891,6 +1891,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
+name = "loki-harness"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "loki-poc",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "zakura-orchard",
+ "zakura-pczt",
+ "zakura-protocol",
+ "zakura-reddsa",
+ "zeroize 1.9.0",
+]
+
+[[package]]
 name = "loki-poc"
 version = "0.1.0"
 dependencies = [

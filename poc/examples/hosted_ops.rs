@@ -1,5 +1,5 @@
-//! Test-only fixture for `wallet/test_hosted_app_flow.py`: initializes three owned
-//! development relays plus the admission signing material, signs a development
+//! Test-only fixture for the legacy communication-relay hosted flow: initializes three
+//! owned development relays plus the admission signing material, signs a development
 //! operator bundle, and issues scoped enrollment grants.
 //!
 //! Every key here is a fixed, public test value. Never use this outside a disposable
