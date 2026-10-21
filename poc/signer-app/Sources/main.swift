@@ -17,6 +17,9 @@ let tag = "cash.loki.signer.kek.app".data(using: .utf8)!
 @_silgen_name("loki_signer_enclave_selftest")
 func loki_signer_enclave_selftest() -> Int32
 
+@_silgen_name("loki_signer_enclave_payment_selftest")
+func loki_signer_enclave_payment_selftest() -> Int32
+
 if mode == "rust" {
     let rc = loki_signer_enclave_selftest()
     if rc == 0 {
@@ -24,6 +27,19 @@ if mode == "rust" {
         exit(0)
     }
     FileHandle.standardError.write("RUST SELFTEST FAILED (code \(rc))\n".data(using: .utf8)!)
+    exit(rc)
+}
+
+// `payment` mode: a 2-of-3 vault whose every share is sealed under its own persistent Secure
+// Enclave key drives the keyless signing loop to a prover-accepted signature — the Enclave
+// unwraps each member's DEK inside the real sign flow.
+if mode == "payment" {
+    let rc = loki_signer_enclave_payment_selftest()
+    if rc == 0 {
+        print("RUST SIGNER ENCLAVE PAYMENT PASS: 2-of-3 vault signed through persistent Secure Enclave keys")
+        exit(0)
+    }
+    FileHandle.standardError.write("RUST PAYMENT SELFTEST FAILED (code \(rc))\n".data(using: .utf8)!)
     exit(rc)
 }
 

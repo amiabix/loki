@@ -47,3 +47,36 @@ pub extern "C" fn loki_signer_enclave_selftest() -> i32 {
         6
     }
 }
+
+/// Full Enclave-gated PAYMENT: a 2-of-3 vault whose every share is sealed under its own
+/// PERSISTENT, biometric-capable Secure Enclave key (distinct tag per member) drives the
+/// keyless signing loop to a signature the prover accepts. Unlike the seal/unseal selftest,
+/// this proves the Enclave does the ECIES unwrap for every quorum member *inside the real
+/// sign flow*. Returns 0 on success; the loop's error text is logged to stderr on failure.
+#[no_mangle]
+pub extern "C" fn loki_signer_enclave_payment_selftest() -> i32 {
+    let tags: [&[u8]; 3] = [
+        b"cash.loki.signer.share.m1.v1",
+        b"cash.loki.signer.share.m2.v1",
+        b"cash.loki.signer.share.m3.v1",
+    ];
+    // prove_keyless_loop's factory returns an SE by value, so a persistent-open failure can
+    // only surface as a panic — catch it here rather than unwind across the C-ABI boundary.
+    let r = std::panic::catch_unwind(|| {
+        crate::signer::coordination::prove_keyless_loop(2, 3, |id| {
+            AppleSecureElement::persistent(tags[(id - 1) as usize])
+                .expect("open persistent Secure Enclave key")
+        })
+    });
+    match r {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            eprintln!("payment selftest failed: {e}");
+            1
+        }
+        Err(_) => {
+            eprintln!("payment selftest panicked (persistent Secure Enclave key open?)");
+            2
+        }
+    }
+}

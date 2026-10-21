@@ -36,6 +36,9 @@ blake2b_simd       = "1"
 blake3             = "1.8"
 zeroize            = "1"
 bip39              = { version = "2.2.2", default-features = false, features = ["std", "zeroize"] }
+# RFC 9180 HPKE for recovery share backups (words-derived X25519 keypair). Same crate, suite
+# and version the relay client already uses (communication/client), so no graph churn.
+hpke               = { version = "=0.14.1", default-features = false, features = ["alloc", "getrandom", "x25519", "chacha"] }
 zip32              = "=0.2.1"
 # At-rest encryption for member secrets (`MemberDir::write_sealed`). XChaCha20-Poly1305
 # is already in the graph via zcash_note_encryption, so only the KDF is new: Argon2id is
@@ -44,6 +47,9 @@ zip32              = "=0.2.1"
 chacha20poly1305   = "=0.10.1"
 argon2             = { version = "0.5", default-features = false, features = ["alloc"] }
 ed25519-dalek      = { version = "2.2", features = ["rand_core"] }
+# P-256 ECDSA: the Secure Enclave's only curve, so the device login-challenge key is P-256.
+# The same verifier checks the software stand-in and a real Enclave signature.
+p256               = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 x25519-dalek       = { version = "2.0", features = ["static_secrets"] }
 hex                = "0.4"
 base64             = "0.22"

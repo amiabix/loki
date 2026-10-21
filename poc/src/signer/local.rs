@@ -1353,6 +1353,9 @@ impl<SE: SecureElement> Signer for LocalSigner<SE> {
     }
 
     fn release_address(&mut self, session: &Session) -> Result<ReleasedAddress, Self::Error> {
+        // Never hand out a deposit address on a non-test network: ZIP-2005 derivation is
+        // unreviewed, so Loki does not accept real funds (test chains only, enforced here).
+        self.network.ensure_test_only().map_err(SignerError::Other)?;
         self.check_session(session)?;
         if self.session_origin.is_none() {
             return Err(SignerError::ConnectRefused);

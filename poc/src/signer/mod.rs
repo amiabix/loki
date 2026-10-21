@@ -17,9 +17,12 @@
 
 pub mod backup;
 pub mod coordination;
+pub mod device_auth;
 pub(crate) mod durable;
 pub mod local;
 pub mod nonce;
+pub mod recovery;
+pub mod repair;
 pub mod secure_element;
 #[cfg(all(feature = "apple-enclave", target_os = "macos"))]
 pub mod secure_element_apple;
@@ -39,6 +42,18 @@ pub struct Session(pub [u8; 32]);
 pub enum Network {
     Regtest,
     Testnet,
+}
+
+impl Network {
+    /// The research-wallet network policy: only test chains, never mainnet, until the ZIP-2005
+    /// derivation and the key/backup flow are independently reviewed (see `crate::zip2005`).
+    /// The match is deliberately exhaustive with no wildcard: adding any non-test variant will
+    /// fail to compile here, forcing a conscious decision rather than silently allowing it.
+    pub fn ensure_test_only(self) -> Result<(), String> {
+        match self {
+            Self::Regtest | Self::Testnet => Ok(()),
+        }
+    }
 }
 
 /// Public vault metadata only — names, slots, setup status. No keys.

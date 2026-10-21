@@ -15,10 +15,22 @@ pub enum VaultNetwork {
 
 impl VaultNetwork {
     pub fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "regtest" => Ok(Self::Regtest),
-            "testnet" => Ok(Self::Testnet),
-            _ => Err("unsupported vault network".into()),
+        let network = match value {
+            "regtest" => Self::Regtest,
+            "testnet" => Self::Testnet,
+            _ => return Err("unsupported vault network".into()),
+        };
+        network.ensure_test_only()?;
+        Ok(network)
+    }
+
+    /// The research-wallet network policy: only test chains, never mainnet, until the ZIP-2005
+    /// derivation and the key/backup flow are independently reviewed (see `crate::zip2005`).
+    /// The exhaustive match has no wildcard: adding any non-test variant fails to compile here,
+    /// so the guard can never silently lapse.
+    pub fn ensure_test_only(self) -> Result<(), String> {
+        match self {
+            Self::Regtest | Self::Testnet => Ok(()),
         }
     }
 
@@ -58,5 +70,9 @@ mod tests {
             BranchId::Nu7
         );
         assert!(VaultNetwork::parse("mainnet").is_err());
+        assert!(VaultNetwork::parse("main").is_err());
+        // The two test chains pass the policy; parse admits only these.
+        assert!(VaultNetwork::Regtest.ensure_test_only().is_ok());
+        assert!(VaultNetwork::Testnet.ensure_test_only().is_ok());
     }
 }

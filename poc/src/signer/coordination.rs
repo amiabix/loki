@@ -278,147 +278,149 @@ where
     Ok(sent)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Dealer-keygen a t-of-n vault, seal each member's share under the element `make_se` hands
+/// back, connect the first quorum (ids 1..=t), and drive the keyless loop to a signed PCZT.
+/// `drive_to_signed_pczt` verifies the aggregated signature under the randomized group key
+/// before returning, and we re-confirm the intended spend now carries a spend-auth sig — so
+/// `Ok(())` means that `SecureElement` unwrapped every member's DEK inside the real sign flow.
+/// Shared by the cargo test (ephemeral Enclave) and the signed-app FFI selftest (persistent,
+/// Face-ID-capable Enclave) so both exercise one code path.
+#[cfg(any(test, all(feature = "apple-enclave", target_os = "macos")))]
+pub(crate) fn prove_keyless_loop<SE: crate::signer::secure_element::SecureElement>(
+    threshold: u16,
+    members: u16,
+    mut make_se: impl FnMut(u16) -> SE,
+) -> Result<(), String> {
     use crate::signer::local::LocalSigner;
-    use crate::signer::secure_element::SoftwareSecureElement;
     use crate::signer::Network;
-    use crate::zip2005;
-    use orchard::keys::{FullViewingKey, Scope};
-    use orchard::note::{RandomSeed, Rho};
-    use orchard::value::NoteValue;
-    use orchard::NoteVersion;
-    use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
+    use orchard::keys::Scope;
 
-    const SPEND_VALUE: u64 = 625_000_000;
-    const AMOUNT: u64 = 40_000_000;
-
-    fn tempdir(tag: &str) -> std::path::PathBuf {
+    let tempdir = |tag: &str| -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "loki-coord-{tag}-{}-{}",
+            "loki-prove-{tag}-{}-{}",
             std::process::id(),
             rand_core::RngCore::next_u64(&mut rand_core::OsRng)
         ));
         let _ = std::fs::remove_dir_all(&p);
         p
-    }
+    };
 
-    fn vault_note(fvk: &FullViewingKey) -> orchard::Note {
-        let rho = Rho::from_bytes(&[1u8; 32]).unwrap();
-        let rseed = RandomSeed::from_bytes([2u8; 32], &rho).unwrap();
-        orchard::Note::from_parts(
-            fvk.address_at(0u64, Scope::External),
-            NoteValue::from_raw(SPEND_VALUE),
-            rho,
-            rseed,
-            NoteVersion::V3,
-        )
-        .unwrap()
-    }
+    let (shares, public) = frost::keys::generate_with_dealer(
+        members,
+        threshold,
+        frost::keys::IdentifierList::Default,
+        &mut rand_core::OsRng,
+    )
+    .map_err(|e| format!("dealer keygen: {e}"))?;
+    let ak: [u8; 32] = public
+        .verifying_key()
+        .serialize()
+        .map_err(|e| format!("verifying key: {e}"))?
+        .try_into()
+        .map_err(|_| "verifying key length".to_string())?;
+    let fvk =
+        crate::zip2005::frost_viewing_key(&ak, &[42u8; 32]).map_err(|e| format!("fvk: {e:?}"))?;
 
-    /// Dealer-keygen a t-of-n vault, connect every member, and drive the FIRST quorum
-    /// (members 1..=t) through the keyless loop. The loop itself verifies the aggregated
-    /// signature under the randomized group key before returning — the exact bytes a prover
-    /// would accept — so a non-error return IS the acceptance.
-    fn roundtrip(threshold: u16, members: u16) {
-        let (shares, public) = frost::keys::generate_with_dealer(
-            members,
-            threshold,
-            frost::keys::IdentifierList::Default,
-            &mut rand_core::OsRng,
-        )
-        .expect("dealer keygen");
-        let ak: [u8; 32] = public
-            .verifying_key()
-            .serialize()
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let fvk = zip2005::frost_viewing_key(&ak, &[42u8; 32]).unwrap();
-        let note = vault_note(&fvk);
-        let pp_bytes = public.serialize().unwrap();
+    let rho = orchard::note::Rho::from_bytes(&[1u8; 32]).unwrap();
+    let rseed = orchard::note::RandomSeed::from_bytes([2u8; 32], &rho).unwrap();
+    let note = orchard::Note::from_parts(
+        fvk.address_at(0u64, Scope::External),
+        orchard::value::NoteValue::from_raw(625_000_000),
+        rho,
+        rseed,
+        orchard::NoteVersion::V3,
+    )
+    .unwrap();
+    let pp_bytes = public.serialize().map_err(|e| format!("public package: {e}"))?;
 
-        // One LocalSigner per quorum member (ids 1..=threshold), each with its dealt share.
-        let mut signers: Vec<LocalSigner<SoftwareSecureElement>> = (1..=threshold)
-            .map(|id| {
-                let ident = frost::Identifier::try_from(id).unwrap();
-                let kp =
-                    frost::keys::KeyPackage::try_from(shares.get(&ident).unwrap().clone()).unwrap();
-                LocalSigner::with_sealed_share(
-                    id,
-                    threshold,
-                    members,
-                    [id as u8; 32],
-                    "coord vault".into(),
-                    Network::Regtest,
-                    SoftwareSecureElement::generate(),
-                    &kp.serialize().unwrap(),
-                    pp_bytes.clone(),
-                    fvk.clone(),
-                    tempdir(&format!("t{threshold}n{members}m{id}")),
-                    Box::new(|_view| true), // approval policy returns true in the test
-                )
-                .unwrap()
-            })
-            .collect();
-
-        // Each signer scans its own note member-side; give it to the signer, NOT the
-        // coordinator. The proposer (member 0) builds the candidate from its own note.
-        for s in signers.iter_mut() {
-            s.set_candidate_notes(vec![note]);
-        }
-
-        let sessions: Vec<Session> = signers
-            .iter_mut()
-            .map(|s| {
-                s.connect("http://coordinator.test", Network::Regtest, b"u2-challenge")
-                    .unwrap()
-                    .session
-            })
-            .collect();
-
-        // PUBLIC effects only: no fvk, no note. The coordinator never learns either.
-        let intent = PaymentIntent {
-            recipient: fvk.address_at(7u64, Scope::External),
-            amount: Zatoshis::const_from_u64(AMOUNT),
-            memo: MemoBytes::from_bytes(b"loki u2").unwrap(),
-            target_height: 700,
-            expiry_height: 1_152,
-        };
-        let cand = CandidateRef {
-            vault_id: [1u8; 32],
-            payment_id: [7u8; 32],
-            attempt_id: [9u8; 32],
-        };
-
-        let mut quorum: Vec<QuorumMember<'_, _>> = signers
-            .iter_mut()
-            .zip(sessions)
-            .enumerate()
-            .map(|(i, (signer, session))| QuorumMember {
-                id: frost::Identifier::try_from((i as u16) + 1).unwrap(),
-                session,
-                signer,
-            })
-            .collect();
-
-        let signed = drive_to_signed_pczt(&public, &intent, &cand, &mut quorum)
-            .expect("the keyless loop produces a verified signed PCZT");
-
-        // The returned bytes parse and the intended spend now carries a spend-auth sig.
-        let parsed = pczt::Pczt::parse(&signed).unwrap();
-        let nf = note.nullifier(&fvk).to_bytes();
-        let action = parsed
-            .ironwood()
-            .actions()
-            .iter()
-            .find(|a| a.spend().nullifier() == &nf)
-            .expect("signed pczt still spends the intended note");
-        assert!(
-            action.spend().spend_auth_sig().is_some(),
-            "the aggregated signature must be applied to the spend"
+    // One LocalSigner per quorum member (ids 1..=threshold), each share sealed via make_se.
+    let mut signers: Vec<LocalSigner<SE>> = Vec::new();
+    for id in 1..=threshold {
+        let ident = frost::Identifier::try_from(id).unwrap();
+        let kp = frost::keys::KeyPackage::try_from(shares.get(&ident).unwrap().clone()).unwrap();
+        signers.push(
+            LocalSigner::with_sealed_share(
+                id,
+                threshold,
+                members,
+                [id as u8; 32],
+                "enclave vault".into(),
+                Network::Regtest,
+                make_se(id),
+                &kp.serialize().unwrap(),
+                pp_bytes.clone(),
+                fvk.clone(),
+                tempdir(&format!("t{threshold}n{members}m{id}")),
+                Box::new(|_view| true),
+            )
+            .map_err(|e| format!("build signer {id}: {e}"))?,
         );
+    }
+
+    // Each signer scans its own note member-side; the coordinator never sees fvk or note.
+    for s in signers.iter_mut() {
+        s.set_candidate_notes(vec![note]);
+    }
+
+    let mut sessions: Vec<Session> = Vec::new();
+    for s in signers.iter_mut() {
+        sessions.push(
+            s.connect("http://coordinator.test", Network::Regtest, b"u2-challenge")
+                .map_err(|e| format!("connect: {e}"))?
+                .session,
+        );
+    }
+
+    let intent = PaymentIntent {
+        recipient: fvk.address_at(7u64, Scope::External),
+        amount: zcash_protocol::value::Zatoshis::const_from_u64(40_000_000),
+        memo: zcash_protocol::memo::MemoBytes::from_bytes(b"loki u2").unwrap(),
+        target_height: 700,
+        expiry_height: 1_152,
+    };
+    let cand = CandidateRef {
+        vault_id: [1u8; 32],
+        payment_id: [7u8; 32],
+        attempt_id: [9u8; 32],
+    };
+
+    let mut quorum: Vec<QuorumMember<'_, _>> = signers
+        .iter_mut()
+        .zip(sessions)
+        .enumerate()
+        .map(|(i, (signer, session))| QuorumMember {
+            id: frost::Identifier::try_from((i as u16) + 1).unwrap(),
+            session,
+            signer,
+        })
+        .collect();
+
+    let signed = drive_to_signed_pczt(&public, &intent, &cand, &mut quorum)
+        .map_err(|e| format!("keyless loop: {e}"))?;
+
+    let parsed = pczt::Pczt::parse(&signed).map_err(|e| format!("parse signed pczt: {e:?}"))?;
+    let nf = note.nullifier(&fvk).to_bytes();
+    let action = parsed
+        .ironwood()
+        .actions()
+        .iter()
+        .find(|a| a.spend().nullifier() == &nf)
+        .ok_or_else(|| "signed pczt no longer spends the intended note".to_string())?;
+    if action.spend().spend_auth_sig().is_none() {
+        return Err("aggregated signature was not applied to the spend".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::signer::secure_element::SoftwareSecureElement;
+
+    /// Dealer-keygen a t-of-n vault and drive the first quorum through the keyless loop,
+    /// sealing every share with the software element. See [`super::prove_keyless_loop`].
+    fn roundtrip(threshold: u16, members: u16) {
+        super::prove_keyless_loop(threshold, members, |_| SoftwareSecureElement::generate())
+            .expect("the keyless loop produces a verified signed PCZT");
     }
 
     #[test]
@@ -429,5 +431,20 @@ mod tests {
     #[test]
     fn keyless_loop_signs_3_of_5() {
         roundtrip(3, 5);
+    }
+
+    /// End-to-end proof of the native Enclave-gated signer: a 2-of-3 vault whose every share
+    /// is sealed under a DEK wrapped by a real Apple Secure Enclave key drives the keyless
+    /// loop to a signature the prover accepts. Ephemeral Enclave keys (no signing identity),
+    /// so it runs unsigned from `cargo test`; the persistent, Face-ID-gated key is the same
+    /// `SecureElement` surface in the provisioned signer-app (poc/signer-app/).
+    #[cfg(all(feature = "apple-enclave", target_os = "macos"))]
+    #[test]
+    fn keyless_loop_signs_via_apple_enclave() {
+        use crate::signer::secure_element_apple::AppleSecureElement;
+        super::prove_keyless_loop(2, 3, |_| {
+            AppleSecureElement::ephemeral().expect("open ephemeral Secure Enclave")
+        })
+        .expect("the keyless loop produces a verified signed PCZT via the Secure Enclave");
     }
 }
