@@ -280,30 +280,40 @@ function Splash({ sub }: { sub: string }) {
 
 function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [slots, setSlots] = useState<Slot[]>([]);
-  const [member, setMember] = useState<number | "">("");
+  const [me, setMe] = useState<{ slot: number; name: string } | null>(null); // this browser's identity
+  const [checked, setChecked] = useState(false);
   const [name, setName] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [bio, setBio] = useState(false);
   const [enableBio, setEnableBio] = useState(true);
-  const [usePass, setUsePass] = useState(false); // returning user chose passphrase over Touch ID
+  const [usePass, setUsePass] = useState(false);
 
   useEffect(() => {
     setBio(passkey.supported());
-    listSlots()
-      .then((s) => {
-        setSlots(s);
-        const open = s.find((x) => x.available) ?? s[0];
-        if (open) setMember(open.id);
-      })
-      .catch(() => {});
+    try {
+      const raw = localStorage.getItem("loki_me");
+      if (raw) setMe(JSON.parse(raw));
+    } catch {}
+    listSlots().then(setSlots).catch(() => {}).finally(() => setChecked(true));
   }, []);
 
-  const slot = slots.find((s) => s.id === member);
-  const claiming = slot?.available ?? true; // new tester claiming an open signer
-  const hasKey = bio && member !== "" && !claiming && passkey.hasPasskey(Number(member));
+  const claiming = !me;
+  // Returning: your own signer. New: the next free one, assigned behind the scenes.
+  const member = me ? me.slot : slots.find((s) => s.available)?.id ?? null;
+  const hasKey = bio && member !== null && !claiming && passkey.hasPasskey(member);
   const touchId = hasKey && !usePass;
+  const noOpen = claiming && checked && slots.length > 0 && member === null;
+
+  const remember = (slot: number, nm: string) => {
+    try { localStorage.setItem("loki_me", JSON.stringify({ slot, name: nm })); } catch {}
+    setMe({ slot, name: nm });
+  };
+  const forget = () => {
+    try { localStorage.removeItem("loki_me"); } catch {}
+    setMe(null); setUsePass(false); setPassphrase(""); setName("");
+  };
 
   const done = (fn: () => Promise<unknown>) => async () => {
     setBusy(true); setErr(null);
@@ -312,51 +322,44 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
     finally { setBusy(false); }
   };
 
-  const ready = member !== "" && !!passphrase && (!claiming || !!name.trim());
+  const ready = member !== null && !!passphrase && (!claiming || !!name.trim());
   const submit = done(async () => {
-    if (!ready) throw new Error("fill in the fields");
-    if (claiming) await signup(Number(member), name, passphrase);
-    else await login(Number(member), passphrase);
-    // Enrol Touch ID on this device if asked (works on signup and on any later device).
-    if (bio && enableBio && !hasKey) await passkey.enable(Number(member), passphrase).catch(() => {});
+    if (member === null) throw new Error("no signer is free right now — try again shortly");
+    if (claiming) {
+      try {
+        await signup(member, name, passphrase);
+      } catch (e) {
+        listSlots().then(setSlots).catch(() => {}); // someone took it — advance to the next free one
+        throw e;
+      }
+      remember(member, name);
+    } else {
+      await login(member, passphrase);
+    }
+    if (bio && enableBio && !hasKey) await passkey.enable(member, passphrase).catch(() => {});
   });
   const bioSignIn = done(async () => {
-    await login(Number(member), await passkey.unlock(Number(member)));
+    if (member === null) throw new Error("signer unavailable");
+    await login(member, await passkey.unlock(member));
   });
 
   return (
     <FullScreen>
       <div className="panel w-full max-w-sm px-8 py-10 text-center">
-        <div className="mb-6 flex justify-center">
-          <span className="pill text-muted">
-            <span className="dot bg-mint text-mint" />
-            shielded signer
-          </span>
-        </div>
         <h1 className="text-5xl font-semibold tracking-tight">Loki</h1>
         <p className="mt-2 text-sm text-muted">
-          {claiming ? "Claim a signer to get started" : "Sign back in to your signer"}
+          {claiming ? "Create your account" : `Welcome back, ${me?.name}`}
         </p>
         <div className="mt-8 space-y-3">
-          <select
-            value={member}
-            onChange={(e) => { setMember(e.target.value === "" ? "" : Number(e.target.value)); setUsePass(false); }}
-            className="glass w-full rounded-full px-6 py-3 text-center outline-none focus:border-mint/50 bg-transparent"
-          >
-            {slots.map((s) => (
-              <option key={s.id} value={s.id} className="bg-black text-white">
-                Signer {s.id} {s.available ? "— available" : "— in use"}
-              </option>
-            ))}
-          </select>
-
-          {touchId ? (
+          {noOpen ? (
+            <p className="text-sm text-amber">Every signer is in use right now — check back shortly.</p>
+          ) : touchId ? (
             <>
               <Btn onClick={bioSignIn} disabled={busy}>
-                {busy ? "Waiting for Touch ID…" : "Sign in with Touch ID"}
+                {busy ? "Confirm with Face ID…" : "Unlock with Face ID"}
               </Btn>
               <button onClick={() => setUsePass(true)} className="text-xs text-muted hover:text-white transition">
-                use passphrase instead
+                use passphrase
               </button>
             </>
           ) : (
@@ -381,13 +384,18 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
               {bio && !hasKey && (
                 <label className="flex items-center justify-center gap-2 text-xs text-muted">
                   <input type="checkbox" checked={enableBio} onChange={(e) => setEnableBio(e.target.checked)} />
-                  Enable Touch ID / Face ID on this device
+                  Unlock with Face ID / Touch ID
                 </label>
               )}
               <Btn onClick={submit} disabled={!ready || busy}>
-                {busy ? "Working…" : claiming ? "Create signer →" : "Sign in →"}
+                {busy ? "Working…" : claiming ? "Create account →" : "Sign in →"}
               </Btn>
             </>
+          )}
+          {!claiming && (
+            <button onClick={forget} className="text-xs text-muted hover:text-white transition">
+              not {me?.name}? start over
+            </button>
           )}
           <ErrMsg msg={err} />
         </div>
