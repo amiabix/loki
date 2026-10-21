@@ -48,6 +48,15 @@ export default function App() {
     api("status").then(() => setAuthed(true)).catch(() => setAuthed(false));
   }, []);
 
+  // If the session goes away mid-use (e.g. the server restarted), bounce back to sign-in
+  // instead of surfacing a cryptic "not signed in" on the next action.
+  useEffect(() => {
+    if (authed === true && statusError && /not signed in/i.test(statusError)) {
+      setView({ id: "home" });
+      setAuthed(false);
+    }
+  }, [authed, statusError]);
+
   const signOut = async () => {
     await logout();
     setView({ id: "home" });
@@ -339,7 +348,9 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
     } else {
       await login(member, passphrase);
     }
-    if (bio && enableBio && !hasKey) await passkey.enable(member, passphrase).catch(() => {});
+    if (bio && enableBio && !hasKey) {
+      await passkey.enable(member, passphrase, claiming ? name : me?.name).catch(() => {});
+    }
   });
   const bioSignIn = done(async () => {
     if (member === null) throw new Error("signer unavailable");
@@ -511,7 +522,7 @@ function CreateVault({
             <select
               value={members}
               onChange={(e) => setMembers(Number(e.target.value))}
-              className="glass mt-1 w-full rounded-full px-5 py-2.5 text-center text-sm text-foreground outline-none bg-transparent"
+              className="glass mt-1 w-full rounded-full px-6 py-2.5 text-left text-sm text-foreground outline-none bg-transparent"
             >
               {range(2, 16).map((n) => (
                 <option key={n} value={n} className="bg-black text-white">{n}</option>
@@ -523,7 +534,7 @@ function CreateVault({
             <select
               value={t}
               onChange={(e) => setThreshold(Number(e.target.value))}
-              className="glass mt-1 w-full rounded-full px-5 py-2.5 text-center text-sm text-foreground outline-none bg-transparent"
+              className="glass mt-1 w-full rounded-full px-6 py-2.5 text-left text-sm text-foreground outline-none bg-transparent"
             >
               {range(2, members).map((n) => (
                 <option key={n} value={n} className="bg-black text-white">{n}</option>

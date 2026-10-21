@@ -50,8 +50,10 @@ function prfResult(cred: PublicKeyCredential): ArrayBuffer | undefined {
   return ext.prf?.results?.first;
 }
 
-/** Enrol Touch ID for this member, encrypting `passphrase` under a PRF-derived key. */
-export async function enable(memberId: number, passphrase: string): Promise<void> {
+/** Enrol Touch ID for this member, encrypting `passphrase` under a PRF-derived key. `label` is
+ * the human name shown in the system passkey dialog (e.g. the person's own name). */
+export async function enable(memberId: number, passphrase: string, label?: string): Promise<void> {
+  const who = (label ?? "").trim() || `Loki signer ${memberId}`;
   const challenge = crypto.getRandomValues(new Uint8Array(32));
   const created = (await navigator.credentials.create({
     publicKey: {
@@ -59,8 +61,8 @@ export async function enable(memberId: number, passphrase: string): Promise<void
       rp: { name: "Loki", id: location.hostname },
       user: {
         id: new TextEncoder().encode(`member-${memberId}`),
-        name: `member-${memberId}`,
-        displayName: `Signer ${memberId}`,
+        name: who,
+        displayName: who,
       },
       pubKeyCredParams: [
         { alg: -7, type: "public-key" },
