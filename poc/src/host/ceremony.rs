@@ -44,6 +44,8 @@ type Reply = (StatusCode, Json<Value>);
 
 struct HostedBackup {
     dir: PathBuf,
+    /// The member data root (`data`), where the recovery identity's PUBLIC key lives.
+    member_data: PathBuf,
     pass: Zeroizing<String>,
 }
 
@@ -65,6 +67,20 @@ impl BackupDevice for HostedBackup {
             .map(BackupArtifact)
             .map_err(|e| e.to_string())
     }
+    fn recovery_public(&mut self) -> Option<[u8; 32]> {
+        super::recovery::read_encryption_pubkey(&self.member_data)
+    }
+    fn save_recovery(&mut self, blob: &[u8]) -> Result<(), String> {
+        // Opaque HPKE ciphertext, stored as-is beside the sealed share. Account login cannot
+        // open it (only the member's recovery words can) — no login/backup conflation.
+        std::fs::write(super::recovery::backup_file(&self.dir), blob).map_err(|e| e.to_string())
+    }
+}
+
+/// The per-vault signer directory (`data/vaults/<vault>/signer`), shared by the DKG driver and
+/// the recovery-backup fetch handler so both resolve the same path.
+pub(super) fn signer_dir(data: &Path, vault: &str) -> Result<PathBuf, String> {
+    Ok(dir(data, vault)?.path().join("signer"))
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -925,7 +941,7 @@ fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result
             (id, None, peer)
         };
         let channel = transport.join(session_id).map_err(|e| e.to_string())?;
-        let signer_dir = dir(data, vault_id)?.path().join("signer");
+        let signer_dir = signer_dir(data, vault_id)?;
         let se = SoftwareSecureElement::persistent(&signer_dir, pass)?;
         let signer_network = match network {
             VaultNetwork::Regtest => Network::Regtest,
@@ -936,7 +952,11 @@ fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result
             // The hosted flow already required this member's roster agreement.
             roster: Box::new(|_| RosterDecision::Match),
             roster_deadline: Duration::from_secs(60),
-            backup: Box::new(HostedBackup { dir: signer_dir.clone(), pass: Zeroizing::new(pass.to_owned()) }),
+            backup: Box::new(HostedBackup {
+                dir: signer_dir.clone(),
+                member_data: data.to_path_buf(),
+                pass: Zeroizing::new(pass.to_owned()),
+            }),
             approval: Box::new(|_| true),
         };
         let mut signer = if signer_dir.join("signer.meta").exists() {

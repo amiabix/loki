@@ -70,6 +70,19 @@ pub trait BackupDevice: Send {
     fn save(&mut self, artifact: &BackupArtifact) -> Result<(), String>;
     /// Load the stored backup back, to prove it reloads.
     fn load(&mut self) -> Result<BackupArtifact, String>;
+    /// The member's recovery (words-derived) PUBLIC key, if it has established a recovery
+    /// identity. When present, [`Signer::backup`] seals an INDEPENDENT recovery backup to it
+    /// and hands the ciphertext to [`save_recovery`](Self::save_recovery). This copy is opened
+    /// only by the 24 recovery words — never the account passphrase — so an account login (or a
+    /// service holding the blob) cannot read the share. Default `None`: no recovery backup made.
+    fn recovery_public(&mut self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Store the opaque recovery-sealed backup blob. It is already HPKE ciphertext, so it is
+    /// stored as-is (NOT passphrase-sealed — that would reintroduce the login/backup conflation).
+    fn save_recovery(&mut self, _blob: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The on-device decisions a setup-capable signer needs, supplied at construction so the
@@ -1328,6 +1341,13 @@ impl<SE: SecureElement> Signer for LocalSigner<SE> {
         let passphrase = device.passphrase().ok_or(SignerError::Cancelled)?;
         let artifact = backup::create(&material, &passphrase).map_err(SignerError::Other)?;
         device.save(&artifact).map_err(SignerError::Other)?;
+        // Independent recovery copy: sealed to the member's words-derived key, not the
+        // passphrase, so account login cannot open it (ws1 recovery flow). Only when the member
+        // has established a recovery identity.
+        if let Some(recovery_pub) = device.recovery_public() {
+            let blob = backup::create_to_recovery(&material, &recovery_pub).map_err(SignerError::Other)?;
+            device.save_recovery(&blob.0).map_err(SignerError::Other)?;
+        }
         // Prove the stored backup reloads with what the member remembers.
         let reloaded = device.load().map_err(SignerError::Other)?;
         let again = device.passphrase().ok_or(SignerError::Cancelled)?;

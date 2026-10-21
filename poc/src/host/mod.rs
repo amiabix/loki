@@ -5,6 +5,7 @@
 
 mod ceremony;
 mod payment;
+mod recovery;
 mod routes;
 mod state;
 

@@ -26,6 +26,8 @@ struct Shelf(Arc<Mutex<Option<Vec<u8>>>>);
 struct TestBackup {
     shelf: Shelf,
     passphrase: String,
+    recovery_pub: Option<[u8; 32]>,
+    recovery_shelf: Shelf,
 }
 
 impl BackupDevice for TestBackup {
@@ -45,6 +47,13 @@ impl BackupDevice for TestBackup {
             .map(BackupArtifact)
             .ok_or_else(|| "no stored backup".to_string())
     }
+    fn recovery_public(&mut self) -> Option<[u8; 32]> {
+        self.recovery_pub
+    }
+    fn save_recovery(&mut self, blob: &[u8]) -> Result<(), String> {
+        *self.recovery_shelf.0.lock().unwrap() = Some(blob.to_vec());
+        Ok(())
+    }
 }
 
 /// The member's device: what it showed, and what the member answers.
@@ -56,6 +65,8 @@ struct Device {
     deadline: Duration,
     approve_connect: bool,
     shelf: Shelf,
+    recovery_pub: Option<[u8; 32]>,
+    recovery_shelf: Shelf,
 }
 
 impl Device {
@@ -67,6 +78,8 @@ impl Device {
             deadline: Duration::from_secs(30),
             approve_connect: true,
             shelf: Shelf::default(),
+            recovery_pub: None,
+            recovery_shelf: Shelf::default(),
         }
     }
 
@@ -86,6 +99,8 @@ impl Device {
             backup: Box::new(TestBackup {
                 shelf: self.shelf.clone(),
                 passphrase: "backup words".into(),
+                recovery_pub: self.recovery_pub,
+                recovery_shelf: self.recovery_shelf.clone(),
             }),
             approval: Box::new(|_| true),
         }
@@ -1093,6 +1108,51 @@ fn address_release_needs_ready_and_an_approved_session() {
 
 /// General t-of-n on the new signer path: a DKG to ready, then a quorum of exactly `t`
 /// DKG-born signers drives the keyless loop to a signed candidate.
+#[test]
+fn recovery_backup_is_sealed_to_the_words_not_the_passphrase() {
+    use crate::signer::backup::{verify, verify_recovery, BackupArtifact};
+    use crate::signer::recovery::RecoveryKey;
+
+    let vault = [71u8; 32];
+    let (threshold, count) = (2u16, 3u16);
+    // Each member establishes its own recovery identity before setup.
+    let keys: Vec<RecoveryKey> = (0..count).map(|_| RecoveryKey::generate().unwrap().1).collect();
+    let mut members: Vec<Member> = (1..=count)
+        .map(|id| {
+            let mut device = Device::new();
+            device.recovery_pub = Some(keys[(id - 1) as usize].public_bytes());
+            Member::create(id, vault, device)
+        })
+        .collect();
+    let publics: Vec<_> = members.iter().map(|m| m.public.clone()).collect();
+    let document = serde_json::to_vec(&roster_json(&publics, threshold, vault)).unwrap();
+    let vault_ref = begin(&mut members, &document);
+    let mut tape = Vec::new();
+    complete(&mut members, &vault_ref, &mut tape);
+
+    for (i, m) in members.iter().enumerate() {
+        let recovery_blob = m.device.recovery_shelf.0.lock().unwrap().clone().unwrap();
+        let passphrase_blob = m.device.shelf.0.lock().unwrap().clone().unwrap();
+        assert_ne!(recovery_blob, passphrase_blob, "two distinct artifacts");
+
+        // The recovery copy opens with the member's words-derived key...
+        let material = verify_recovery(&BackupArtifact(recovery_blob.clone()), &keys[i], &vault)
+            .expect("recovery backup opens with the recovery words");
+        assert_eq!(material.member_id, (i as u16) + 1);
+
+        // ...but the account passphrase canNOT open the recovery copy (no login/backup conflation),
+        // and the recovery words are not the passphrase artifact either.
+        assert!(
+            verify(&BackupArtifact(recovery_blob), "backup words", &vault).is_err(),
+            "the account passphrase must not open the recovery backup"
+        );
+        assert!(
+            verify_recovery(&BackupArtifact(passphrase_blob), &keys[i], &vault).is_err(),
+            "the recovery key must not open the passphrase backup"
+        );
+    }
+}
+
 #[test]
 fn general_policies_run_the_dkg_and_sign() {
     use crate::signer::coordination::{drive_to_signed_pczt, PaymentIntent, QuorumMember};

@@ -10,11 +10,11 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::{
-    ceremony, payment,
+    ceremony, payment, recovery,
     state::{Session, Shared},
 };
 
-type Reply = (StatusCode, Json<Value>);
+pub(super) type Reply = (StatusCode, Json<Value>);
 
 pub(super) fn ok(v: Value) -> Reply {
     (StatusCode::OK, Json(v))
@@ -60,6 +60,9 @@ pub fn router(state: Shared) -> Router {
         .route("/api/payment-finish", post(payment::finish))
         .route("/api/payment-verify", post(payment::verify))
         .route("/api/payments", get(payment::payments))
+        .route("/api/recovery-setup", post(recovery::setup))
+        .route("/api/recovery-status", get(recovery::status))
+        .route("/api/recovery-backup", get(recovery::fetch))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)
 }
