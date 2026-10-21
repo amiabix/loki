@@ -35,6 +35,7 @@ yarn-error.log*
 
 # runtime member access maps (hold per-member tokens / capability slugs — never commit)
 .members.json
+.session-secret
 .access.json
 
 # vercel
