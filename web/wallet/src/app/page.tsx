@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { BlackHoleBackground } from "@/components/BlackHoleBackground";
+import { OceanBackground } from "@/components/OceanBackground";
 import { api, fund, listSlots, login, logout, signup, type Slot } from "@/lib/api";
 import * as passkey from "@/lib/passkey";
 import { useCeremonyStatus, usePayments, useStatus } from "@/lib/hooks";
@@ -61,7 +62,9 @@ export default function App() {
 
   return (
     <>
+      {/* Immersive background: the galaxy, with the FFT ocean blending in once you're inside. */}
       <BlackHoleBackground />
+      <OceanBackground />
       <div className="scrim pointer-events-none fixed inset-0 -z-[5]" />
 
       {/* top bar */}
