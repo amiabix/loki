@@ -29,9 +29,14 @@ fn pubkey_file(data: &Path) -> PathBuf {
 }
 
 /// The member's recovery backup-encryption public key, if a recovery identity is established.
-/// (The device-authorization key is the second half of the file, read when device-auth lands.)
 pub(super) fn read_encryption_pubkey(data: &Path) -> Option<[u8; 32]> {
     fs::read(pubkey_file(data)).ok()?.get(..32)?.try_into().ok()
+}
+
+/// The member's recovery device-authorization public key (the Ed25519 key that authorizes
+/// replacement devices). Second half of `data/recovery.pub`.
+pub(super) fn read_authz_pubkey(data: &Path) -> Option<[u8; 32]> {
+    fs::read(pubkey_file(data)).ok()?.get(32..64)?.try_into().ok()
 }
 
 /// The opaque recovery backup for a vault lives beside its sealed share.
