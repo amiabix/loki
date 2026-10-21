@@ -556,11 +556,15 @@ function JoinVault({
   return (
     <div>
       <BackLink onClick={onBack} />
-      <h2 className="mb-6 text-2xl font-semibold">Join vault</h2>
+      <h2 className="mb-2 text-2xl font-semibold">Join a vault</h2>
+      <p className="mb-5 text-sm text-muted">
+        Paste the invite code the vault creator sent you. You&apos;ll take a seat in their vault,
+        then everyone verifies the roster together and the keys are created.
+      </p>
       <GlassCard>
         <input
           autoFocus
-          placeholder="Invite code"
+          placeholder="Paste invite code"
           value={invite}
           onChange={(e) => setInvite(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && invite && !busy && submit()}
@@ -695,24 +699,36 @@ function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
     setCopied(slot);
     setTimeout(() => setCopied(null), 1500);
   };
+  const joined = invites.filter((i) => i.joined).length;
   return (
     <div className="space-y-3">
-      <p className="text-sm text-muted mb-4">Share each invite code with the corresponding member.</p>
-      {invites.map((inv) => (
-        <div key={inv.slot} className="glass rounded-xl p-3 flex items-center justify-between gap-3">
+      <p className="text-sm text-muted">
+        Send <span className="text-foreground">one code to each person</span> joining. They open
+        this site, claim their own signer, then choose <span className="text-foreground">Join vault</span>{" "}
+        and paste it. The ceremony advances automatically once everyone has joined.
+      </p>
+      <p className="pill text-muted">
+        <span className={`dot ${joined === invites.length ? "bg-mint text-mint" : "bg-amber text-amber"}`} />
+        {joined} of {invites.length} joined
+      </p>
+      {invites.map((inv, i) => (
+        <div key={inv.slot} className="glass flex items-center justify-between gap-3 rounded-xl p-3">
           <div className="min-w-0">
-            <p className="text-xs text-muted mb-1">Slot {inv.slot + 1}</p>
-            <p className="font-mono text-xs break-all">{inv.code}</p>
+            <p className="mb-1 text-xs text-muted">Invite {i + 1}</p>
+            <p className="font-mono text-xs break-all text-muted">
+              {inv.joined ? "joined ✓" : short(inv.code, 14, 8)}
+            </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {inv.joined && <span className="text-mint text-xs">✓ joined</span>}
+          {inv.joined ? (
+            <span className="shrink-0 text-xs text-mint">✓ in</span>
+          ) : (
             <button
               onClick={() => copy(inv.slot, inv.code)}
-              className="rounded-full border border-white/15 px-3 py-1 text-xs hover:bg-white/10 transition"
+              className="shrink-0 rounded-full border border-white/15 px-3 py-1 text-xs transition hover:bg-white/10"
             >
-              {copied === inv.slot ? "✓" : "Copy"}
+              {copied === inv.slot ? "✓ copied" : "Copy code"}
             </button>
-          </div>
+          )}
         </div>
       ))}
     </div>
@@ -745,20 +761,22 @@ function CompareRoster({
   return (
     <div>
       <p className="text-sm text-muted mb-4">
-        Every member must verify this fingerprint matches on all devices before confirming.
+        Security check: make sure the code below is <span className="text-foreground">identical</span>{" "}
+        for everyone (read it out on a call). Matching codes prove you&apos;re all in the same vault and
+        no one was swapped in. Confirm once it matches.
       </p>
       {fingerprint && (
         <GlassCard className="mb-4 text-center">
-          <p className="text-xs text-muted mb-2 uppercase tracking-wider">Roster fingerprint</p>
+          <p className="text-xs text-muted mb-2 uppercase tracking-wider">Compare this code</p>
           <p className="font-mono text-lg break-all text-amber">{fingerprint}</p>
         </GlassCard>
       )}
       <div className="space-y-1 mb-4">
         {confirmations.map((c) => (
           <div key={c.slot} className="flex justify-between text-sm">
-            <span className="text-muted">Slot {c.slot + 1}</span>
+            <span className="text-muted">Member {c.slot + 1}</span>
             <span className={c.confirmed ? (c.matches ? "text-mint" : "text-danger") : "text-muted"}>
-              {c.confirmed ? (c.matches ? "✓ matches" : "✗ mismatch") : "pending"}
+              {c.confirmed ? (c.matches ? "✓ confirmed" : "✗ mismatch") : "waiting"}
             </span>
           </div>
         ))}
@@ -833,10 +851,12 @@ function BackupPhase({
     return (
       <div className="text-center">
         <p className="text-sm text-muted mb-4">
-          {finalStep ? "Final backup verification required." : "Write down your 24-word recovery phrase. Never share it."}
+          {finalStep
+            ? "Final check — confirm your backup is safe, then the vault goes live."
+            : "This recovery phrase restores your share if you ever lose this device. Save the 24 words somewhere private — never share them with anyone, including the other members."}
         </p>
         <Btn variant="amber" onClick={finalStep ? fetchFinalCard : fetchWords} disabled={busy}>
-          {busy ? "Loading…" : finalStep ? "Show final backup" : "Show recovery phrase"}
+          {busy ? "Loading…" : finalStep ? "Show final backup" : "Show my recovery phrase"}
         </Btn>
       </div>
     );
@@ -1142,11 +1162,14 @@ function ReviewApprove({
 
   if (approved) {
     return (
-      <div className="text-center on-shader">
+      <div className="text-center">
         <div className="text-5xl mb-4">✓</div>
-        <p className="text-mint font-semibold mb-2">Approved</p>
-        <p className="text-sm text-muted mb-8">Switch members and approve with the others, then send from History.</p>
-        <Btn variant="ghost" onClick={onBack}>Back to history</Btn>
+        <p className="text-mint font-semibold mb-2">You approved this payment</p>
+        <p className="text-sm text-muted mb-8">
+          It needs {vault.threshold} of {vault.members} members. Once enough have approved, any
+          member can send it from History — no need to coordinate the exact order.
+        </p>
+        <Btn variant="ghost" onClick={onBack}>Back to History</Btn>
       </div>
     );
   }
@@ -1155,7 +1178,7 @@ function ReviewApprove({
     return (
       <div>
         <BackLink onClick={onBack} />
-        <p className="text-sm text-muted animate-pulse">Loading payment review…</p>
+        <p className="text-sm text-muted animate-pulse">Loading the payment to review…</p>
       </div>
     );
   }
@@ -1163,14 +1186,27 @@ function ReviewApprove({
   return (
     <div>
       <BackLink onClick={onBack} />
-      <h2 className="mb-2 text-2xl font-semibold">Review payment</h2>
-      <p className="text-xs text-amber mb-4 uppercase tracking-wider">Sign this payment</p>
+      <h2 className="mb-1 text-2xl font-semibold">Approve payment</h2>
+      <p className="mb-5 text-sm text-muted">
+        from <span className="text-foreground">{vault.name}</span> · needs {vault.threshold} of {vault.members} approvals
+      </p>
       <GlassCard className="mb-4">
-        <Row label="To" value={<span className="font-mono text-xs break-all">{review.recipient}</span>} />
-        <Row label="Amount" value={`${zatToTaz(review.amount_zat)} TAZ`} />
-        <Row label="Fee" value={`${zatToTaz(review.fee_zat)} TAZ`} />
-        {review.memo && <Row label="Memo" value={review.memo} />}
+        <div className="py-2 text-center">
+          <p className="font-mono text-4xl font-semibold">
+            {zatToTaz(review.amount_zat)} <span className="text-xl text-muted">TAZ</span>
+          </p>
+          <p className="mt-2 text-xs text-muted uppercase tracking-wider">to</p>
+          <p className="mt-1 font-mono text-xs break-all">{review.recipient}</p>
+        </div>
+        <div className="mt-3 border-t border-white/5 pt-1">
+          <Row label="Network fee" value={`${zatToTaz(review.fee_zat)} TAZ`} />
+          {review.memo && <Row label="Memo" value={review.memo} />}
+        </div>
       </GlassCard>
+      <p className="mb-3 text-center text-xs text-muted">
+        Approving signs <span className="text-foreground">this exact payment</span> with your share.
+        Check the amount and address first.
+      </p>
       <Btn variant="amber" onClick={approve} disabled={busy}>
         {busy ? "Approving…" : "Approve payment"}
       </Btn>
