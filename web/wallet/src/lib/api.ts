@@ -55,3 +55,20 @@ export async function logout(): Promise<void> {
 export function fund(address: string): Promise<void> {
   return post("/api/fund", { address }, "could not request funds");
 }
+
+export type RecoveryStatus = { recovery_identity: boolean; recovery_backup: boolean };
+
+/** Whether this member has a recovery identity, and whether this vault has a stored backup. */
+export function recoveryStatus(vault: string): Promise<RecoveryStatus> {
+  return api(`recovery-status?vault=${vault}`);
+}
+
+/** Establish the recovery identity; returns the 24 words ONCE (never stored server-side). */
+export function recoverySetup(): Promise<{ words: string }> {
+  return api("recovery-setup", {});
+}
+
+/** Rebuild this member's vault share from its recovery backup using the 24 words. */
+export function recoveryRestore(vault: string, words: string): Promise<{ restored: boolean }> {
+  return api("recovery-restore", { vault, words });
+}

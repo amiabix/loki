@@ -4,7 +4,18 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { BlackHoleBackground } from "@/components/BlackHoleBackground";
 import { OceanBackground } from "@/components/OceanBackground";
-import { api, fund, listSlots, login, logout, signup, type Slot } from "@/lib/api";
+import {
+  api,
+  fund,
+  listSlots,
+  login,
+  logout,
+  recoveryRestore,
+  recoverySetup,
+  recoveryStatus,
+  signup,
+  type Slot,
+} from "@/lib/api";
 import * as passkey from "@/lib/passkey";
 import { useCeremonyStatus, usePayments, useStatus } from "@/lib/hooks";
 import type {
@@ -1035,11 +1046,112 @@ function VaultOverview({
         </div>
       )}
 
-      <div className="grid grid-cols-2 gap-3">
+      <div className="mb-4 grid grid-cols-2 gap-3">
         <Btn variant="mint" onClick={onSend}>Send</Btn>
         <Btn variant="ghost" onClick={onHistory}>History</Btn>
       </div>
+
+      <RecoveryCard vault={vault.vault} />
     </div>
+  );
+}
+
+// ─── recovery ───────────────────────────────────────────────────────────────
+
+/**
+ * Per-vault recovery controls. "Set up recovery" mints the 24 words (shown ONCE — Loki never
+ * stores them); "Restore access" rebuilds this member's share from its encrypted backup using
+ * those words. The account login can never open the backup — only the words can.
+ */
+function RecoveryCard({ vault }: { vault: string }) {
+  const [status, setStatus] = useState<{ recovery_identity: boolean; recovery_backup: boolean } | null>(null);
+  const [words, setWords] = useState<string | null>(null);
+  const [mode, setMode] = useState<"idle" | "restoring">("idle");
+  const [entry, setEntry] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  const refresh = useCallback(() => {
+    recoveryStatus(vault).then(setStatus).catch(() => {});
+  }, [vault]);
+  useEffect(refresh, [refresh]);
+
+  const setup = async () => {
+    setBusy(true); setErr(null);
+    try {
+      const { words } = await recoverySetup();
+      setWords(words);
+      refresh();
+    } catch (e) { setErr((e as Error).message); }
+    finally { setBusy(false); }
+  };
+
+  const restore = async () => {
+    setBusy(true); setErr(null); setMsg(null);
+    try {
+      await recoveryRestore(vault, entry.trim());
+      setMsg("Access restored — your share is rebuilt.");
+      setMode("idle"); setEntry("");
+    } catch (e) { setErr((e as Error).message); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <GlassCard>
+      <div className="mb-3 flex items-center justify-between">
+        <h3 className="text-sm font-semibold">Recovery</h3>
+        <span className="text-xs text-muted">
+          {status?.recovery_identity ? (status.recovery_backup ? "backed up" : "no vault backup yet") : "not set up"}
+        </span>
+      </div>
+
+      {words ? (
+        <div>
+          <p className="mb-2 text-xs text-amber">
+            Write these 24 words down and keep them offline. They are shown once and are the only
+            way to recover this vault — the login password cannot.
+          </p>
+          <div className="mb-3 grid grid-cols-3 gap-x-3 gap-y-1 rounded-xl border border-white/10 bg-black/30 p-3 font-mono text-xs">
+            {words.split(/\s+/).map((w, i) => (
+              <span key={i}><span className="text-muted">{i + 1}.</span> {w}</span>
+            ))}
+          </div>
+          <Btn variant="mint" onClick={() => setWords(null)}>I&apos;ve saved them</Btn>
+        </div>
+      ) : mode === "restoring" ? (
+        <div>
+          <p className="mb-2 text-xs text-muted">Enter your 24 recovery words to rebuild your share.</p>
+          <textarea
+            value={entry}
+            onChange={(e) => setEntry(e.target.value)}
+            rows={3}
+            placeholder="word1 word2 … word24"
+            className="mb-3 w-full rounded-xl border border-white/10 bg-black/30 p-3 font-mono text-xs outline-none focus:border-mint/40"
+          />
+          <div className="grid grid-cols-2 gap-3">
+            <Btn variant="mint" onClick={restore} disabled={busy || !entry.trim()}>
+              {busy ? "Restoring…" : "Restore"}
+            </Btn>
+            <Btn variant="ghost" onClick={() => { setMode("idle"); setErr(null); }}>Cancel</Btn>
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-3">
+          {!status?.recovery_identity && (
+            <Btn variant="mint" onClick={setup} disabled={busy}>
+              {busy ? "Setting up…" : "Set up recovery"}
+            </Btn>
+          )}
+          <Btn variant="ghost" onClick={() => { setMode("restoring"); setMsg(null); }}>
+            Restore access
+          </Btn>
+        </div>
+      )}
+
+      {msg && <p className="mt-3 text-sm text-mint">{msg}</p>}
+      {err && <p className="mt-3 text-sm text-amber">{err}</p>}
+    </GlassCard>
   );
 }
 

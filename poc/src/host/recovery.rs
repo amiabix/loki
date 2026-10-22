@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 use axum::{
     extract::{Query, State},
     http::StatusCode,
+    Json,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 use super::routes::{err, ok, Reply};
@@ -108,5 +109,28 @@ pub(super) async fn fetch(
     match fs::read(backup_file(&dir)) {
         Ok(blob) => ok(json!({ "vault": vault, "backup": hex::encode(blob) })),
         Err(_) => err(StatusCode::NOT_FOUND, "no recovery backup for this vault"),
+    }
+}
+
+/// POST /api/recovery-restore { vault, words } — rebuild this member's vault share from the
+/// stored recovery backup using the 24 words. Requires an unlocked session (the restored
+/// `vault.sealed` is sealed under the account passphrase). After this the member can pay again.
+pub(super) async fn restore(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
+    let (data, pass) = {
+        let session = st.session.read().await;
+        match session.as_ref() {
+            Some(s) => (s.data.clone(), s.passphrase.clone()),
+            None => return err(StatusCode::UNAUTHORIZED, "unlock before restoring"),
+        }
+    };
+    let (Some(vault), Some(words)) = (
+        body.get("vault").and_then(Value::as_str),
+        body.get("words").and_then(Value::as_str),
+    ) else {
+        return err(StatusCode::BAD_REQUEST, "missing vault or words");
+    };
+    match super::ceremony::restore_vault_from_backup(&data, vault, words.trim(), &pass) {
+        Ok(()) => ok(json!({ "restored": true })),
+        Err(e) => err(StatusCode::BAD_REQUEST, e),
     }
 }

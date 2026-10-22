@@ -83,6 +83,90 @@ pub(super) fn signer_dir(data: &Path, vault: &str) -> Result<PathBuf, String> {
     Ok(dir(data, vault)?.path().join("signer"))
 }
 
+/// Build the passphrase-sealed `vault.sealed` payload that `payment::load_vault` reads. Shared
+/// by DKG completion and recovery restore so both emit the identical schema.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn vault_sealed_bytes(
+    vault: &str,
+    slot: u16,
+    threshold: u16,
+    members: u16,
+    roster_fingerprint: &str,
+    key: &frost::keys::KeyPackage,
+    public: &frost::keys::PublicKeyPackage,
+    vault_secret: &[u8; 32],
+    birth_height: u32,
+    network: VaultNetwork,
+) -> Result<Vec<u8>, String> {
+    let ak: [u8; 32] = public
+        .verifying_key()
+        .serialize()
+        .map_err(|e| e.to_string())?
+        .try_into()
+        .map_err(|_| "group key length")?;
+    let fvk = zip2005::frost_viewing_key(&ak, vault_secret)
+        .map_err(|e| format!("group viewing key: {e:?}"))?;
+    let group_address = vault::unified_address(&fvk, network.network_type());
+    let sealed = json!({
+        "vault": vault, "threshold": threshold, "members": members,
+        "roster_fingerprint": roster_fingerprint,
+        "key_package": hex::encode(key.serialize().map_err(|e| e.to_string())?),
+        "public_package": hex::encode(public.serialize().map_err(|e| e.to_string())?),
+        "my_frost_id": slot, "group_address": group_address,
+        "group_ak": hex::encode(ak), "vault_secret": hex::encode(vault_secret),
+        "birth_height": birth_height, "key_derivation": zip2005::VERSION,
+        "network": network.label(),
+    });
+    serde_json::to_vec(&sealed).map_err(|e| e.to_string())
+}
+
+/// Recovery restore: rebuild this member's `vault.sealed` (and `identity.sealed` if missing)
+/// from the stored recovery backup, opened with the member's 24 words. After this the hosted
+/// payment path can re-open the vault and sign, exactly as after the original ceremony.
+pub(super) fn restore_vault_from_backup(
+    data: &Path,
+    vault: &str,
+    words: &str,
+    pass: &str,
+) -> Result<(), String> {
+    let key = crate::signer::recovery::RecoveryKey::from_words(words)?;
+    let blob = std::fs::read(super::recovery::backup_file(&signer_dir(data, vault)?))
+        .map_err(|_| "no recovery backup for this vault".to_string())?;
+    let vault_id = vault_bytes(vault)?;
+    let material = crate::signer::backup::verify_recovery(&BackupArtifact(blob), &key, &vault_id)?;
+
+    let kp = frost::keys::KeyPackage::deserialize(&material.key_package).map_err(|e| e.to_string())?;
+    let pp = frost::keys::PublicKeyPackage::deserialize(&material.public_package)
+        .map_err(|e| e.to_string())?;
+    let network = match material.network {
+        Network::Regtest => VaultNetwork::Regtest,
+        Network::Testnet => VaultNetwork::Testnet,
+    };
+    let bytes = vault_sealed_bytes(
+        vault,
+        material.member_id,
+        material.threshold,
+        material.members,
+        &hex::encode(material.roster_fingerprint),
+        &kp,
+        &pp,
+        &material.group_sk,
+        material.birth_height.unwrap_or(0),
+        network,
+    )?;
+    dir(data, vault)?
+        .write_sealed("vault.sealed", &bytes, pass)
+        .map_err(|e| e.to_string())?;
+
+    // A brand-new device also needs the member identity the vault is enrolled under.
+    let root = MemberDir::open(data, ".");
+    if !root.exists("identity.sealed") && !material.identity.is_empty() {
+        root.write_sealed("identity.sealed", &material.identity, pass)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct WireIdentity {
     id: u16,
@@ -1031,25 +1115,20 @@ fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result
         }
         // Keep the frostd session open until the relay's TTL; peers may still be finishing.
         let (key, public, vault_secret) = signer.hosted_material().map_err(|e| e.to_string())?;
-        let ak: [u8; 32] = public.verifying_key().serialize()
-            .map_err(|e| e.to_string())?.try_into().map_err(|_| "group key length")?;
-        let fvk = zip2005::frost_viewing_key(&ak, &vault_secret)
-            .map_err(|e| format!("group viewing key: {e:?}"))?;
-        let group_address = vault::unified_address(&fvk, network.network_type());
-        let sealed = json!({
-            "vault":c.vault,"threshold":c.threshold,"members":c.members,
-            "roster_fingerprint":c.fingerprint,"key_package":hex::encode(key.serialize().map_err(|e| e.to_string())?),
-            "public_package":hex::encode(public.serialize().map_err(|e| e.to_string())?),
-            "my_frost_id":c.my_slot,"group_address":group_address,
-            "group_ak":hex::encode(ak),"vault_secret":hex::encode(&*vault_secret),"birth_height":birth_height,
-            "key_derivation":zip2005::VERSION,"network":network.label()
-        });
+        let sealed = vault_sealed_bytes(
+            &c.vault,
+            c.my_slot,
+            c.threshold,
+            c.members,
+            c.fingerprint.as_deref().unwrap_or(""),
+            &key,
+            &public,
+            &vault_secret,
+            birth_height,
+            network,
+        )?;
         dir(data, vault_id)?
-            .write_sealed(
-                "vault.sealed",
-                &serde_json::to_vec(&sealed).map_err(|e| e.to_string())?,
-                pass,
-            )
+            .write_sealed("vault.sealed", &sealed, pass)
             .map_err(|e| e.to_string())?;
         Ok(json!({"ok":true}))
     })();
@@ -1065,6 +1144,72 @@ fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result
 mod tests {
     use super::*;
     use crate::host::state::{AppState, Config, Session};
+
+    #[test]
+    fn recovery_restore_rebuilds_the_sealed_vault_from_the_words() {
+        use crate::signer::backup::{create_to_recovery, BackupMaterial};
+        use crate::signer::recovery::RecoveryKey;
+
+        let data = std::env::temp_dir().join(format!("loki-restore-{}", Uuid::new_v4()));
+        let vault_id = [7u8; 32];
+        let vault = hex::encode(vault_id);
+        let sdir = signer_dir(&data, &vault).unwrap();
+        std::fs::create_dir_all(&sdir).unwrap();
+
+        // A dealt 2-of-3 vault's member-1 material, as the ceremony would have produced.
+        let (shares, public) = frost::keys::generate_with_dealer(
+            3,
+            2,
+            frost::keys::IdentifierList::Default,
+            &mut OsRng,
+        )
+        .unwrap();
+        let id1 = frost::Identifier::try_from(1u16).unwrap();
+        let kp1 = frost::keys::KeyPackage::try_from(shares.get(&id1).unwrap().clone()).unwrap();
+        let material = BackupMaterial {
+            member_id: 1,
+            threshold: 2,
+            members: 3,
+            network: Network::Regtest,
+            vault_id,
+            label: "restore vault".into(),
+            group_sk: [42u8; 32],
+            key_package: Zeroizing::new(kp1.serialize().unwrap()),
+            public_package: public.serialize().unwrap(),
+            backup_epoch: 0,
+            identity: Zeroizing::new(Vec::new()),
+            roster: Vec::new(),
+            roster_fingerprint: [0; 32],
+            birth_height: Some(100),
+        };
+
+        // First launch: a recovery identity backs the share up to its words.
+        let (words, key) = RecoveryKey::generate().unwrap();
+        let artifact = create_to_recovery(&material, &key.public_bytes()).unwrap();
+        std::fs::write(super::super::recovery::backup_file(&sdir), &artifact.0).unwrap();
+
+        // The share is gone; restore rebuilds vault.sealed from the words.
+        assert!(!dir(&data, &vault).unwrap().exists("vault.sealed"));
+        restore_vault_from_backup(&data, &vault, &words, "pass").unwrap();
+
+        // The restored sealed vault carries exactly the backed-up share, and payment reads it.
+        let raw = dir(&data, &vault).unwrap().read_sealed("vault.sealed", "pass").unwrap();
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["my_frost_id"].as_u64(), Some(1));
+        assert_eq!(v["network"].as_str(), Some("regtest"));
+        assert_eq!(
+            hex::decode(v["key_package"].as_str().unwrap()).unwrap(),
+            *material.key_package,
+            "the restored vault holds the backed-up signing share"
+        );
+
+        // Wrong words cannot restore.
+        let _ = std::fs::remove_file(dir(&data, &vault).unwrap().path().join("vault.sealed"));
+        let (other_words, _) = RecoveryKey::generate().unwrap();
+        assert!(restore_vault_from_backup(&data, &vault, &other_words, "pass").is_err());
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
 
     #[test]
     fn roster_requires_every_valid_distinct_member() {
