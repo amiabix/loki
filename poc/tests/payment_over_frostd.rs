@@ -70,12 +70,14 @@ impl Transport for MemoryTransport {
     }
 }
 
-fn vault_note(fvk: &FullViewingKey) -> orchard::Note {
-    let rho = Rho::from_bytes(&[1u8; 32]).unwrap();
-    let rseed = RandomSeed::from_bytes([2u8; 32], &rho).unwrap();
+const NOTE_VALUE: u64 = 625_000_000;
+
+fn vault_note(fvk: &FullViewingKey, seed: u8) -> orchard::Note {
+    let rho = Rho::from_bytes(&[seed; 32]).unwrap();
+    let rseed = RandomSeed::from_bytes([seed.wrapping_add(1); 32], &rho).unwrap();
     orchard::Note::from_parts(
         fvk.address_at(0u64, Scope::External),
-        NoteValue::from_raw(625_000_000),
+        NoteValue::from_raw(NOTE_VALUE),
         rho,
         rseed,
         NoteVersion::V3,
@@ -89,6 +91,7 @@ fn two_of_three_payment_pczt_verifies_over_frostd() {
     roundtrip(
         Identity::new(9),
         VaultNetwork::Regtest,
+        1,
         |identity| {
             let secret: [u8; 32] = identity.to_secret_bytes()[34..].try_into().unwrap();
             FrostdTransport::new(&url, FrostdLoginKey::from_secret_bytes(secret)).unwrap()
@@ -106,6 +109,28 @@ fn two_of_three_payment_pczt_verifies_in_memory() {
     roundtrip(
         coordinator,
         VaultNetwork::Regtest,
+        1,
+        |identity| MemoryTransport {
+            me: Peer(identity.public().encryption),
+            coordinator: coordinator_peer.clone(),
+            inboxes: inboxes.clone(),
+        },
+        |channel| *channel,
+    );
+}
+
+/// #4 multi-note over the relay: a payment drawing TWO notes signs BOTH spends over the
+/// (in-memory) frostd transport — `signer_loop`/`coordinate` run one rerandomized FROST lane
+/// per spend, batched into one message per phase so the wire flow matches single-note.
+#[test]
+fn multi_note_payment_signs_every_spend_in_memory() {
+    let inboxes = Arc::new(Mutex::new(BTreeMap::new()));
+    let coordinator = Identity::new(9);
+    let coordinator_peer = Peer(coordinator.public().encryption);
+    roundtrip(
+        coordinator,
+        VaultNetwork::Regtest,
+        2,
         |identity| MemoryTransport {
             me: Peer(identity.public().encryption),
             coordinator: coordinator_peer.clone(),
@@ -123,6 +148,7 @@ fn testnet_payment_uses_nu7_over_in_memory_transport() {
     roundtrip(
         coordinator,
         VaultNetwork::Testnet,
+        1,
         |identity| MemoryTransport {
             me: Peer(identity.public().encryption),
             coordinator: coordinator_peer.clone(),
@@ -135,6 +161,7 @@ fn testnet_payment_uses_nu7_over_in_memory_transport() {
 fn roundtrip<T: Transport + Send>(
     coordinator: Identity,
     network: VaultNetwork,
+    notes_wanted: usize,
     make_transport: impl Fn(&Identity) -> T,
     session_id: impl Fn(&T::Channel) -> Uuid,
 ) where
@@ -159,12 +186,16 @@ fn roundtrip<T: Transport + Send>(
         .try_into()
         .unwrap();
     let fvk = zip2005::frost_viewing_key(&ak, &[42u8; 32]).unwrap();
-    let note = vault_note(&fvk);
+    let notes: Vec<orchard::Note> = (0..notes_wanted)
+        .map(|i| vault_note(&fvk, (i + 1) as u8))
+        .collect();
+    // Amount chosen to require every note (for N>1, more than N-1 notes can cover).
+    let amount = (notes_wanted as u64 - 1) * NOTE_VALUE + 40_000_000;
     let mut inputs = CandidateInputs {
         vault_fvk: &fvk,
-        notes: vec![note],
+        notes: notes.clone(),
         recipient: fvk.address_at(7u64, Scope::External),
-        amount: Zatoshis::const_from_u64(40_000_000),
+        amount: Zatoshis::from_u64(amount).unwrap(),
         memo: MemoBytes::from_bytes(b"loki u2").unwrap(),
         change: Zatoshis::ZERO,
         target_height: if network == VaultNetwork::Testnet {
@@ -179,7 +210,8 @@ fn roundtrip<T: Transport + Send>(
         },
     };
     let fee = quote_fee(&network, &inputs).unwrap();
-    inputs.change = Zatoshis::const_from_u64(625_000_000 - 40_000_000 - u64::from(fee));
+    inputs.change =
+        Zatoshis::from_u64(notes_wanted as u64 * NOTE_VALUE - amount - u64::from(fee)).unwrap();
 
     let ids: Vec<_> = (1u16..=2)
         .map(|id| frost::Identifier::try_from(id).unwrap())
@@ -220,6 +252,7 @@ fn roundtrip<T: Transport + Send>(
                 let signer_public = public.clone();
                 let signer_fvk = fvk.clone();
                 let candidate = candidate.clone();
+                let notes = notes.clone();
                 scope.spawn(move || {
                     let channel = member_tx.join(session).unwrap();
                     let nonce_dir = std::env::temp_dir().join(format!("loki-payment-{}-{}", std::process::id(), rand_core::RngCore::next_u64(&mut rand_core::OsRng)));
@@ -228,20 +261,22 @@ fn roundtrip<T: Transport + Send>(
                         SoftwareSecureElement::generate(), &key.serialize().unwrap(),
                         public_bytes, signer_fvk, nonce_dir, Box::new(|_| true),
                     ).unwrap();
-                    signer.set_candidate_notes(vec![note]);
+                    signer.set_candidate_notes(notes.clone());
                     let signer_session = signer.connect("payment test", signer_network, b"test").unwrap().session;
                     signer_loop(
                         &member_tx,
                         &channel,
                         &mut signer, &signer_session, &candidate, &signer_public, id,
                         proposer_inputs, &proposer_peer, &other_signers,
+                        notes_wanted,
                     )
                     .unwrap();
                 })
             })
             .collect();
         let signed =
-            coordinate(&tx, &channel, &public, &ids, &peer_of, 2, rand_core::OsRng).unwrap();
+            coordinate(&tx, &channel, &public, &ids, &peer_of, 2, notes_wanted, rand_core::OsRng)
+                .unwrap();
         for handle in handles {
             handle.join().unwrap();
         }
@@ -257,21 +292,24 @@ fn roundtrip<T: Transport + Send>(
         let sighash = pczt::roles::signer::Signer::new(parsed.clone())
             .unwrap()
             .shielded_sighash();
-        let action = parsed
-            .ironwood()
-            .actions()
-            .iter()
-            .find(|action| action.spend().nullifier() == &note.nullifier(&fvk).to_bytes())
+        // Every input note's spend must carry a valid spend-auth signature.
+        for note in &notes {
+            let action = parsed
+                .ironwood()
+                .actions()
+                .iter()
+                .find(|action| action.spend().nullifier() == &note.nullifier(&fvk).to_bytes())
+                .expect("each input note has a spend in the signed pczt");
+            let signature = action.spend().spend_auth_sig().expect("signed spend");
+            let rk = orchard::primitives::redpallas::VerificationKey::<
+                orchard::primitives::redpallas::SpendAuth,
+            >::try_from(*action.spend().rk())
             .unwrap();
-        let signature = action.spend().spend_auth_sig().expect("signed spend");
-        let rk = orchard::primitives::redpallas::VerificationKey::<
-            orchard::primitives::redpallas::SpendAuth,
-        >::try_from(*action.spend().rk())
-        .unwrap();
-        rk.verify(
-            &sighash,
-            &orchard::primitives::redpallas::Signature::from(signature),
-        )
-        .unwrap();
+            rk.verify(
+                &sighash,
+                &orchard::primitives::redpallas::Signature::from(signature),
+            )
+            .unwrap();
+        }
     });
 }

@@ -91,12 +91,45 @@ impl FrostdLoginKey {
 pub enum Outbound {
     /// A setup message produced by the signer.
     Dkg(DkgWire),
-    Commitments(frost::round1::SigningCommitments),
-    /// The proposer signer's unsigned candidate, for every quorum member to render.
+    /// One commitment per signing lane (one lane per input note being spent).
+    Commitments(Vec<frost::round1::SigningCommitments>),
+    /// The proposer signer's unsigned candidate (one spend per lane), for every member to render.
     Candidate(crate::signer::CandidatePczt),
-    Package(frost::SigningPackage),
-    RandomizerSeed([u8; 32]),
-    Share(frost::round2::SignatureShare),
+    /// One signing package per lane.
+    Package(Vec<frost::SigningPackage>),
+    /// One rerandomizer seed/alpha per lane.
+    RandomizerSeed(Vec<[u8; 32]>),
+    /// One signature share per lane.
+    Share(Vec<frost::round2::SignatureShare>),
+}
+
+/// Length-prefix a list of byte blobs into one message: `count:u16 || (len:u32 || bytes)*`.
+/// Multi-note signing carries one element per lane in a single relay message, so the message
+/// count and routing stay identical to single-note (which is just a one-element batch).
+pub(crate) fn encode_batch(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(items.len() as u16).to_le_bytes());
+    for item in items {
+        out.extend_from_slice(&(item.len() as u32).to_le_bytes());
+        out.extend_from_slice(item);
+    }
+    out
+}
+
+/// Inverse of [`encode_batch`].
+pub(crate) fn decode_batch(bytes: &[u8]) -> Result<Vec<Vec<u8>>, TransportError> {
+    let err = || TransportError::Decode("truncated message batch".into());
+    let count = u16::from_le_bytes(bytes.get(0..2).ok_or_else(err)?.try_into().unwrap()) as usize;
+    let mut cur = 2;
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len =
+            u32::from_le_bytes(bytes.get(cur..cur + 4).ok_or_else(err)?.try_into().unwrap()) as usize;
+        cur += 4;
+        items.push(bytes.get(cur..cur + len).ok_or_else(err)?.to_vec());
+        cur += len;
+    }
+    Ok(items)
 }
 
 impl Outbound {
@@ -105,11 +138,29 @@ impl Outbound {
         let encoding = |e: frost::Error| TransportError::Decode(e.to_string());
         match self {
             Self::Dkg(wire) => Ok(wire.as_bytes().to_vec()),
-            Self::Commitments(commitments) => commitments.serialize().map_err(encoding),
+            Self::Commitments(items) => {
+                let blobs: Vec<Vec<u8>> = items
+                    .iter()
+                    .map(|c| c.serialize())
+                    .collect::<Result<_, _>>()
+                    .map_err(encoding)?;
+                Ok(encode_batch(&blobs))
+            }
             Self::Candidate(candidate) => Ok(candidate.as_bytes().to_vec()),
-            Self::Package(package) => package.serialize().map_err(encoding),
-            Self::RandomizerSeed(seed) => Ok(seed.to_vec()),
-            Self::Share(share) => Ok(share.serialize()),
+            Self::Package(items) => {
+                let blobs: Vec<Vec<u8>> = items
+                    .iter()
+                    .map(|p| p.serialize())
+                    .collect::<Result<_, _>>()
+                    .map_err(encoding)?;
+                Ok(encode_batch(&blobs))
+            }
+            Self::RandomizerSeed(items) => {
+                Ok(encode_batch(&items.iter().map(|s| s.to_vec()).collect::<Vec<_>>()))
+            }
+            Self::Share(items) => {
+                Ok(encode_batch(&items.iter().map(|s| s.serialize()).collect::<Vec<_>>()))
+            }
         }
     }
 }

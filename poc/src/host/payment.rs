@@ -744,6 +744,7 @@ fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<
         &mut signer, &session, &candidate, &v.public,
         frost::Identifier::try_from(v.slot).map_err(|e| e.to_string())?,
         params.as_ref(), &v.peers[&p.proposer], &other_signers,
+        p.note_selection.len(),
     )
 }
 
@@ -831,7 +832,8 @@ pub(super) async fn finish(State(st): State<Shared>, Json(body): Json<Value>) ->
                 .zip(&ids)
                 .map(|(slot, id)| (*id, v.peers[slot].clone()))
                 .collect();
-            let signed = coordinate(&tx, &ch, &v.public, &ids, &peer_of, v.threshold, OsRng)?;
+            let signed =
+                coordinate(&tx, &ch, &v.public, &ids, &peer_of, v.threshold, p.note_selection.len(), OsRng)?;
             p.signed_pczt = Some(hex::encode(signed));
             save_payment(&data, &pass, &p)?;
             let _ = tx.close(ch);
