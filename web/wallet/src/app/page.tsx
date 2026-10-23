@@ -78,6 +78,18 @@ export default function App() {
     }
   }, [authed, statusError, status]);
 
+  // Any action (Join, Create, …) that hits a locked/expired host fires `loki:auth-lost` from
+  // the api() helper — route straight to Login so the user never sees a dead "profile is
+  // locked" on an action screen.
+  useEffect(() => {
+    const onAuthLost = () => {
+      setView({ id: "home" });
+      setAuthed(false);
+    };
+    window.addEventListener("loki:auth-lost", onAuthLost);
+    return () => window.removeEventListener("loki:auth-lost", onAuthLost);
+  }, []);
+
   const signOut = async () => {
     await logout();
     setView({ id: "home" });
