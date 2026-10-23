@@ -1055,7 +1055,7 @@ function VaultOverview({
           >
             {copied ? "✓ Copied" : "Copy address"}
           </button>
-          {/* Regtest has an on-demand faucet; testnet funds come from an external faucet. */}
+          {/* Regtest has an on-demand in-app faucet; testnet funds come from an external one. */}
           {address.startsWith("uregtest1") && (
             <button
               onClick={requestFunds}
@@ -1066,6 +1066,18 @@ function VaultOverview({
             </button>
           )}
         </div>
+      )}
+
+      {/* Testnet has no in-app faucet: send the member to an external one with the address. */}
+      {address && !address.startsWith("uregtest1") && (
+        <a
+          href="https://faucet.testnet.valargroup.dev"
+          target="_blank"
+          rel="noreferrer"
+          className="mb-3 block rounded-full border border-amber/40 bg-amber/10 py-2 text-center text-sm text-amber hover:bg-amber/20 transition"
+        >
+          Get testnet TAZ → copy the address above, paste it at the faucet
+        </a>
       )}
 
       <div className="mb-4 grid grid-cols-2 gap-3">
