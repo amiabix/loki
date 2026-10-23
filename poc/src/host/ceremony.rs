@@ -804,7 +804,23 @@ pub(super) async fn agree(State(st): State<Shared>, Json(body): Json<Value>) -> 
         let _guard = work_st.ceremony.lock().map_err(|e| e.to_string())?;
         let mut c = load(&work_data, &work_pass, &work_vault)?;
         if c.dkg_started {
-            return Err("DKG interrupted or already running; create a fresh vault if interrupted".into());
+            // Recover from an interrupted DKG: if nothing is running on this process
+            // and no keys were sealed, reset the DKG state so a fresh frostd session
+            // can run. A running or completed (sealed) ceremony is never reset.
+            let running = work_st
+                .active_dkgs
+                .lock()
+                .map_err(|e| e.to_string())?
+                .contains(&work_vault);
+            let sealed = dir(&work_data, &work_vault)?.exists("vault.sealed");
+            if running || sealed {
+                return Err("DKG already running or complete".into());
+            }
+            c.dkg_started = false;
+            c.session_id = None;
+            c.coordinator_peer = None;
+            c.vs_session_id = None;
+            c.error = None;
         }
         refresh_roster(&mut c)?;
         if c.fingerprint.as_deref() != Some(&fingerprint) {

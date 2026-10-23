@@ -27,12 +27,14 @@ export type CeremonyStatus = {
     | "waiting_for_backups"
     | "final_backup"
     | "connecting_relays"
+    | "setup_interrupted"
     | "active";
   fingerprint?: string;
   invites?: InviteSlot[];
   confirmations?: ConfirmationSlot[];
   members: number;
   threshold: number;
+  error?: string;
 };
 
 export type Payment = {

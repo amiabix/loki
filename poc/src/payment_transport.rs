@@ -67,7 +67,7 @@ where
             .try_into()
             .map_err(|_| "alpha must be 32 bytes")?;
         coordinator = Some(alpha_message.from);
-        let candidate = signer.build_candidate(session, candidate_ref, inputs, &[alpha_bytes])
+        let candidate = signer.build_candidate(session, candidate_ref, inputs, &alpha_bytes)
             .map_err(|e| format!("build_candidate: {e}"))?;
         let bytes = candidate.as_bytes().to_vec();
         transport

@@ -78,18 +78,6 @@ export default function App() {
     }
   }, [authed, statusError, status]);
 
-  // Any action (Join, Create, …) that hits a locked/expired host fires `loki:auth-lost` from
-  // the api() helper — route straight to Login so the user never sees a dead "profile is
-  // locked" on an action screen.
-  useEffect(() => {
-    const onAuthLost = () => {
-      setView({ id: "home" });
-      setAuthed(false);
-    };
-    window.addEventListener("loki:auth-lost", onAuthLost);
-    return () => window.removeEventListener("loki:auth-lost", onAuthLost);
-  }, []);
-
   const signOut = async () => {
     await logout();
     setView({ id: "home" });
@@ -657,8 +645,46 @@ const PHASE_LABEL: Record<CeremonyStatus["phase"], string> = {
   waiting_for_backups: "Waiting for backups",
   final_backup: "Final backup",
   connecting_relays: "Connecting relays",
+  setup_interrupted: "Setup interrupted",
   active: "Active",
 };
+
+function SetupInterrupted({
+  vault,
+  fingerprint,
+  error,
+}: {
+  vault: string;
+  fingerprint: string | undefined;
+  error: string | undefined;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const retry = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await api("agree", { vault, fingerprint });
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="text-center">
+      <p className="text-sm text-amber mb-1">Key creation was interrupted.</p>
+      <p className="text-xs text-muted mb-5">
+        {error ?? "A signer or the signing server dropped out before the keys were finished."} No keys
+        were created, so you can retry — every member taps Retry.
+      </p>
+      <Btn variant="amber" onClick={retry} disabled={busy || !fingerprint}>
+        {busy ? "Retrying…" : "Retry key creation"}
+      </Btn>
+      <ErrMsg msg={err} />
+    </div>
+  );
+}
 
 function CeremonyView({
   vault,
@@ -713,6 +739,9 @@ function CeremonyView({
           <div className="text-sm text-muted text-center animate-pulse">
             {PHASE_LABEL[cs.phase]}… please wait.
           </div>
+        )}
+        {cs.phase === "setup_interrupted" && (
+          <SetupInterrupted vault={vault} fingerprint={cs.fingerprint} error={cs.error} />
         )}
         {cs.phase === "back_up" && (
           <BackupPhase vault={vault} finalStep={false} />

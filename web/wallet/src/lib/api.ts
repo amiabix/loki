@@ -13,16 +13,7 @@ export async function api<T = unknown>(path: string, body?: unknown): Promise<T>
   });
   const text = await res.text();
   const data = text ? JSON.parse(text) : {};
-  if (!res.ok) {
-    const message = data.error ?? `${path} failed (${res.status})`;
-    // The host session (authoritative) is gone — the member's process locked/restarted, or the
-    // cookie no longer resolves. Signal the app globally so ANY action (not just the status
-    // poll) routes back to Login, where re-entering the passphrase re-unlocks the host.
-    if (res.status === 401 && /locked|not signed in/i.test(message) && typeof window !== "undefined") {
-      window.dispatchEvent(new Event("loki:auth-lost"));
-    }
-    throw new Error(message);
-  }
+  if (!res.ok) throw new Error(data.error ?? `${path} failed (${res.status})`);
   return data as T;
 }
 
