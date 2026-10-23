@@ -62,107 +62,141 @@ where
         return Err("empty quorum".into());
     }
 
-    // 1. Round 1: each member commits. The secret nonce stays inside the signer; only the
-    //    public commitment comes back.
-    let mut commitments = BTreeMap::new();
-    for m in quorum.iter_mut() {
-        let c = m
-            .signer
-            .sign_commit(&m.session, cand)
-            .map_err(|e| format!("member {:?} sign_commit: {e}", m.id))?;
-        commitments.insert(m.id, c);
+    // One rerandomized FROST session ("lane") per input note the proposer will spend. Lane 0
+    // reuses `cand` unchanged (its attempt_id XOR 0), so a single-note payment is byte-for-byte
+    // identical to before; lanes 1.. get a distinct attempt_id, hence a distinct single-use
+    // nonce, from the SAME signers.
+    let lanes = quorum[0].signer.candidate_note_count();
+    let lane_cand = |i: usize| {
+        let mut c = *cand;
+        c.attempt_id[0] ^= i as u8;
+        c
+    };
+
+    // 1. Round 1, per lane: each member commits (secret nonce stays inside); derive that lane's
+    //    rerandomizer alpha_i from its commitments.
+    type Commitments = BTreeMap<frost::Identifier, frost::round1::SigningCommitments>;
+    let mut lane_commits: Vec<Commitments> = Vec::with_capacity(lanes);
+    let mut lane_fparams = Vec::with_capacity(lanes);
+    let mut lane_seeds: Vec<[u8; 32]> = Vec::with_capacity(lanes);
+    let mut alphas: Vec<[u8; 32]> = Vec::with_capacity(lanes);
+    for i in 0..lanes {
+        let ci = lane_cand(i);
+        let mut commitments = Commitments::new();
+        for m in quorum.iter_mut() {
+            let c = m
+                .signer
+                .sign_commit(&m.session, &ci)
+                .map_err(|e| format!("member {:?} sign_commit lane {i}: {e}", m.id))?;
+            commitments.insert(m.id, c);
+        }
+        let (fparams, seed) = frost_rerandomized::RandomizedParams::new_from_commitments(
+            public.verifying_key(),
+            &commitments,
+            rand_core::OsRng,
+        )
+        .map_err(|e| format!("randomizer lane {i}: {e}"))?;
+        lane_seeds.push(
+            seed.as_slice()
+                .try_into()
+                .map_err(|_| "randomizer seed is not 32 bytes")?,
+        );
+        alphas.push(
+            fparams
+                .randomizer()
+                .serialize()
+                .as_slice()
+                .try_into()
+                .map_err(|_| "randomizer alpha is not 32 bytes")?,
+        );
+        lane_commits.push(commitments);
+        lane_fparams.push(fparams);
     }
 
-    // 2. The rerandomizer is bound to THIS quorum's commitments; alpha is derived from it.
-    let (fparams, seed) = frost_rerandomized::RandomizedParams::new_from_commitments(
-        public.verifying_key(),
-        &commitments,
-        rand_core::OsRng,
-    )
-    .map_err(|e| format!("randomizer: {e}"))?;
-    let seed_bytes: [u8; 32] = seed
-        .as_slice()
-        .try_into()
-        .map_err(|_| "randomizer seed is not 32 bytes")?;
-    let alpha_bytes: [u8; 32] = fparams
-        .randomizer()
-        .serialize()
-        .as_slice()
-        .try_into()
-        .map_err(|_| "randomizer alpha is not 32 bytes")?;
-
-    // 3. Ask the PROPOSER signer (quorum member 0) to build the unproved candidate under
-    //    this alpha. It uses its OWN viewing key and OWN selected note; the coordinator
-    //    hands over only the public effects + alpha (canonical bytes). The coordinator never
-    //    sees the viewing key or the note and never selects one.
+    // 2. The PROPOSER builds the candidate: one spend per lane, each under its alpha_i. It uses
+    //    its OWN viewing key and OWN selected notes; the coordinator hands over only the public
+    //    effects + the per-lane alphas, never the viewing key or the notes.
     let pczt_bytes = {
         let proposer = &quorum[0];
         proposer
             .signer
-            .build_candidate(&proposer.session, cand, intent, &alpha_bytes)
+            .build_candidate(&proposer.session, cand, intent, &alphas)
             .map_err(|e| format!("proposer {:?} build_candidate: {e}", proposer.id))?
             .0
     };
-
-    // Recompute the sighash from the bytes the proposer returned — the signers redo this
-    // independently in round 2 (WYSIWYS binding).
     let candidate = pczt::Pczt::parse(&pczt_bytes).map_err(|e| format!("parse candidate: {e:?}"))?;
     let sighash = pczt::roles::signer::Signer::new(candidate)
         .map_err(|e| format!("signer: {e:?}"))?
         .shielded_sighash();
 
-    // 4. Assemble the FROST signing package from the commitments + the candidate sighash.
-    let package = frost::SigningPackage::new(commitments.clone(), &sighash);
-
-    // 5. Round 2: each member renders+approves the bytes and returns a public share.
-    let mut shares = BTreeMap::new();
-    for m in quorum.iter_mut() {
-        let share = m
-            .signer
-            .sign_approve(&m.session, cand, &pczt_bytes, &package, &seed_bytes)
-            .map_err(|e| format!("member {:?} sign_approve: {e}", m.id))?;
-        shares.insert(m.id, share);
+    // 3. Round 2, per lane: every member renders+approves the SAME candidate (WYSIWYS binding
+    //    against the shared sighash) and returns a share bound to its lane's nonce; aggregate
+    //    into that lane's group signature under its randomized key.
+    let mut lane_sigs: Vec<[u8; 64]> = Vec::with_capacity(lanes);
+    let mut lane_rks: Vec<[u8; 32]> = Vec::with_capacity(lanes);
+    for i in 0..lanes {
+        let ci = lane_cand(i);
+        let package = frost::SigningPackage::new(lane_commits[i].clone(), &sighash);
+        let mut shares = BTreeMap::new();
+        for m in quorum.iter_mut() {
+            let share = m
+                .signer
+                .sign_approve(&m.session, &ci, &pczt_bytes, &package, &lane_seeds[i])
+                .map_err(|e| format!("member {:?} sign_approve lane {i}: {e}", m.id))?;
+            shares.insert(m.id, share);
+        }
+        let group_sig = frost_rerandomized::aggregate(&package, &shares, public, &lane_fparams[i])
+            .map_err(|e| format!("aggregate lane {i}: {e}"))?;
+        lane_fparams[i]
+            .randomized_verifying_key()
+            .verify(&sighash, &group_sig)
+            .map_err(|e| format!("lane {i} does not verify under the randomized group key: {e}"))?;
+        lane_sigs.push(
+            group_sig
+                .serialize()
+                .map_err(|e| format!("{e}"))?
+                .as_slice()
+                .try_into()
+                .map_err(|_| "signature is not 64 bytes")?,
+        );
+        lane_rks.push(
+            lane_fparams[i]
+                .randomized_verifying_key()
+                .serialize()
+                .map_err(|e| format!("{e}"))?
+                .as_slice()
+                .try_into()
+                .map_err(|_| "randomized vk is not 32 bytes")?,
+        );
     }
 
-    // 6. Aggregate, verify under the randomized group key, apply, and return signed bytes.
-    let group_sig = frost_rerandomized::aggregate(&package, &shares, public, &fparams)
-        .map_err(|e| format!("aggregate: {e}"))?;
-    fparams
-        .randomized_verifying_key()
-        .verify(&sighash, &group_sig)
-        .map_err(|e| format!("aggregate does not verify under randomized group key: {e}"))?;
-    let sig_bytes: [u8; 64] = group_sig
-        .serialize()
-        .map_err(|e| format!("{e}"))?
-        .as_slice()
-        .try_into()
-        .map_err(|_| "signature is not 64 bytes")?;
-    let orchard_sig = orchard::primitives::redpallas::Signature::<
-        orchard::primitives::redpallas::SpendAuth,
-    >::from(sig_bytes);
-
-    // Keyless action selection: the signed spend is the one whose `rk` equals the group's
-    // randomized verifying key (ak·alpha). Padding actions carry independent dummy `rk`s.
-    // The coordinator has no viewing key and no note, so it CANNOT match by nullifier.
+    // 4. Apply each lane's signature to the spend whose `rk` equals that lane's randomized
+    //    verifying key (ak·alpha_i). The coordinator has no viewing key, so it matches by rk,
+    //    never by nullifier; padding actions carry independent dummy `rk`s.
     let parsed = pczt::Pczt::parse(&pczt_bytes).map_err(|e| format!("reparse: {e:?}"))?;
-    let want_rk: [u8; 32] = fparams
-        .randomized_verifying_key()
-        .serialize()
-        .map_err(|e| format!("{e}"))?
-        .as_slice()
-        .try_into()
-        .map_err(|_| "randomized vk is not 32 bytes")?;
-    let index = parsed
-        .ironwood()
-        .actions()
-        .iter()
-        .position(|a| a.spend().rk() == &want_rk)
-        .ok_or("candidate has no spend under the randomized group key")?;
+    let mut indices = Vec::with_capacity(lanes);
+    for (i, want_rk) in lane_rks.iter().enumerate() {
+        let index = parsed
+            .ironwood()
+            .actions()
+            .iter()
+            .position(|a| a.spend().rk() == want_rk)
+            .ok_or_else(|| format!("no spend under lane {i}'s randomized group key"))?;
+        if indices.contains(&index) {
+            return Err(format!("two lanes matched the same spend (index {index})"));
+        }
+        indices.push(index);
+    }
     let mut signer =
         pczt::roles::signer::Signer::new(parsed).map_err(|e| format!("signer: {e:?}"))?;
-    signer
-        .apply_ironwood_signature(index, orchard_sig)
-        .map_err(|e| format!("apply signature: {e:?}"))?;
+    for (sig_bytes, index) in lane_sigs.iter().zip(indices) {
+        let orchard_sig = orchard::primitives::redpallas::Signature::<
+            orchard::primitives::redpallas::SpendAuth,
+        >::from(*sig_bytes);
+        signer
+            .apply_ironwood_signature(index, orchard_sig)
+            .map_err(|e| format!("apply signature: {e:?}"))?;
+    }
     signer
         .finish()
         .serialize()
@@ -448,13 +482,11 @@ mod tests {
         .expect("the keyless loop produces a verified signed PCZT via the Secure Enclave");
     }
 
-    /// GOAL (#4 multi-note, WIP): a payment that draws TWO notes must end with BOTH spends
-    /// carrying a spend-auth signature. Today the candidate only spends `notes[0]` and the loop
-    /// signs a single spend, so this fails — it is the executable spec for the N-lane signing
-    /// loop (N nonces/alphas/aggregations, one sig per spend). `#[ignore]` keeps CI green until
-    /// multi-note lands.
+    /// #4 multi-note: a payment that draws TWO notes ends with BOTH spends carrying a
+    /// spend-auth signature — the N-lane signing loop runs one rerandomized FROST session per
+    /// spend (its own nonce, alpha, aggregation) and applies each sig to the spend whose `rk`
+    /// matches that lane's randomized key.
     #[test]
-    #[ignore = "multi-note payments WIP (#4): only the first note is spent today"]
     fn two_note_payment_signs_both_spends() {
         use crate::signer::local::LocalSigner;
         use crate::signer::{Network, Signer};

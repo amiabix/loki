@@ -700,24 +700,36 @@ impl<SE: SecureElement> LocalSigner<SE> {
     /// Build the IO-finalized, unsigned single-note candidate under `params`, the signer's
     /// OWN fvk, its OWN selected note, and the coordinator-supplied `alpha`. The `P` is the
     /// signer's own network parameters — never supplied by the coordinator.
-    fn build_single_note_pczt<P: zcash_protocol::consensus::Parameters + Clone>(
+    fn build_candidate_pczt<P: zcash_protocol::consensus::Parameters + Clone>(
         &self,
         params_net: &P,
         params: &crate::signer::PublicPaymentParams,
-        alpha: &[u8; 32],
+        alphas: &[[u8; 32]],
     ) -> Result<Vec<u8>, SignerError> {
         use crate::candidate::{alpha_from_canonical_bytes, build_candidate, quote_fee, CandidateInputs};
-        // ponytail: first-note selection; swap for real coin selection when multi-note lands.
-        let note = *self
-            .candidate_notes
-            .first()
-            .ok_or_else(|| SignerError::Other("signer holds no spendable note".into()))?;
-        let alpha = alpha_from_canonical_bytes(alpha)
-            .ok_or_else(|| SignerError::Other("noncanonical alpha".into()))?;
+        // One spend per randomizer. The coordinator derives exactly one alpha per note it wants
+        // spent; the signer holds the notes and spends the first `alphas.len()` of them (coin
+        // selection of which/how many notes is the proposer's, upstream of this).
+        if alphas.is_empty() {
+            return Err(SignerError::Other("no randomizers for the candidate".into()));
+        }
+        if self.candidate_notes.len() < alphas.len() {
+            return Err(SignerError::Other(
+                "signer holds fewer spendable notes than the payment needs".into(),
+            ));
+        }
+        let notes: Vec<orchard::Note> = self.candidate_notes[..alphas.len()].to_vec();
+        let scalars = alphas
+            .iter()
+            .map(|a| {
+                alpha_from_canonical_bytes(a)
+                    .ok_or_else(|| SignerError::Other("noncanonical alpha".into()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         let mut inputs = CandidateInputs {
             vault_fvk: self.fvk()?,
-            notes: vec![note],
+            notes: notes.clone(),
             recipient: params.recipient,
             amount: params.amount,
             memo: params.memo.clone(),
@@ -726,18 +738,18 @@ impl<SE: SecureElement> LocalSigner<SE> {
             expiry_height: params.expiry_height,
         };
         let fee = u64::from(quote_fee(params_net, &inputs).map_err(SignerError::Other)?);
-        let spend = note.value().inner();
+        let spend: u64 = notes.iter().map(|n| n.value().inner()).sum();
         let amount = u64::from(params.amount);
         let change = spend
             .checked_sub(amount)
             .and_then(|r| r.checked_sub(fee))
-            .ok_or_else(|| SignerError::Other("note does not cover amount + fee".into()))?;
+            .ok_or_else(|| SignerError::Other("notes do not cover amount + fee".into()))?;
         inputs.change = zcash_protocol::value::Zatoshis::from_u64(change)
             .map_err(|e| SignerError::Other(format!("{e:?}")))?;
         let built = build_candidate(
             params_net,
             &inputs,
-            &[alpha],
+            &scalars,
             rand_zp::rand_core::UnwrapErr(rand_zp::rngs::SysRng),
         )
         .map_err(SignerError::Other)?;
@@ -1393,21 +1405,25 @@ impl<SE: SecureElement> Signer for LocalSigner<SE> {
         })
     }
 
+    fn candidate_note_count(&self) -> usize {
+        self.candidate_notes.len().max(1)
+    }
+
     fn build_candidate(
         &self,
         session: &Session,
         _cand: &CandidateRef,
         params: &crate::signer::PublicPaymentParams,
-        alpha: &[u8; 32],
+        alphas: &[[u8; 32]],
     ) -> Result<CandidatePczt, Self::Error> {
         self.check_session(session)?;
         self.require_ready()?;
         // Build under the signer's OWN network parameters: the coordinator supplied neither
         // the fvk nor a `Parameters` instance.
         match self.network {
-            Network::Regtest => self.build_single_note_pczt(&crate::candidate::Regtest, params, alpha),
+            Network::Regtest => self.build_candidate_pczt(&crate::candidate::Regtest, params, alphas),
             Network::Testnet => {
-                self.build_single_note_pczt(&zcash_protocol::consensus::TEST_NETWORK, params, alpha)
+                self.build_candidate_pczt(&zcash_protocol::consensus::TEST_NETWORK, params, alphas)
             }
         }
         .map(CandidatePczt)

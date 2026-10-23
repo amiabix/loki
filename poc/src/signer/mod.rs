@@ -131,7 +131,7 @@ impl CandidatePczt {
 }
 
 /// Names a candidate the coordinator wants this member to commit/sign to. Public.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CandidateRef {
     pub vault_id: [u8; 32],
     pub payment_id: [u8; 32],
@@ -227,18 +227,24 @@ pub trait Signer {
         cand: &CandidateRef,
     ) -> Result<frost::round1::SigningCommitments, Self::Error>;
 
-    /// Build the UNSIGNED candidate PCZT for this payment, under the coordinator-supplied
-    /// rerandomizer `alpha` (its canonical 32-byte encoding, derived from the round-1
-    /// commitments). The signer uses its OWN held viewing key and selects its OWN notes;
-    /// the coordinator supplies only the public effects (`params`) and `alpha`. Returns the
-    /// serialized, IO-finalized candidate bytes that round 2 then renders and signs. The
-    /// coordinator never sees the viewing key or chooses the note.
+    /// How many input notes this signer will spend for the next payment — i.e. how many
+    /// signing lanes the keyless loop must run (one rerandomized FROST session per spend).
+    /// The proposer, which holds the selected notes, is the authority; others default to 1.
+    fn candidate_note_count(&self) -> usize {
+        1
+    }
+
+    /// Build the unproved candidate PCZT for this payment: one Orchard spend per randomizer in
+    /// `alphas` (each under its own `rk = ak·alpha_i`, from the round-1 commitments of that
+    /// lane), the payment output, and change. The signer uses its OWN viewing key and selects
+    /// its OWN notes; the coordinator supplies only the public effects + alphas, never the
+    /// viewing key or the notes. Single-note payments pass one alpha; multi-note one per note.
     fn build_candidate(
         &self,
         session: &Session,
         cand: &CandidateRef,
         params: &PublicPaymentParams,
-        alpha: &[u8; 32],
+        alphas: &[[u8; 32]],
     ) -> Result<CandidatePczt, Self::Error>;
 
     /// Round 2 (rerandomized): BLOCKS on in-signer parse + render + approval + sighash
