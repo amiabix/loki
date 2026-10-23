@@ -653,6 +653,10 @@ pub(super) async fn approve(State(st): State<Shared>, Json(body): Json<Value>) -
                     }
                     Ok(()) => false,
                     Err(e) => {
+                        // A transient relay/signing failure must not brick the attempt: clear
+                        // BOTH request flags so approve/review accept a fresh approval. Leaving
+                        // `approval_requested` set made the attempt permanently un-retryable.
+                        local.approval_requested = false;
                         local.approval_started = false;
                         local.error = Some(e);
                         true
