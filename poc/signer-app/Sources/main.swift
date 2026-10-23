@@ -20,6 +20,9 @@ func loki_signer_enclave_selftest() -> Int32
 @_silgen_name("loki_signer_enclave_payment_selftest")
 func loki_signer_enclave_payment_selftest() -> Int32
 
+@_silgen_name("loki_signer_enclave_dkg_member_selftest")
+func loki_signer_enclave_dkg_member_selftest() -> Int32
+
 if mode == "rust" {
     let rc = loki_signer_enclave_selftest()
     if rc == 0 {
@@ -40,6 +43,19 @@ if mode == "payment" {
         exit(0)
     }
     FileHandle.standardError.write("RUST PAYMENT SELFTEST FAILED (code \(rc))\n".data(using: .utf8)!)
+    exit(rc)
+}
+
+// `member` mode: the full native-member lifecycle — a 2-of-3 vault created by real v2 DKG with
+// every share generated + sealed under its own PERSISTENT Secure Enclave key, then a quorum
+// signs a payment. The persistent counterpart of the ephemeral `cargo test`.
+if mode == "member" {
+    let rc = loki_signer_enclave_dkg_member_selftest()
+    if rc == 0 {
+        print("RUST SIGNER ENCLAVE MEMBER PASS: real DKG + payment through persistent Secure Enclave keys")
+        exit(0)
+    }
+    FileHandle.standardError.write("RUST MEMBER SELFTEST FAILED (code \(rc))\n".data(using: .utf8)!)
     exit(rc)
 }
 

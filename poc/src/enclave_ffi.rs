@@ -80,3 +80,34 @@ pub extern "C" fn loki_signer_enclave_payment_selftest() -> i32 {
         }
     }
 }
+
+/// Full native-member lifecycle: a 2-of-3 vault created by REAL v2 DKG where every share is
+/// generated and sealed under its own PERSISTENT, biometric-capable Secure Enclave key, then a
+/// quorum signs a payment the prover accepts. This is the ephemeral `cargo test`
+/// (`real_enclave_member_runs_dkg_and_signs`) with persistent keys — the share survives restart
+/// and `unwrap` is Face-ID-gated. Returns 0 on success.
+#[no_mangle]
+pub extern "C" fn loki_signer_enclave_dkg_member_selftest() -> i32 {
+    let tags: [&[u8]; 3] = [
+        b"cash.loki.signer.dkg.m1.v1",
+        b"cash.loki.signer.dkg.m2.v1",
+        b"cash.loki.signer.dkg.m3.v1",
+    ];
+    let r = std::panic::catch_unwind(|| {
+        crate::signer::native_member::prove_dkg_member(2, 3, |id| {
+            AppleSecureElement::persistent(tags[(id - 1) as usize])
+                .expect("open persistent Secure Enclave key")
+        })
+    });
+    match r {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            eprintln!("dkg-member selftest failed: {e}");
+            1
+        }
+        Err(_) => {
+            eprintln!("dkg-member selftest panicked (persistent Secure Enclave key open?)");
+            2
+        }
+    }
+}

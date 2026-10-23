@@ -1157,130 +1157,19 @@ fn recovery_backup_is_sealed_to_the_words_not_the_passphrase() {
 // Mac: real v2 DKG (no dealer), share sealed/unsealed through the Enclave, then a signed
 // payment the prover accepts. Ephemeral key (process-lifetime, so no reopen) — runs unsigned
 // from `cargo test`; the persistent, Face-ID-gated key is the same surface in a signed binary.
+// A real member whose FROST share lives in its own Secure Enclave, run end to end on this
+// Mac: real v2 DKG (no dealer), share sealed/unsealed through the Enclave, then a signed
+// payment the prover accepts. Ephemeral key here (process-lifetime, runs unsigned from
+// `cargo test`); the persistent, Face-ID-gated key is the same call with `persistent(tag)` —
+// see `signer::native_member` + the signed-app `member` selftest.
 #[cfg(all(feature = "apple-enclave", target_os = "macos"))]
 #[test]
 fn real_enclave_member_runs_dkg_and_signs() {
-    use crate::signer::coordination::{drive_to_signed_pczt, PaymentIntent, QuorumMember};
     use crate::signer::secure_element_apple::AppleSecureElement;
-
-    let (threshold, count) = (2u16, 3u16);
-    let vault = [61u8; 32];
-
-    struct EnclaveMember {
-        id: u16,
-        signer: LocalSigner<AppleSecureElement>,
-        session: Session,
-        public: PublicIdentity,
-        _dir: PathBuf,
-    }
-
-    let mut members: Vec<EnclaveMember> = (1..=count)
-        .map(|id| {
-            let dir = tempdir(&format!("enclave-m{id}"));
-            let se = AppleSecureElement::ephemeral().expect("open ephemeral Secure Enclave");
-            let device = Device::new();
-            let mut signer = LocalSigner::create(
-                &dir,
-                se,
-                Network::Regtest,
-                vault,
-                id,
-                "enclave vault".into(),
-                device.prompts(),
-            )
-            .unwrap();
-            let conn = signer.connect(ORIGIN, Network::Regtest, b"challenge").unwrap();
-            let public = PublicIdentity {
-                id: conn.member.id,
-                signing: conn.member.signing,
-                encryption: conn.member.encryption,
-            };
-            EnclaveMember { id, signer, session: conn.session, public, _dir: dir }
-        })
-        .collect();
-
-    // Confirm the roster and run the real DKG (same drive as `complete`, no reopen).
-    let publics: Vec<_> = members.iter().map(|m| m.public.clone()).collect();
-    let document = serde_json::to_vec(&roster_json(&publics, threshold, vault)).unwrap();
-    let mut vref = None;
-    for m in members.iter_mut() {
-        vref = Some(m.signer.dkg_begin(&m.session, &document).unwrap());
-    }
-    let vref = vref.unwrap();
-
-    let mut inbox: Inbox = Inbox::new();
-    let mut tape: Vec<Vec<u8>> = Vec::new();
-    for _ in 0..6 {
-        for m in members.iter_mut() {
-            let inputs = inbox.remove(&m.id).unwrap_or_default();
-            let out = m.signer.dkg_step(&m.session, &vref, &inputs).unwrap();
-            route(m.id, out, count, &mut inbox, &mut tape);
-        }
-    }
-    assert!(members
-        .iter()
-        .all(|m| m.signer.setup.as_ref().unwrap().core.phase() == DkgPhase::Certified));
-    for m in members.iter_mut() {
-        let receipt = m.signer.backup(&m.session).unwrap();
-        route(m.id, receipt, count, &mut inbox, &mut tape);
-    }
-    for m in members.iter_mut() {
-        let inputs = inbox.remove(&m.id).unwrap_or_default();
-        let out = m.signer.dkg_step(&m.session, &vref, &inputs).unwrap();
-        route(m.id, out, count, &mut inbox, &mut tape);
-    }
-    assert!(
-        members.iter().all(|m| m.signer.list_vaults(&m.session).unwrap()[0].ready),
-        "every Enclave-backed member reaches ready after DKG"
-    );
-
-    // All members derive the same vault address; a quorum signs a payment with Enclave-held
-    // shares. The loop verifies the aggregated signature under the group key before returning.
-    let addresses: Vec<String> = members
-        .iter_mut()
-        .map(|m| m.signer.release_address(&m.session).unwrap().address)
-        .collect();
-    assert!(addresses.iter().all(|a| a == &addresses[0]));
-    let recipient = crate::vault::orchard_receiver_from_ua(
-        &addresses[0],
-        zcash_protocol::consensus::NetworkType::Regtest,
-    )
-    .unwrap();
-    let rho = orchard::note::Rho::from_bytes(&[1u8; 32]).unwrap();
-    let note = orchard::Note::from_parts(
-        recipient,
-        orchard::value::NoteValue::from_raw(625_000_000),
-        rho,
-        orchard::note::RandomSeed::from_bytes([2u8; 32], &rho).unwrap(),
-        orchard::NoteVersion::V3,
-    )
-    .unwrap();
-    let public = frost::keys::PublicKeyPackage::deserialize(
-        members[0].signer.public_package_bytes().unwrap(),
-    )
-    .unwrap();
-    let mut quorum: Vec<QuorumMember<'_, _>> = members
-        .iter_mut()
-        .skip(usize::from(count - threshold))
-        .map(|m| {
-            m.signer.set_candidate_notes(vec![note]);
-            QuorumMember {
-                id: frost::Identifier::try_from(m.id).unwrap(),
-                session: m.session.clone(),
-                signer: &mut m.signer,
-            }
-        })
-        .collect();
-    let intent = PaymentIntent {
-        recipient,
-        amount: zcash_protocol::value::Zatoshis::const_from_u64(40_000_000),
-        memo: zcash_protocol::memo::MemoBytes::from_bytes(b"enclave member").unwrap(),
-        target_height: 700,
-        expiry_height: 1_152,
-    };
-    let cand = CandidateRef { vault_id: vault, payment_id: [7; 32], attempt_id: [9; 32] };
-    drive_to_signed_pczt(&public, &intent, &cand, &mut quorum)
-        .expect("Enclave-held shares sign the payment the prover accepts");
+    crate::signer::native_member::prove_dkg_member(2, 3, |_| {
+        AppleSecureElement::ephemeral().expect("open ephemeral Secure Enclave")
+    })
+    .expect("a real Enclave-backed member runs the DKG and signs a payment");
 }
 
 #[test]
