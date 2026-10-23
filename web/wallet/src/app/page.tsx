@@ -56,17 +56,27 @@ export default function App() {
   const { data: status, error: statusError, refresh: refreshStatus } = useStatus(authed === true);
 
   useEffect(() => {
-    api("status").then(() => setAuthed(true)).catch(() => setAuthed(false));
+    // The signed cookie only proves WHICH member this browser is — not that that member's host
+    // is unlocked. The host keeps its session in memory and can restart, desyncing from the
+    // (stateless) cookie. So gate on the host's real phase: only "home" is signed-in-and-
+    // unlocked; "locked"/"new_profile" must go through Login, whose /api/unlock restores the
+    // host session. Never treat the cookie alone as "unlocked".
+    api<StatusResponse>("status")
+      .then((s) => setAuthed(s.phase !== "locked" && s.phase !== "new_profile"))
+      .catch(() => setAuthed(false));
   }, []);
 
-  // If the session goes away mid-use (e.g. the server restarted), bounce back to sign-in
-  // instead of surfacing a cryptic "not signed in" on the next action.
+  // Same desync can bite mid-use (the host restarts after sign-in): a later status comes back
+  // "locked", or an action 401s with "profile is locked"/"not signed in". Bounce to Login
+  // rather than surface a cryptic error — re-entering the passphrase unlocks the host again.
   useEffect(() => {
-    if (authed === true && statusError && /not signed in/i.test(statusError)) {
+    const lockedError = statusError && /not signed in|locked/i.test(statusError);
+    const lockedPhase = status?.phase === "locked" || status?.phase === "new_profile";
+    if (authed === true && (lockedError || lockedPhase)) {
       setView({ id: "home" });
       setAuthed(false);
     }
-  }, [authed, statusError]);
+  }, [authed, statusError, status]);
 
   const signOut = async () => {
     await logout();

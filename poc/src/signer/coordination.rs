@@ -447,4 +447,118 @@ mod tests {
         })
         .expect("the keyless loop produces a verified signed PCZT via the Secure Enclave");
     }
+
+    /// GOAL (#4 multi-note, WIP): a payment that draws TWO notes must end with BOTH spends
+    /// carrying a spend-auth signature. Today the candidate only spends `notes[0]` and the loop
+    /// signs a single spend, so this fails — it is the executable spec for the N-lane signing
+    /// loop (N nonces/alphas/aggregations, one sig per spend). `#[ignore]` keeps CI green until
+    /// multi-note lands.
+    #[test]
+    #[ignore = "multi-note payments WIP (#4): only the first note is spent today"]
+    fn two_note_payment_signs_both_spends() {
+        use crate::signer::local::LocalSigner;
+        use crate::signer::{Network, Signer};
+        use orchard::keys::Scope;
+        use reddsa_frost::frost::redpallas as frost;
+
+        let (shares, public) = frost::keys::generate_with_dealer(
+            3,
+            2,
+            frost::keys::IdentifierList::Default,
+            &mut rand_core::OsRng,
+        )
+        .expect("dealer keygen");
+        let ak: [u8; 32] = public.verifying_key().serialize().unwrap().try_into().unwrap();
+        let fvk = crate::zip2005::frost_viewing_key(&ak, &[42u8; 32]).unwrap();
+        // Two distinct notes to the vault, each enough to cover the payment on its own.
+        let note = |seed: u8, pos: u64| {
+            let rho = orchard::note::Rho::from_bytes(&[seed; 32]).unwrap();
+            orchard::Note::from_parts(
+                fvk.address_at(pos, Scope::External),
+                orchard::value::NoteValue::from_raw(625_000_000),
+                rho,
+                orchard::note::RandomSeed::from_bytes([seed.wrapping_add(1); 32], &rho).unwrap(),
+                orchard::NoteVersion::V3,
+            )
+            .unwrap()
+        };
+        let notes = vec![note(1, 0), note(3, 1)];
+        let pp_bytes = public.serialize().unwrap();
+
+        let tempdir = |tag: &str| {
+            let p = std::env::temp_dir().join(format!(
+                "loki-multinote-{tag}-{}-{}",
+                std::process::id(),
+                rand_core::RngCore::next_u64(&mut rand_core::OsRng)
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            p
+        };
+        let mut signers: Vec<LocalSigner<SoftwareSecureElement>> = (1..=2u16)
+            .map(|id| {
+                let kp = frost::keys::KeyPackage::try_from(
+                    shares.get(&frost::Identifier::try_from(id).unwrap()).unwrap().clone(),
+                )
+                .unwrap();
+                LocalSigner::with_sealed_share(
+                    id,
+                    2,
+                    3,
+                    [id as u8; 32],
+                    "multinote vault".into(),
+                    Network::Regtest,
+                    SoftwareSecureElement::generate(),
+                    &kp.serialize().unwrap(),
+                    pp_bytes.clone(),
+                    fvk.clone(),
+                    tempdir(&format!("m{id}")),
+                    Box::new(|_| true),
+                )
+                .unwrap()
+            })
+            .collect();
+        // The proposer selects BOTH notes for this payment.
+        signers[0].set_candidate_notes(notes.clone());
+        for s in signers.iter_mut().skip(1) {
+            s.set_candidate_notes(notes.clone());
+        }
+
+        let sessions: Vec<super::Session> = signers
+            .iter_mut()
+            .map(|s| {
+                s.connect("http://coordinator.test", Network::Regtest, b"u2")
+                    .unwrap()
+                    .session
+            })
+            .collect();
+        let intent = super::PaymentIntent {
+            recipient: fvk.address_at(7u64, Scope::External),
+            amount: zcash_protocol::value::Zatoshis::const_from_u64(900_000_000), // needs both notes
+            memo: zcash_protocol::memo::MemoBytes::from_bytes(b"multi-note").unwrap(),
+            target_height: 700,
+            expiry_height: 1_152,
+        };
+        let cand = super::CandidateRef { vault_id: [1u8; 32], payment_id: [7u8; 32], attempt_id: [9u8; 32] };
+        let mut quorum: Vec<super::QuorumMember<'_, _>> = signers
+            .iter_mut()
+            .zip(sessions)
+            .enumerate()
+            .map(|(i, (signer, session))| super::QuorumMember {
+                id: frost::Identifier::try_from((i as u16) + 1).unwrap(),
+                session,
+                signer,
+            })
+            .collect();
+
+        let signed = super::drive_to_signed_pczt(&public, &intent, &cand, &mut quorum)
+            .expect("the keyless loop signs the payment");
+        let parsed = pczt::Pczt::parse(&signed).unwrap();
+        let signed_spends = parsed
+            .ironwood()
+            .actions()
+            .iter()
+            .filter(|a| a.spend().spend_auth_sig().is_some())
+            .count();
+        assert_eq!(signed_spends, 2, "both input notes must be signed, got {signed_spends}");
+    }
 }
