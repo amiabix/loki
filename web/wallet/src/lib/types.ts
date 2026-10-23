@@ -27,6 +27,7 @@ export type CeremonyStatus = {
     | "waiting_for_backups"
     | "final_backup"
     | "connecting_relays"
+    | "setup_interrupted"
     | "active";
   fingerprint?: string;
   invites?: InviteSlot[];

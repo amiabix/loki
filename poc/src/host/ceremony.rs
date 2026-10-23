@@ -772,6 +772,46 @@ pub(super) async fn status(st: Shared, vault: String) -> Reply {
     .await
 }
 
+/// Re-drive an INTERRUPTED DKG (a transient frostd/network blip killed the background task,
+/// leaving `dkg_started` but no runner). This RESUMES — `run_background` re-opens the persisted
+/// signer and `redeliver_dkg` replays the saved relay-log wires, continuing from where it
+/// stopped; it never regenerates shares, so it is NOT the re-agree restart the ceremony safety
+/// forbids. The slot is claimed atomically under `active_dkgs` so concurrent resumes can't spawn
+/// twice. Without this, one network blip mid-DKG means recreate-the-vault-and-re-invite.
+pub(super) async fn resume(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
+    let Some(vault) = body["vault"].as_str() else {
+        return err(StatusCode::BAD_REQUEST, "missing vault");
+    };
+    let vault = vault.to_owned();
+    let (data, pass) = match unlocked(&st).await {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let reply = blocking({
+        let (d, p, v, st2) = (data.clone(), pass.clone(), vault.clone(), st.clone());
+        move || {
+            let c = load(&d, &p, &v)?;
+            if !c.dkg_started {
+                return Err("no interrupted DKG to resume".into());
+            }
+            // Claim the runner slot atomically: only resume if nothing is driving it now.
+            let mut active = st2.active_dkgs.lock().map_err(|e| e.to_string())?;
+            if active.contains(&v) {
+                return Ok(json!({ "resumed": false, "reason": "already running" }));
+            }
+            active.insert(v.clone());
+            Ok(json!({ "resumed": true }))
+        }
+    })
+    .await;
+    if reply.0 == StatusCode::OK
+        && reply.1 .0.get("resumed").and_then(|r| r.as_bool()) == Some(true)
+    {
+        spawn_dkg(st, vault, data, pass);
+    }
+    reply
+}
+
 fn spawn_dkg(st: Shared, vault: String, data: std::path::PathBuf, pass: Zeroizing<String>) {
     tokio::spawn(async move {
         let running = st.clone();

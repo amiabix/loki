@@ -48,6 +48,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/enroll", post(ceremony::enroll))
         .route("/api/roster", get(ceremony::roster))
         .route("/api/agree", post(ceremony::agree))
+        .route("/api/resume", post(ceremony::resume))
         .route("/api/agreed", post(ceremony::agreed))
         .route("/api/session", get(ceremony::session))
         .route("/api/address", get(ceremony::address))

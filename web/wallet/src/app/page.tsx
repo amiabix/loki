@@ -657,6 +657,7 @@ const PHASE_LABEL: Record<CeremonyStatus["phase"], string> = {
   waiting_for_backups: "Waiting for backups",
   final_backup: "Final backup",
   connecting_relays: "Connecting relays",
+  setup_interrupted: "Setup interrupted",
   active: "Active",
 };
 
@@ -720,7 +721,47 @@ function CeremonyView({
         {cs.phase === "final_backup" && (
           <BackupPhase vault={vault} finalStep={true} />
         )}
+        {cs.phase === "setup_interrupted" && <ResumeCeremony vault={vault} />}
       </div>
+    </div>
+  );
+}
+
+// The DKG task died on a transient relay blip (phase "setup_interrupted"). Resume it — the host
+// re-drives the SAME DKG from its saved state (replays relay-log wires, continues; it does not
+// regenerate shares). Auto-try once, with a manual retry; status polling advances on success.
+function ResumeCeremony({ vault }: { vault: string }) {
+  const [tried, setTried] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const resume = useCallback(async () => {
+    setBusy(true); setErr(null);
+    try {
+      await api("resume", { vault });
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }, [vault]);
+
+  useEffect(() => {
+    if (tried) return;
+    setTried(true);
+    resume();
+  }, [tried, resume]);
+
+  return (
+    <div className="text-center">
+      <p className="mb-1 text-sm text-amber">Setup was interrupted (a relay/network blip).</p>
+      <p className="mb-4 text-xs text-muted">
+        {busy ? "Reconnecting and resuming the ceremony…" : "Resuming from where it stopped — your keys are not regenerated."}
+      </p>
+      {err && <p className="mb-3 text-xs text-muted">{err}</p>}
+      <Btn variant="ghost" onClick={resume} disabled={busy}>
+        {busy ? "Resuming…" : "Try again"}
+      </Btn>
     </div>
   );
 }
