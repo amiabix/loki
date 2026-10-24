@@ -395,7 +395,7 @@ fn check_intent(p: &Payment, v: &Vault) -> Result<(), String> {
             .collect::<std::collections::BTreeSet<_>>()
             .len()
             != p.signers.len()
-        || p.note_selection.len() != 1
+        || p.note_selection.is_empty()
         || p.amount_zat == 0
         || p.expiry_height <= p.target_height
     {
@@ -405,7 +405,9 @@ fn check_intent(p: &Payment, v: &Vault) -> Result<(), String> {
     MemoBytes::from_bytes(p.memo.as_bytes()).map_err(|e| format!("memo: {e:?}"))?;
     Zatoshis::from_u64(p.amount_zat).map_err(|e| format!("amount: {e:?}"))?;
     Zatoshis::from_u64(p.change_zat).map_err(|e| format!("change: {e:?}"))?;
-    hex32(&p.note_selection[0])?;
+    for nullifier in &p.note_selection {
+        hex32(nullifier)?;
+    }
     Ok(())
 }
 fn public_intent(p: &Payment) -> Value {
@@ -538,25 +540,28 @@ pub(super) async fn draft(State(st): State<Shared>, Json(body): Json<Value>) -> 
         let (mut w, _, _) = wallet(&data, &pass, vault, &v, url(&st)?)?;
         let tip = w.scanned_height()?.ok_or("wallet has no scanned blocks")?;
         let expiry = tip.checked_add(match v.network { VaultNetwork::Regtest => 8_064, VaultNetwork::Testnet => 24_192 }).ok_or("expiry overflow")?.div_ceil(1_152).checked_mul(1_152).ok_or("expiry overflow")?;
+        // The wallet's own coin selection picks exactly the notes that cover amount + fee (one
+        // or several). Spend that whole set — one signing lane per note downstream.
         let funding = w.propose(address, Some(amount), memo_bytes.clone())?;
-        let first = *funding.notes.first().ok_or("wallet proposed no Ironwood notes")?;
-        let inputs = CandidateInputs { vault_fvk: &v.fvk, notes: vec![first], recipient: address, amount, memo: memo_bytes, change: Zatoshis::ZERO, target_height: tip, expiry_height: expiry };
+        let notes = funding.notes.clone();
+        if notes.is_empty() { return Err("wallet proposed no Ironwood notes".into()); }
+        let inputs = CandidateInputs { vault_fvk: &v.fvk, notes: notes.clone(), recipient: address, amount, memo: memo_bytes, change: Zatoshis::ZERO, target_height: tip, expiry_height: expiry };
         let fee_zat: u64 = quote_fee(&v.network, &inputs)?.into();
-        let note = funding.notes.iter().find(|note| note.value().inner() >= amount_zat.saturating_add(fee_zat))
-            .ok_or("payment needs one Ironwood note large enough for amount and fee")?;
-        let change_zat = note.value().inner().checked_sub(amount_zat).and_then(|n| n.checked_sub(fee_zat)).ok_or("note cannot cover amount and fee")?;
-        if funding.notes.len() == 1 && (funding.fee_zat != fee_zat || funding.change_zat != change_zat) { return Err("wallet funding differs from candidate fee or change".into()); }
+        let spend: u64 = notes.iter().map(|note| note.value().inner()).sum();
+        let change_zat = spend.checked_sub(amount_zat).and_then(|n| n.checked_sub(fee_zat)).ok_or("selected notes cannot cover amount and fee")?;
+        // Cross-check against the wallet's own fee/change so the reviewed intent matches the candidate.
+        if funding.fee_zat != fee_zat || funding.change_zat != change_zat { return Err("wallet funding differs from candidate fee or change".into()); }
         let mut random = [0u8; 32]; OsRng.fill_bytes(&mut random);
         let attempt = hex::encode(random);
         let mut signers = vec![v.slot];
         signers.extend(v.peers.keys().copied().filter(|id| *id != v.slot && st.config.peers.contains_key(id)).take(usize::from(v.threshold - 1)));
         if signers.len() != usize::from(v.threshold) { return Err("not enough configured signer coordinators".into()); }
-        let note_selection = vec![hex::encode(note.nullifier(&v.fvk).to_bytes())];
+        let note_selection: Vec<String> = notes.iter().map(|n| hex::encode(n.nullifier(&v.fvk).to_bytes())).collect();
         let p = Payment { attempt: attempt.clone(), vault: vault.to_owned(), proposer: v.slot, recipient: recipient.to_owned(), amount_zat, memo: memo.to_owned(), fee_zat, change_zat, note_selection, target_height: tip, expiry_height: expiry, signers, phase: "draft".into(), session_id: None, coordinator_secret: None, review_token: None, approval_requested: false, approval_started: false, txid: None, signed_pczt: None, raw_tx: None, error: None };
         check_intent(&p, &v)?;
-        let nullifier = [hex32(&p.note_selection[0])?];
-        w.reserve_inputs(zcash_client_backend::wallet::LockOwner::new(random), &nullifier, expiry)?;
-        if let Err(e) = save_payment(&data, &pass, &p) { let _ = w.release_inputs(zcash_client_backend::wallet::LockOwner::new(random), &nullifier); return Err(e); }
+        let nullifiers: Vec<[u8; 32]> = p.note_selection.iter().map(|s| hex32(s)).collect::<Result<_, _>>()?;
+        w.reserve_inputs(zcash_client_backend::wallet::LockOwner::new(random), &nullifiers, expiry)?;
+        if let Err(e) = save_payment(&data, &pass, &p) { let _ = w.release_inputs(zcash_client_backend::wallet::LockOwner::new(random), &nullifiers); return Err(e); }
         Ok(json!({"attempt":attempt,"fee_zat":fee_zat.to_string(),"change_zat":change_zat.to_string()}))
     }).await
 }
@@ -684,7 +689,8 @@ fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<
         // proposer rebuilds the same candidate the quorum reviewed; the witness here is unused.
         let height = p.target_height;
         let (frontier, _) = frontier(&w, &mut client, &rt, height)?;
-        let selected = [hex32(&p.note_selection[0])?];
+        let selected: Vec<[u8; 32]> =
+            p.note_selection.iter().map(|s| hex32(s)).collect::<Result<_, _>>()?;
         let notes = w
             .ironwood_inputs_at(BlockHeight::from_u32(height), frontier, &selected)?
             .into_iter()
@@ -851,20 +857,25 @@ pub(super) async fn finish(State(st): State<Shared>, Json(body): Json<Value>) ->
             // sighash is anchor-independent, so the height need only hold the unspent note.
             let height = p.target_height;
             let (tree, anchor) = frontier(&w, &mut client, &rt, height)?;
-            let selected = [hex32(&p.note_selection[0])?];
-            let witness = w
-                .ironwood_inputs_at(BlockHeight::from_u32(height), tree, &selected)?
-                .into_iter()
-                .next()
-                .ok_or("missing payment note")?
-                .1;
-            let index = pczt
-                .ironwood()
-                .actions()
-                .iter()
-                .position(|a| a.spend().nullifier() == &selected[0])
-                .ok_or("signed candidate spends a different note")?;
-            let (raw, txid) = prove(pczt, sighash, vec![(index, witness)], anchor)?;
+            let selected: Vec<[u8; 32]> =
+                p.note_selection.iter().map(|s| hex32(s)).collect::<Result<_, _>>()?;
+            let inputs = w.ironwood_inputs_at(BlockHeight::from_u32(height), tree, &selected)?;
+            if inputs.len() != selected.len() {
+                return Err("missing one or more payment notes".into());
+            }
+            // Pair each note's witness with its spend's position in the signed candidate.
+            let mut index_witness = Vec::with_capacity(inputs.len());
+            for (note, witness) in inputs {
+                let nf = note.nullifier(&v.fvk).to_bytes();
+                let index = pczt
+                    .ironwood()
+                    .actions()
+                    .iter()
+                    .position(|a| a.spend().nullifier() == &nf)
+                    .ok_or("signed candidate spends a different note")?;
+                index_witness.push((index, witness));
+            }
+            let (raw, txid) = prove(pczt, sighash, index_witness, anchor)?;
             let owner = zcash_client_backend::wallet::LockOwner::new(hex32(&p.attempt)?);
             w.release_inputs(owner, &selected)?;
             w.reserve_inputs(txid.into(), &selected, p.expiry_height)?;
