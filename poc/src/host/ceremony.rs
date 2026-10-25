@@ -522,6 +522,20 @@ pub(super) async fn join(State(st): State<Shared>, Json(body): Json<Value>) -> R
     {
         return err(StatusCode::BAD_REQUEST, "invalid invite");
     }
+    // SSRF guard: the server will POST to `creator_base_url` (enroll/agreed/roster/session).
+    // The only legitimate creator is one of this member's own configured peers, so reject any
+    // other host — a crafted invite cannot point us at loopback/metadata/internal services.
+    if !st
+        .config
+        .peers
+        .values()
+        .any(|url| url == &invite.creator_base_url)
+    {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invite creator is not a configured peer",
+        );
+    }
     let (data, pass) = match unlocked(&st).await {
         Ok(x) => x,
         Err(e) => return e,
@@ -1321,6 +1335,64 @@ mod tests {
         assert_eq!(reply.0, StatusCode::BAD_REQUEST);
         assert!(reply.1 .0["error"].as_str().unwrap().contains("interrupted"));
         assert!(load(&data, "pass", &vault).unwrap().dkg_started);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn join_rejects_invite_pointing_at_a_non_peer_host() {
+        // SSRF guard: a crafted invite whose creator_base_url is not one of this member's
+        // configured peers (here, the cloud-metadata address) must be refused before the
+        // server issues any outbound request to it.
+        let data = std::env::temp_dir().join(format!("loki-ssrf-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&data).unwrap();
+        let mut peers = BTreeMap::new();
+        peers.insert(1u16, "http://127.0.0.1:3601".to_string());
+        let st = std::sync::Arc::new(AppState::new(Config {
+            data: data.clone(),
+            port: 3602,
+            network: "regtest".into(),
+            lightwalletd: None,
+            transport: "local".into(),
+            operator_bundle: None,
+            operator_key: None,
+            enrollment_issuer: None,
+            development_http: false,
+            token: "test".into(),
+            frostd_url: "http://127.0.0.1:2744".into(),
+            peers,
+        }));
+        *st.session.write().await = Some(Session {
+            passphrase: Zeroizing::new("pass".into()),
+            data: data.clone(),
+        });
+        let code = |base: &str| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&Invite {
+                    vault: hex::encode([1u8; 32]),
+                    slot: 2,
+                    creator_base_url: base.into(),
+                    token: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 32]),
+                    members: 3,
+                    threshold: 2,
+                    name: "test".into(),
+                })
+                .unwrap(),
+            )
+        };
+        let evil = join(
+            State(st.clone()),
+            Json(json!({"invite": code("http://169.254.169.254/")})),
+        )
+        .await;
+        assert_eq!(evil.0, StatusCode::BAD_REQUEST);
+        assert_eq!(evil.1 .0["error"], "invite creator is not a configured peer");
+        // A configured peer gets past the SSRF guard (then fails later for other reasons).
+        let ok = join(
+            State(st),
+            Json(json!({"invite": code("http://127.0.0.1:3601")})),
+        )
+        .await;
+        assert_ne!(ok.1 .0["error"], "invite creator is not a configured peer");
         std::fs::remove_dir_all(data).unwrap();
     }
 

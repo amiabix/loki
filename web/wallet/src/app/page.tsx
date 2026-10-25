@@ -92,6 +92,8 @@ export default function App() {
 
   const signOut = async () => {
     await logout();
+    // Clear the remembered slot/name so a shared demo browser doesn't leak the prior tester.
+    try { localStorage.removeItem("loki_me"); } catch {}
     setView({ id: "home" });
     setAuthed(false);
   };
