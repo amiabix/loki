@@ -29,8 +29,10 @@ import type {
 
 // ─── util ────────────────────────────────────────────────────────────────────
 
-const zatToTaz = (zat: number | string) =>
-  (Number(zat) / 1e8).toLocaleString(undefined, { maximumFractionDigits: 8 });
+const zatToTaz = (zat: number | string) => {
+  const n = Number(zat) / 1e8;
+  return Number.isFinite(n) ? n.toLocaleString(undefined, { maximumFractionDigits: 8 }) : "—";
+};
 
 const short = (s: string, head = 8, tail = 6) =>
   s.length > head + tail + 1 ? `${s.slice(0, head)}…${s.slice(-tail)}` : s;
@@ -736,6 +738,7 @@ function ResumeCeremony({ vault }: { vault: string }) {
   const [tried, setTried] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [fails, setFails] = useState(0);
 
   const resume = useCallback(async () => {
     setBusy(true); setErr(null);
@@ -743,6 +746,7 @@ function ResumeCeremony({ vault }: { vault: string }) {
       await api("resume", { vault });
     } catch (e) {
       setErr((e as Error).message);
+      setFails((n) => n + 1);
     } finally {
       setBusy(false);
     }
@@ -760,7 +764,12 @@ function ResumeCeremony({ vault }: { vault: string }) {
       <p className="mb-4 text-xs text-muted">
         {busy ? "Reconnecting and resuming the ceremony…" : "Resuming from where it stopped — your keys are not regenerated."}
       </p>
-      {err && <p className="mb-3 text-xs text-muted">{err}</p>}
+      {err && (
+        <p className={`mb-3 text-xs ${fails >= 2 ? "text-danger" : "text-muted"}`}>
+          {err}
+          {fails >= 2 && " — if this keeps failing, start a fresh vault from the LOKI menu."}
+        </p>
+      )}
       <Btn variant="ghost" onClick={resume} disabled={busy}>
         {busy ? "Resuming…" : "Try again"}
       </Btn>
@@ -1028,6 +1037,7 @@ function VaultOverview({
   const [balance, setBalance] = useState<{ balance_zat: number } | null>(null);
   const [copied, setCopied] = useState(false);
   const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [balanceErr, setBalanceErr] = useState(false);
   const [funding, setFunding] = useState(false);
 
   useEffect(() => {
@@ -1039,7 +1049,7 @@ function VaultOverview({
       .catch((e) => active && setLoadErr((e as Error).message));
     api<{ balance_zat: number }>("balance", { vault: vault.vault })
       .then((r) => active && setBalance(r))
-      .catch(() => {});
+      .catch(() => active && setBalanceErr(true));
     return () => {
       active = false;
     };
@@ -1075,6 +1085,9 @@ function VaultOverview({
         <span className="ml-2 text-xl text-muted">TAZ</span>
       </div>
 
+      {!balance && balanceErr && (
+        <p className="mb-3 text-xs text-muted">Balance unavailable — the signer may still be scanning the chain.</p>
+      )}
       {loadErr && <p className="mb-3 text-sm text-amber">{loadErr}</p>}
 
       <GlassCard className="mb-4">
@@ -1253,7 +1266,9 @@ function Send({
   const prepareDraft = async () => {
     setBusy(true); setErr(null);
     try {
-      const amount_zat = String(Math.round(parseFloat(amountTaz) * 1e8));
+      const taz = parseFloat(amountTaz);
+      if (!Number.isFinite(taz) || taz <= 0) throw new Error("Enter a valid amount in TAZ.");
+      const amount_zat = String(Math.round(taz * 1e8));
       const res = await api<{ attempt: string; fee_zat: string; change_zat: string }>(
         "payment-draft", { vault: vault.vault, recipient, amount_zat, memo }
       );
@@ -1339,18 +1354,28 @@ function ReviewApprove({
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const triesRef = useRef(0);
 
   const fetchReview = useCallback(async () => {
     try {
       const r = await api<PaymentReview>("payment-review", { vault: vault.vault, attempt });
       setReview(r);
-    } catch {
-      // not ready yet — poll
+      setErr(null);
+    } catch (e) {
+      // Early polls are expected to miss (the proposer may not have published yet); only after
+      // ~15s of failures surface the error so the user isn't stranded on a forever-spinner.
+      triesRef.current += 1;
+      if (triesRef.current >= 10) setErr((e as Error).message);
     }
   }, [vault.vault, attempt]);
 
   useEffect(() => {
     if (approved) return;
+    // This component is reused across attempts (keyed only by view id), so reset the per-attempt
+    // failure counter and any stale error when the attempt/vault changes — else a prior attempt's
+    // exhausted counter would flash this one's error on its first poll.
+    triesRef.current = 0;
+    setErr(null);
     fetchReview();
     const tick = () => {
       fetchReview().finally(() => {
@@ -1389,7 +1414,14 @@ function ReviewApprove({
     return (
       <div>
         <BackLink onClick={onBack} />
-        <p className="text-sm text-muted animate-pulse">Loading the payment to review…</p>
+        {err ? (
+          <>
+            <p className="text-sm text-danger">Couldn’t load this payment: {err}</p>
+            <p className="mt-2 text-xs text-muted">It may not exist yet, or the signer is unreachable.</p>
+          </>
+        ) : (
+          <p className="text-sm text-muted animate-pulse">Loading the payment to review…</p>
+        )}
       </div>
     );
   }
@@ -1467,18 +1499,26 @@ function History({
     const attempt = verifying;
     const txid = txids[attempt];
     if (!txid) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+    let tries = 0;
     const tick = async () => {
       try {
         const res = await api<{ phase: string }>("payment-verify", { vault: vault.vault, attempt, txid });
-        if (res.phase === "confirmed") {
+        if (!cancelled && res.phase === "confirmed") {
           setVerified((p) => ({ ...p, [attempt]: true }));
           setVerifying(null);
           return;
         }
       } catch {}
-      setTimeout(tick, 1500);
+      tries += 1;
+      // Cap at ~1min: the tx is broadcast and its id is shown; stop hammering the host if it's
+      // slow to confirm (common on testnet) rather than polling forever and leaking timers.
+      if (cancelled || tries >= 40) { setVerifying(null); return; }
+      timer = setTimeout(tick, 1500);
     };
-    setTimeout(tick, 1500);
+    timer = setTimeout(tick, 1500);
+    return () => { cancelled = true; if (timer) clearTimeout(timer); };
   }, [verifying, txids, vault.vault]);
 
   const payments = data?.payments ?? [];
