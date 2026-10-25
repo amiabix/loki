@@ -101,6 +101,24 @@ fn two_of_three_payment_pczt_verifies_over_frostd() {
     eprintln!("payment over frostd: 2-of-3 PCZT signature verifies under randomized group key");
 }
 
+/// #4 multi-note over the REAL frostd relay: a 2-note payment signs both spends across the
+/// network relay (not in-memory). Set FROSTD_URL to the live relay.
+#[test]
+fn multi_note_payment_signs_every_spend_over_frostd() {
+    let url = std::env::var("FROSTD_URL").expect("set FROSTD_URL to the running frostd relay");
+    roundtrip(
+        Identity::new(9),
+        VaultNetwork::Regtest,
+        2,
+        |identity| {
+            let secret: [u8; 32] = identity.to_secret_bytes()[34..].try_into().unwrap();
+            FrostdTransport::new(&url, FrostdLoginKey::from_secret_bytes(secret)).unwrap()
+        },
+        |channel| channel.session_id(),
+    );
+    eprintln!("multi-note over frostd: both spends carry valid randomized spend-auth sigs");
+}
+
 #[test]
 fn two_of_three_payment_pczt_verifies_in_memory() {
     let inboxes = Arc::new(Mutex::new(BTreeMap::new()));
