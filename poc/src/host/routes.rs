@@ -61,6 +61,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/payment-finish", post(payment::finish))
         .route("/api/payment-verify", post(payment::verify))
         .route("/api/payments", get(payment::payments))
+        .route("/api/pending", get(payment::pending))
+        .route("/api/proposed", get(payment::proposed))
         .route("/api/recovery-setup", post(recovery::setup))
         .route("/api/recovery-status", get(recovery::status))
         .route("/api/recovery-backup", get(recovery::fetch))
@@ -77,7 +79,12 @@ pub fn router(state: Shared) -> Router {
 async fn auth(State(st): State<Shared>, req: Request, next: Next) -> Result<Response, Response> {
     if matches!(
         req.uri().path(),
-        "/api/enroll" | "/api/agreed" | "/api/roster" | "/api/session" | "/api/payment-session"
+        "/api/enroll"
+            | "/api/agreed"
+            | "/api/roster"
+            | "/api/session"
+            | "/api/payment-session"
+            | "/api/proposed"
     ) {
         return Ok(next.run(req).await);
     }

@@ -432,6 +432,25 @@ fn peer_get(url: &str, vault: &str, attempt: &str) -> Result<Value, String> {
         response.json().await.map_err(|e| e.to_string())
     })
 }
+/// Ask a peer coordinator which payments it has in the `signing` phase (public intent only).
+/// Used by `pending` so a co-signer can discover payments awaiting its approval.
+fn peer_proposed(url: &str, vault: &str) -> Result<Value, String> {
+    let rt = runtime()?;
+    rt.block_on(async {
+        let response = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| e.to_string())?
+            .get(format!("{url}/api/proposed?vault={vault}"))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !response.status().is_success() {
+            return Err("proposed unavailable".into());
+        }
+        response.json().await.map_err(|e| e.to_string())
+    })
+}
 fn ready_to_send(st: &Shared, p: &Payment, own_slot: u16) -> bool {
     p.phase == "signing"
         && p.signers.iter().all(|slot| {
@@ -958,6 +977,97 @@ pub(super) async fn payments(
         }
         Ok(json!({"payments":out}))
     }).await
+}
+
+/// GET /api/proposed?vault=X — token-exempt, peer-reachable. This member's own payments in the
+/// `signing` phase, as PUBLIC intent only (no secrets), so a co-signer on another host can learn
+/// which attempts exist and whether it is a required signer. Requires an unlocked session.
+pub(super) async fn proposed(
+    State(st): State<Shared>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Reply {
+    let Some(vault) = query.get("vault") else {
+        return err(StatusCode::BAD_REQUEST, "missing vault");
+    };
+    let vault = vault.clone();
+    let (data, pass) = match unlocked(&st).await {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    blocking(move || {
+        let dir = payment_dir(&data, &vault)?;
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir.path()).map_err(|e| e.to_string())? {
+            let name = entry
+                .map_err(|e| e.to_string())?
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            let Some(attempt) = name.strip_suffix(".json") else { continue };
+            if hex32(attempt).is_err() {
+                continue;
+            }
+            let p = read_payment(&data, &pass, &vault, attempt)?;
+            if p.phase == "signing" {
+                out.push(json!({"attempt":p.attempt,"proposer":p.proposer,"amount_zat":p.amount_zat.to_string(),"recipient":p.recipient,"signers":p.signers}));
+            }
+        }
+        Ok(json!({ "proposed": out }))
+    })
+    .await
+}
+
+/// GET /api/pending?vault=X — payments awaiting THIS member's approval, discovered from peers.
+/// Fans out to each configured peer's `/api/proposed`, keeps the signing-phase payments where
+/// this member is a required signer and has not already approved, and returns their public
+/// intent so the UI can show an Approve button. Outbound only to configured peers (no SSRF).
+pub(super) async fn pending(
+    State(st): State<Shared>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Reply {
+    let Some(vault) = query.get("vault") else {
+        return err(StatusCode::BAD_REQUEST, "missing vault");
+    };
+    let vault = vault.clone();
+    let (data, pass) = match unlocked(&st).await {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    blocking(move || {
+        let v = load_vault(&data, &pass, &vault, &st.config.network)?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for (&slot, url) in &st.config.peers {
+            if slot == v.slot {
+                continue;
+            }
+            let Ok(resp) = peer_proposed(url, &vault) else { continue };
+            let Some(list) = resp["proposed"].as_array() else { continue };
+            for item in list {
+                let Some(attempt) = item["attempt"].as_str() else { continue };
+                let signers: Vec<u16> = item["signers"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_u64().and_then(|n| u16::try_from(n).ok()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !signers.contains(&v.slot) || !seen.insert(attempt.to_owned()) {
+                    continue;
+                }
+                // Skip anything this member has already approved locally.
+                if let Ok(local) = read_payment(&data, &pass, &vault, attempt) {
+                    if local.approval_requested {
+                        continue;
+                    }
+                }
+                out.push(json!({"attempt":attempt,"amount_zat":item["amount_zat"],"recipient":item["recipient"],"proposer":item["proposer"]}));
+            }
+        }
+        Ok(json!({ "pending": out }))
+    })
+    .await
 }
 
 #[cfg(test)]

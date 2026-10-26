@@ -81,3 +81,10 @@ export function recoverySetup(): Promise<{ words: string }> {
 export function recoveryRestore(vault: string, words: string): Promise<{ restored: boolean }> {
   return api("recovery-restore", { vault, words });
 }
+
+export type PendingApproval = { attempt: string; amount_zat: string; recipient: string; proposer: number };
+
+/** Payments another member proposed that are awaiting THIS member's approval. */
+export function pendingApprovals(vault: string): Promise<{ pending: PendingApproval[] }> {
+  return api(`pending?vault=${vault}`);
+}

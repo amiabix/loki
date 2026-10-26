@@ -10,10 +10,12 @@ import {
   listSlots,
   login,
   logout,
+  pendingApprovals,
   recoveryRestore,
   recoverySetup,
   recoveryStatus,
   signup,
+  type PendingApproval,
   type Slot,
 } from "@/lib/api";
 import * as passkey from "@/lib/passkey";
@@ -221,6 +223,7 @@ function ViewRouter({
           vault={view.vault}
           onSend={() => onNavigate({ id: "send", vault: view.vault })}
           onHistory={() => onNavigate({ id: "history", vault: view.vault })}
+          onApprove={(attempt) => onNavigate({ id: "review", vault: view.vault, attempt })}
           onBack={() => onNavigate({ id: "home" })}
         />
       );
@@ -1026,11 +1029,13 @@ function VaultOverview({
   vault,
   onSend,
   onHistory,
+  onApprove,
   onBack,
 }: {
   vault: VaultSummary;
   onSend: () => void;
   onHistory: () => void;
+  onApprove: (attempt: string) => void;
   onBack: () => void;
 }) {
   const [address, setAddress] = useState<string | null>(null);
@@ -1039,6 +1044,23 @@ function VaultOverview({
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [balanceErr, setBalanceErr] = useState(false);
   const [funding, setFunding] = useState(false);
+  const [pending, setPending] = useState<PendingApproval[]>([]);
+
+  // Poll for payments another member proposed that need THIS member's approval — the co-signer's
+  // inbox. Without this a co-signer has no way to discover a pending payment to approve.
+  useEffect(() => {
+    let active = true;
+    const load = () =>
+      pendingApprovals(vault.vault)
+        .then((r) => active && setPending(r.pending))
+        .catch(() => {});
+    load();
+    const timer = setInterval(load, 3000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [vault.vault]);
 
   useEffect(() => {
     let active = true;
@@ -1089,6 +1111,28 @@ function VaultOverview({
         <p className="mb-3 text-xs text-muted">Balance unavailable — the signer may still be scanning the chain.</p>
       )}
       {loadErr && <p className="mb-3 text-sm text-amber">{loadErr}</p>}
+
+      {pending.length > 0 && (
+        <GlassCard className="mb-4 border border-amber/40 bg-amber/5">
+          <p className="mb-3 text-xs uppercase tracking-wider text-amber">Awaiting your approval</p>
+          <div className="space-y-2">
+            {pending.map((p) => (
+              <div key={p.attempt} className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="font-mono text-sm">{zatToTaz(p.amount_zat)} TAZ</p>
+                  <p className="truncate font-mono text-[11px] text-muted">to {short(p.recipient, 12, 8)}</p>
+                </div>
+                <button
+                  onClick={() => onApprove(p.attempt)}
+                  className="shrink-0 rounded-full border border-amber/50 bg-amber/15 px-4 py-1.5 text-sm text-amber hover:bg-amber/25 transition"
+                >
+                  Review &amp; approve
+                </button>
+              </div>
+            ))}
+          </div>
+        </GlassCard>
+      )}
 
       <GlassCard className="mb-4">
         <Row label="Policy" value={`${vault.threshold} of ${vault.members}`} />
