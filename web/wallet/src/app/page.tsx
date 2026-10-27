@@ -446,7 +446,7 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
               <Btn onClick={bioSignIn} disabled={busy}>
                 {busy ? "Confirm with Face ID…" : "Unlock with Face ID"}
               </Btn>
-              <button onClick={() => setUsePass(true)} className="text-xs text-muted hover:text-white transition">
+              <button onClick={() => setUsePass(true)} className="block w-full text-xs text-muted hover:text-white transition">
                 use passphrase
               </button>
             </>
@@ -481,7 +481,7 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
             </>
           )}
           {!claiming && (
-            <button onClick={forget} className="text-xs text-muted hover:text-white transition">
+            <button onClick={forget} className="block w-full text-xs text-muted hover:text-white transition">
               not {me?.name}? start over
             </button>
           )}
