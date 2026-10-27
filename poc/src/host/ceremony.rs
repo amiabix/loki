@@ -32,7 +32,6 @@ use crate::{
         backup::BackupArtifact,
         coordination::{member_dkg_step, redeliver_dkg, relay_dkg},
         local::{BackupDevice, DevicePrompts, LocalSigner, RosterDecision, SignerError},
-        secure_element::SoftwareSecureElement,
         Network, Signer,
     },
     state::MemberDir,
@@ -1080,7 +1079,7 @@ fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result
         };
         let channel = transport.join(session_id).map_err(|e| e.to_string())?;
         let signer_dir = signer_dir(data, vault_id)?;
-        let se = SoftwareSecureElement::persistent(&signer_dir, pass)?;
+        let se = st.config.open_secure_element(&signer_dir, pass)?;
         let signer_network = match network {
             VaultNetwork::Regtest => Network::Regtest,
             VaultNetwork::Testnet => Network::Testnet,
@@ -1320,7 +1319,7 @@ mod tests {
         save(&data, "pass", &ceremony).unwrap();
         let st = std::sync::Arc::new(AppState::new(Config {
             data: data.clone(), port: 3001, network: "regtest".into(),
-            lightwalletd: None, transport: "local".into(), operator_bundle: None,
+            lightwalletd: None, transport: "local".into(), secure_element: "software".into(), operator_bundle: None,
             operator_key: None, enrollment_issuer: None, development_http: false,
             token: "test".into(), frostd_url: "http://127.0.0.1:2744".into(),
             peers: BTreeMap::new(),
@@ -1353,6 +1352,7 @@ mod tests {
             network: "regtest".into(),
             lightwalletd: None,
             transport: "local".into(),
+            secure_element: "software".into(),
             operator_bundle: None,
             operator_key: None,
             enrollment_issuer: None,
@@ -1406,6 +1406,7 @@ mod tests {
             network: "regtest".into(),
             lightwalletd: None,
             transport: "local".into(),
+            secure_element: "software".into(),
             operator_bundle: None,
             operator_key: None,
             enrollment_issuer: None,

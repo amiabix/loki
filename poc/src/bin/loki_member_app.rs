@@ -3,6 +3,7 @@
 //!
 //!   loki_member_app --data <dir> --port <n> [--network testnet] [--lightwalletd-url <url>]
 //!       [--frostd-url <url>] [--peer <slot=baseurl>]...
+//!       [--secure-element <software|apple>]
 //!       [--transport hosted --operator-bundle <cbor> --operator-key <hex>
 //!        --enrollment-issuer <path> --development-http]
 
@@ -30,6 +31,10 @@ fn main() {
         eprintln!("--port <n> is required");
         std::process::exit(2);
     };
+    if flag("--secure-element") && value("--secure-element").is_none() {
+        eprintln!("--secure-element requires <software|apple>");
+        std::process::exit(2);
+    }
 
     let mut token = [0u8; 32];
     OsRng.fill_bytes(&mut token);
@@ -59,6 +64,7 @@ fn main() {
         network: value("--network").unwrap_or_else(|| "regtest".into()),
         lightwalletd: value("--lightwalletd-url"),
         transport: value("--transport").unwrap_or_else(|| "local".into()),
+        secure_element: value("--secure-element").unwrap_or_else(|| "software".into()),
         operator_bundle: value("--operator-bundle").map(PathBuf::from),
         operator_key: value("--operator-key"),
         enrollment_issuer: value("--enrollment-issuer").map(PathBuf::from),
@@ -68,7 +74,7 @@ fn main() {
         peers,
     };
 
-    if let Err(error) = host::run(config) {
+    if let Err(error) = config.validate_secure_element().and_then(|_| host::run(config)) {
         eprintln!("error: {error}");
         std::process::exit(1);
     }
