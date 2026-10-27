@@ -17,6 +17,10 @@ export const metadata: Metadata = {
   description: "A shielded Zcash multisig wallet.",
 };
 
+// Render the shell per-request so a deploy is reflected immediately — never serve a
+// statically-cached HTML that pins returning visitors to an old build's chunks.
+export const dynamic = "force-dynamic";
+
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html
