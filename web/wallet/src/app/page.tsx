@@ -433,23 +433,33 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
 
   return (
     <FullScreen>
-      <div className="panel w-full max-w-sm px-8 py-10 text-center">
-        <h1 className="text-5xl font-semibold tracking-tight">Loki</h1>
-        <p className="mt-2 text-sm text-muted">
-          {claiming ? "Create your account" : `Welcome back, ${me?.name}`}
-        </p>
-        <div className="mt-8 space-y-3">
-          {noOpen ? (
-            <p className="text-sm text-amber">Every signer is in use right now — check back shortly.</p>
-          ) : touchId ? (
+      <div className="panel w-full max-w-md px-10 py-12 text-center">
+        <div className="mb-8">
+          <h1 className="text-5xl font-semibold tracking-tight">Loki</h1>
+          <p className="mt-2.5 text-[11px] font-medium uppercase tracking-[0.3em] text-muted">
+            Shielded multisig
+          </p>
+        </div>
+
+        <p className="mb-7 text-base text-foreground/90">
+          {claiming ? (
+            "Create your account"
+          ) : (
             <>
-              <Btn onClick={bioSignIn} disabled={busy}>
-                {busy ? "Confirm with Face ID…" : "Unlock with Face ID"}
-              </Btn>
-              <button onClick={() => setUsePass(true)} className="block w-full text-xs text-muted hover:text-white transition">
-                use passphrase
-              </button>
+              Welcome back, <span className="text-mint">{me?.name}</span>
             </>
+          )}
+        </p>
+
+        <div className="space-y-4">
+          {noOpen ? (
+            <p className="rounded-2xl border border-amber/30 bg-amber/10 px-4 py-3 text-sm text-amber">
+              Every signer is in use right now — check back shortly.
+            </p>
+          ) : touchId ? (
+            <Btn onClick={bioSignIn} disabled={busy}>
+              {busy ? "Confirm with Face ID…" : "Unlock with Face ID"}
+            </Btn>
           ) : (
             <>
               {claiming && (
@@ -458,7 +468,7 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
                   placeholder="Your name"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className="glass w-full rounded-full px-6 py-3 text-center outline-none placeholder:text-muted focus:border-mint/50"
+                  className="glass w-full rounded-full px-6 py-3.5 text-center outline-none placeholder:text-muted focus:border-mint/50"
                 />
               )}
               <input
@@ -467,12 +477,12 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
                 value={passphrase}
                 onChange={(e) => setPassphrase(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && ready && !busy && submit()}
-                className="glass w-full rounded-full px-6 py-3 text-center outline-none placeholder:text-muted focus:border-mint/50"
+                className="glass w-full rounded-full px-6 py-3.5 text-center outline-none placeholder:text-muted focus:border-mint/50"
               />
               {bio && !hasKey && (
-                <label className="flex items-center justify-center gap-2 text-xs text-muted">
+                <label className="flex cursor-pointer items-center justify-center gap-2 text-xs text-muted">
                   <input type="checkbox" checked={enableBio} onChange={(e) => setEnableBio(e.target.checked)} />
-                  Unlock with Face ID / Touch ID
+                  Unlock with Face ID / Touch ID next time
                 </label>
               )}
               <Btn onClick={submit} disabled={!ready || busy}>
@@ -480,13 +490,28 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
               </Btn>
             </>
           )}
-          {!claiming && (
-            <button onClick={forget} className="block w-full text-xs text-muted hover:text-white transition">
-              not {me?.name}? start over
-            </button>
-          )}
-          <ErrMsg msg={err} />
         </div>
+
+        {err && (
+          <p className="mt-5 rounded-xl border border-danger/30 bg-danger/10 px-4 py-2.5 text-sm text-danger">
+            {err}
+          </p>
+        )}
+
+        {(touchId || !claiming) && (
+          <div className="mt-7 flex flex-col items-center gap-2.5 border-t border-white/[0.06] pt-5 text-xs text-muted">
+            {touchId && (
+              <button onClick={() => setUsePass(true)} className="transition hover:text-white">
+                Use passphrase instead
+              </button>
+            )}
+            {!claiming && (
+              <button onClick={forget} className="transition hover:text-white">
+                Not {me?.name}? Start over
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </FullScreen>
   );
