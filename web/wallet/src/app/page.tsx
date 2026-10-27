@@ -39,12 +39,27 @@ const zatToTaz = (zat: number | string) => {
 const short = (s: string, head = 8, tail = 6) =>
   s.length > head + tail + 1 ? `${s.slice(0, head)}…${s.slice(-tail)}` : s;
 
+/** Pull the invite code out of a pasted link, or return the trimmed input as-is. */
+function extractInvite(raw: string): string {
+  const s = raw.trim();
+  try {
+    return new URL(s).searchParams.get("invite") ?? s;
+  } catch {
+    return s;
+  }
+}
+
+/** A shareable invite link for a join code — opens the app straight into Join. */
+function inviteLink(code: string): string {
+  return typeof window === "undefined" ? code : `${window.location.origin}/?invite=${code}`;
+}
+
 // ─── navigation state ────────────────────────────────────────────────────────
 
 type View =
   | { id: "home" }
   | { id: "create-vault" }
-  | { id: "join-vault" }
+  | { id: "join-vault"; invite?: string }
   | { id: "ceremony"; vault: string }
   | { id: "overview"; vault: VaultSummary }
   | { id: "send"; vault: VaultSummary }
@@ -57,7 +72,25 @@ export default function App() {
   // null = still checking the session cookie; false = show login; true = signed in.
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [view, setView] = useState<View>({ id: "home" });
+  const [pendingInvite, setPendingInvite] = useState<string | null>(null);
   const { data: status, error: statusError, refresh: refreshStatus } = useStatus(authed === true);
+
+  // Invite deep-link: opening /?invite=<code> (or a full link) drops you straight into Join once
+  // you're signed in — no codes to paste, no "pick a member". Held across the login gate.
+  useEffect(() => {
+    const code = new URLSearchParams(window.location.search).get("invite");
+    if (code) {
+      setPendingInvite(code);
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (authed === true && pendingInvite) {
+      setView({ id: "join-vault", invite: pendingInvite });
+      setPendingInvite(null);
+    }
+  }, [authed, pendingInvite]);
 
   useEffect(() => {
     // The signed cookie only proves WHICH member this browser is — not that that member's host
@@ -206,6 +239,7 @@ function ViewRouter({
     case "join-vault":
       return (
         <JoinVault
+          initialInvite={view.invite}
           onBack={() => onNavigate({ id: "home" })}
           onJoined={(vault) => onNavigate({ id: "ceremony", vault })}
         />
@@ -495,7 +529,7 @@ function Home({
         </div>
       ) : (
         <GlassCard className="mb-6 text-center text-muted text-sm py-10">
-          No vaults yet. Create one or join with an invite code.
+          No vaults yet. Create one or join with an invite link.
         </GlassCard>
       )}
 
@@ -545,8 +579,8 @@ function CreateVault({
       <h2 className="mb-6 text-2xl font-semibold">Create vault</h2>
       <GlassCard className="space-y-3">
         <p className="text-sm text-muted">
-          {members} people hold a share; any {t} of them must approve each payment. Share the
-          invite codes with the others to run the ceremony together.
+          {members} people hold a share; any {t} of them must approve each payment. Share an
+          invite link with each of the others to run the ceremony together.
         </p>
         <input
           autoFocus
@@ -596,20 +630,23 @@ function CreateVault({
 // ─── join vault ───────────────────────────────────────────────────────────────
 
 function JoinVault({
+  initialInvite,
   onBack,
   onJoined,
 }: {
+  initialInvite?: string;
   onBack: () => void;
   onJoined: (vault: string) => void;
 }) {
-  const [invite, setInvite] = useState("");
+  const [invite, setInvite] = useState(initialInvite ?? "");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   const submit = async () => {
     setBusy(true); setErr(null);
     try {
-      const res = await api<{ vault: string }>("join", { invite });
+      // Accept a full invite link or a raw code — pull the code out of a pasted URL.
+      const res = await api<{ vault: string }>("join", { invite: extractInvite(invite) });
       onJoined(res.vault);
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
@@ -620,13 +657,13 @@ function JoinVault({
       <BackLink onClick={onBack} />
       <h2 className="mb-2 text-2xl font-semibold">Join a vault</h2>
       <p className="mb-5 text-sm text-muted">
-        Paste the invite code the vault creator sent you. You&apos;ll take a seat in their vault,
+        Paste the invite link the creator sent you (or just open their link). You join their vault,
         then everyone verifies the roster together and the keys are created.
       </p>
       <GlassCard>
         <input
           autoFocus
-          placeholder="Paste invite code"
+          placeholder="Paste invite link"
           value={invite}
           onChange={(e) => setInvite(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && invite && !busy && submit()}
@@ -805,17 +842,21 @@ function PhaseLadder({ current }: { current: CeremonyStatus["phase"] }) {
 function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
   const [copied, setCopied] = useState<number | null>(null);
   const copy = async (slot: number, code: string) => {
-    await navigator.clipboard.writeText(code);
-    setCopied(slot);
-    setTimeout(() => setCopied(null), 1500);
+    try {
+      await navigator.clipboard.writeText(inviteLink(code));
+      setCopied(slot);
+      setTimeout(() => setCopied(null), 1500);
+    } catch {
+      /* clipboard denied (e.g. non-HTTPS) — the link is still shown to copy manually */
+    }
   };
   const joined = invites.filter((i) => i.joined).length;
   return (
     <div className="space-y-3">
       <p className="text-sm text-muted">
-        Send <span className="text-foreground">one code to each person</span> joining. They open
-        this site, claim their own signer, then choose <span className="text-foreground">Join vault</span>{" "}
-        and paste it. The ceremony advances automatically once everyone has joined.
+        Send <span className="text-foreground">one link to each person</span>. They open it, create
+        their account, and they&apos;re in — the ceremony advances automatically once everyone has
+        joined.
       </p>
       <p className="pill text-muted">
         <span className={`dot ${joined === invites.length ? "bg-mint text-mint" : "bg-amber text-amber"}`} />
@@ -826,7 +867,7 @@ function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
           <div className="min-w-0">
             <p className="mb-1 text-xs text-muted">Invite {i + 1}</p>
             <p className="font-mono text-xs break-all text-muted">
-              {inv.joined ? "joined ✓" : short(inv.code, 14, 8)}
+              {inv.joined ? "joined ✓" : short(inviteLink(inv.code), 22, 10)}
             </p>
           </div>
           {inv.joined ? (
@@ -836,7 +877,7 @@ function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
               onClick={() => copy(inv.slot, inv.code)}
               className="shrink-0 rounded-full border border-white/15 px-3 py-1 text-xs transition hover:bg-white/10"
             >
-              {copied === inv.slot ? "✓ copied" : "Copy code"}
+              {copied === inv.slot ? "✓ copied" : "Copy link"}
             </button>
           )}
         </div>
