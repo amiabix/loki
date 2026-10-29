@@ -123,8 +123,13 @@ async fn profile_create(State(st): State<Shared>, Json(body): Json<Value>) -> Re
     let data = st.config.data.clone();
     let passphrase = Zeroizing::new(pass);
     let for_block = passphrase.clone();
-    let reply = blocking(move || crate::profile::create(&data, &for_block, &name)).await;
+    let mut reply = blocking(move || crate::profile::create(&data, &for_block, &name)).await;
     if reply.0 == StatusCode::OK {
+        let words = match recovery::establish_recovery(&st.config.data).await {
+            Ok(words) => words,
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        reply.1 .0["recovery_words"] = json!(words.as_ref().map(|words| words.split_whitespace().collect::<Vec<_>>()));
         // Creating a profile unlocks it (the prototype's behaviour).
         set_session(&st, passphrase).await;
     }
@@ -182,5 +187,80 @@ async fn status(
             ok(json!({ "phase": "home", "network": network, "profile": profile, "vaults": vaults }))
         }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::state::{AppState, Config};
+    use crate::signer::recovery::RecoveryKey;
+    use std::{collections::BTreeMap, fs, path::Path};
+
+    fn state(data: &Path) -> Shared {
+        std::sync::Arc::new(AppState::new(Config {
+            data: data.to_path_buf(), port: 3001, network: "regtest".into(),
+            lightwalletd: None, transport: "local".into(), secure_element: "software".into(),
+            operator_bundle: None, operator_key: None, enrollment_issuer: None,
+            development_http: false, token: "test".into(),
+            frostd_url: "http://127.0.0.1:2744".into(), peers: BTreeMap::new(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn profile_creation_returns_recovery_words_once_and_persists_only_public_keys() {
+        let data = std::env::temp_dir().join(format!("loki-profile-recovery-{}", uuid::Uuid::new_v4()));
+        let st = state(&data);
+        let body = json!({ "name": "Alice", "passphrase": "pass" });
+        let reply = profile_create(State(st.clone()), Json(body.clone())).await;
+        assert_eq!(reply.0, StatusCode::OK);
+        assert_eq!(reply.1 .0["name"], "Alice");
+        let words = reply.1 .0["recovery_words"].as_array().expect("new account needs recovery words");
+        assert_eq!(words.len(), 24);
+        let words = Zeroizing::new(words.iter().map(|w| w.as_str().unwrap()).collect::<Vec<_>>().join(" "));
+        let key = RecoveryKey::from_words(&words).unwrap();
+        let pubkeys = fs::read(data.join("recovery.pub")).unwrap();
+        assert_eq!(pubkeys.len(), 64);
+        assert_eq!(recovery::read_encryption_pubkey(&data), Some(key.public_bytes()));
+        assert_eq!(recovery::read_authz_pubkey(&data), Some(key.signing_public()));
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 2);
+        assert!(crate::profile::open(&data, "pass").unwrap().get("recovery_words").is_none());
+        assert!(st.session.read().await.is_some());
+        assert_eq!(recovery::setup(State(st.clone())).await.0, StatusCode::CONFLICT);
+        let reply = recovery::status(State(st.clone()), axum::extract::Query(BTreeMap::new())).await;
+        assert_eq!(reply.1 .0["recovery_identity"], true);
+        assert_eq!(reply.1 .0["recovery_backup"], false);
+        assert_eq!(profile_create(State(st.clone()), Json(body)).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(lock(State(st.clone())).await.0, StatusCode::OK);
+        let reply = unlock(State(st), Json(json!({ "passphrase": "pass" }))).await;
+        assert_eq!(reply.0, StatusCode::OK);
+        assert!(reply.1 .0["profile"].get("recovery_words").is_none());
+        assert_eq!(fs::read(data.join("recovery.pub")).unwrap(), pubkeys);
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn profile_creation_preserves_an_existing_recovery_identity() {
+        let data = std::env::temp_dir().join(format!("loki-existing-recovery-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&data).unwrap();
+        let st = state(&data);
+        assert_eq!(recovery::setup(State(st.clone())).await.0, StatusCode::UNAUTHORIZED);
+        set_session(&st, Zeroizing::new("pass".into())).await;
+        let reply = recovery::setup(State(st.clone())).await;
+        assert_eq!(reply.0, StatusCode::OK);
+        let words = reply.1 .0["words"].as_str().unwrap();
+        assert_eq!(words.split_whitespace().count(), 24);
+        let key = RecoveryKey::from_words(words).unwrap();
+        let pubkeys = fs::read(data.join("recovery.pub")).unwrap();
+        assert_eq!(recovery::read_encryption_pubkey(&data), Some(key.public_bytes()));
+        assert_eq!(recovery::read_authz_pubkey(&data), Some(key.signing_public()));
+        assert_eq!(lock(State(st.clone())).await.0, StatusCode::OK);
+
+        let reply = profile_create(State(st.clone()), Json(json!({ "name": "Alice", "passphrase": "pass" }))).await;
+        assert_eq!(reply.0, StatusCode::OK);
+        assert_eq!(reply.1 .0.get("recovery_words"), Some(&Value::Null));
+        assert_eq!(fs::read(data.join("recovery.pub")).unwrap(), pubkeys);
+        assert_eq!(recovery::setup(State(st)).await.0, StatusCode::CONFLICT);
+        fs::remove_dir_all(data).unwrap();
     }
 }

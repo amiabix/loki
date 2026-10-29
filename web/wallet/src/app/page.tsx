@@ -375,6 +375,7 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [bio, setBio] = useState(false);
   const [enableBio, setEnableBio] = useState(true);
   const [usePass, setUsePass] = useState(false);
+  const [recoveryWords, setRecoveryWords] = useState<string[] | null>(null);
 
   useEffect(() => {
     setBio(passkey.supported());
@@ -401,9 +402,17 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
     setMe(null); setUsePass(false); setPassphrase(""); setName("");
   };
 
-  const done = (fn: () => Promise<unknown>) => async () => {
+  const done = (fn: () => Promise<string[] | null | undefined | void>) => async () => {
     setBusy(true); setErr(null);
-    try { await fn(); onLoggedIn(); }
+    try {
+      const words = await fn();
+      if (words?.length) {
+        setRecoveryWords(words);
+        setPassphrase("");
+      } else {
+        onLoggedIn();
+      }
+    }
     catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
   };
@@ -411,9 +420,11 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const ready = member !== null && !!passphrase && (!claiming || !!name.trim());
   const submit = done(async () => {
     if (member === null) throw new Error("no signer is free right now — try again shortly");
+    let words: string[] | null | undefined;
     if (claiming) {
       try {
-        await signup(member, name, passphrase);
+        const res = await signup(member, name, passphrase);
+        words = res.recovery_words;
       } catch (e) {
         listSlots().then(setSlots).catch(() => {}); // someone took it — advance to the next free one
         throw e;
@@ -425,11 +436,35 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
     if (bio && enableBio && !hasKey) {
       await passkey.enable(member, passphrase, claiming ? name : me?.name).catch(() => {});
     }
+    return words;
   });
   const bioSignIn = done(async () => {
     if (member === null) throw new Error("signer unavailable");
     await login(member, await passkey.unlock(member));
   });
+
+  if (recoveryWords) {
+    return (
+      <FullScreen>
+        <div className="panel max-h-[calc(100dvh-3rem)] w-full max-w-lg overflow-y-auto px-6 py-8 text-center">
+          <h1 className="text-2xl font-semibold">Save your recovery phrase</h1>
+          <p className="mt-3 text-sm text-muted">
+            Write these 24 words down in order and keep them somewhere private. They restore
+            your account on a new device. They are shown only once — save them before leaving
+            this screen and never share them with anyone.
+          </p>
+          <div className="my-6 grid grid-cols-2 gap-x-3 gap-y-2 rounded-xl border border-white/10 bg-black/30 p-3 text-left font-mono text-xs sm:grid-cols-3">
+            {recoveryWords.map((word, i) => (
+              <span key={i}><span className="text-muted">{i + 1}.</span> {word}</span>
+            ))}
+          </div>
+          <Btn onClick={() => { setRecoveryWords(null); onLoggedIn(); }}>
+            I&apos;ve written them down
+          </Btn>
+        </div>
+      </FullScreen>
+    );
+  }
 
   return (
     <FullScreen>

@@ -43,6 +43,7 @@ export async function POST(req: Request) {
     return Response.json({ error: "signer unreachable" }, { status: 502 });
   }
   if (!res.ok) return bad("that signer is already taken");
+  const data = await res.json();
 
   const sid = createSession(id);
   const https =
@@ -51,8 +52,8 @@ export async function POST(req: Request) {
     .filter(Boolean)
     .join("; ");
 
-  return new Response(JSON.stringify({ ok: true }), {
+  return new Response(JSON.stringify({ ok: true, recovery_words: data.recovery_words ?? null }), {
     status: 200,
-    headers: { "Content-Type": "application/json", "Set-Cookie": cookie },
+    headers: { "Content-Type": "application/json", "Set-Cookie": cookie, "Cache-Control": "no-store" },
   });
 }

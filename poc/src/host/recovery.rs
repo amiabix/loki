@@ -9,6 +9,7 @@
 //! public key the signer seals to, and hands the stored blob back for a restore.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use axum::{
@@ -18,6 +19,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use zeroize::Zeroizing;
 
 use super::routes::{err, ok, Reply};
 use super::state::Shared;
@@ -45,6 +47,30 @@ pub(super) fn backup_file(signer_dir: &Path) -> PathBuf {
     signer_dir.join("recovery.backup")
 }
 
+/// Establish the recovery identity once. Only public keys are persisted; existing identities
+/// are left untouched and their words can never be reshown.
+pub async fn establish_recovery(data: &Path) -> Result<Option<Zeroizing<String>>, String> {
+    let path = pubkey_file(data);
+    if path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let (words, key) = RecoveryKey::generate()?;
+    let mut pubkeys = Vec::with_capacity(64);
+    pubkeys.extend_from_slice(&key.public_bytes());
+    pubkeys.extend_from_slice(&key.signing_public());
+    // Never replace an identity created by a concurrent request.
+    let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Err(e) = file.write_all(&pubkeys) {
+        let _ = fs::remove_file(&path);
+        return Err(e.to_string());
+    }
+    Ok(Some(words))
+}
+
 /// POST /api/recovery-setup — establish the recovery identity once and return the 24 words for
 /// the member to write down. Persists only the public keys; refuses if one already exists (the
 /// words can never be reshown). Requires an unlocked session (a deliberate member action).
@@ -56,22 +82,13 @@ pub(super) async fn setup(State(st): State<Shared>) -> Reply {
             None => return err(StatusCode::UNAUTHORIZED, "unlock before setting up recovery"),
         }
     };
-    if pubkey_file(&data).exists() {
-        return err(StatusCode::CONFLICT, "a recovery identity is already established");
-    }
-    let (words, key) = match RecoveryKey::generate() {
-        Ok(pair) => pair,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    let mut pubkeys = Vec::with_capacity(64);
-    pubkeys.extend_from_slice(&key.public_bytes());
-    pubkeys.extend_from_slice(&key.signing_public());
-    if let Err(e) = fs::write(pubkey_file(&data), &pubkeys) {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
     // Returned once, never stored. The member writes these down; they are the only way to open
     // recovery backups and to authorize a replacement device.
-    ok(json!({ "words": words.as_str() }))
+    match establish_recovery(&data).await {
+        Ok(Some(words)) => ok(json!({ "words": words.as_str() })),
+        Ok(None) => err(StatusCode::CONFLICT, "a recovery identity is already established"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 /// GET /api/recovery-status — whether a recovery identity exists and whether this vault has a

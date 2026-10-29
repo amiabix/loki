@@ -34,7 +34,7 @@ export async function listSlots(): Promise<Slot[]> {
   return ((await res.json()).slots ?? []) as Slot[];
 }
 
-async function post(path: string, body: unknown, fallback: string): Promise<void> {
+async function post(path: string, body: unknown, fallback: string): Promise<Response> {
   const res = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -44,16 +44,18 @@ async function post(path: string, body: unknown, fallback: string): Promise<void
     const data = await res.json().catch(() => ({}));
     throw new Error(data.error ?? fallback);
   }
+  return res;
 }
 
 /** Claim an open slot by creating a profile with your name. Passphrase leaves the page only here. */
-export function signup(member: number, name: string, passphrase: string): Promise<void> {
-  return post("/api/signup", { member, name, passphrase }, "could not create signer");
+export async function signup(member: number, name: string, passphrase: string): Promise<{ recovery_words?: string[] | null }> {
+  const res = await post("/api/signup", { member, name, passphrase }, "could not create signer");
+  return res.json();
 }
 
 /** Sign back in to an already-claimed slot. Passphrase leaves the page only in this POST body. */
-export function login(member: number, passphrase: string): Promise<void> {
-  return post("/api/login", { member, passphrase }, "invalid login");
+export async function login(member: number, passphrase: string): Promise<void> {
+  await post("/api/login", { member, passphrase }, "invalid login");
 }
 
 export async function logout(): Promise<void> {
@@ -61,8 +63,8 @@ export async function logout(): Promise<void> {
 }
 
 /** Send regtest test funds to a vault address (faucet + mine), server-side on the deploy host. */
-export function fund(address: string): Promise<void> {
-  return post("/api/fund", { address }, "could not request funds");
+export async function fund(address: string): Promise<void> {
+  await post("/api/fund", { address }, "could not request funds");
 }
 
 export type RecoveryStatus = { recovery_identity: boolean; recovery_backup: boolean };
