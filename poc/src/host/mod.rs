@@ -7,6 +7,7 @@ mod ceremony;
 mod device;
 mod payment;
 mod recovery;
+mod repair;
 mod routes;
 mod state;
 
