@@ -801,8 +801,8 @@ pub(super) async fn status(st: Shared, vault: String) -> Reply {
 /// leaving `dkg_started` but no runner). This RESUMES — `run_background` re-opens the persisted
 /// signer and `redeliver_dkg` replays the saved relay-log wires, continuing from where it
 /// stopped; it never regenerates shares, so it is NOT the re-agree restart the ceremony safety
-/// forbids. The slot is claimed atomically under `active_dkgs` so concurrent resumes can't spawn
-/// twice. Without this, one network blip mid-DKG means recreate-the-vault-and-re-invite.
+/// forbids. `run_background` claims the slot under the ceremony lock so concurrent resumes
+/// can't double-drive. Without this, one network blip mid-DKG means recreate-and-re-invite.
 pub(super) async fn resume(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     let Some(vault) = body["vault"].as_str() else {
         return err(StatusCode::BAD_REQUEST, "missing vault");
@@ -815,16 +815,15 @@ pub(super) async fn resume(State(st): State<Shared>, Json(body): Json<Value>) ->
     let reply = blocking({
         let (d, p, v, st2) = (data.clone(), pass.clone(), vault.clone(), st.clone());
         move || {
+            let _guard = st2.ceremony.lock().map_err(|e| e.to_string())?;
             let c = load(&d, &p, &v)?;
             if !c.dkg_started {
                 return Err("no interrupted DKG to resume".into());
             }
-            // Claim the runner slot atomically: only resume if nothing is driving it now.
-            let mut active = st2.active_dkgs.lock().map_err(|e| e.to_string())?;
+            let active = st2.active_dkgs.lock().map_err(|e| e.to_string())?;
             if active.contains(&v) {
                 return Ok(json!({ "resumed": false, "reason": "already running" }));
             }
-            active.insert(v.clone());
             Ok(json!({ "resumed": true }))
         }
     })
@@ -839,12 +838,7 @@ pub(super) async fn resume(State(st): State<Shared>, Json(body): Json<Value>) ->
 
 fn spawn_dkg(st: Shared, vault: String, data: std::path::PathBuf, pass: Zeroizing<String>) {
     tokio::spawn(async move {
-        let running = st.clone();
-        let finished_vault = vault.clone();
         let result = blocking(move || run_background(st, &data, &pass, &vault)).await;
-        if let Ok(mut active) = running.active_dkgs.lock() {
-            active.remove(&finished_vault);
-        }
         if result.0 != StatusCode::OK {
             eprintln!("ceremony DKG: {}", result.1 .0);
         }
@@ -1003,22 +997,44 @@ pub(super) async fn address(
     .await
 }
 
+// Only the task that claimed the runner may release it, including on errors or unwind.
+struct DkgRunner {
+    st: Shared,
+    vault: String,
+}
+
+impl Drop for DkgRunner {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.st.active_dkgs.lock() {
+            active.remove(&self.vault);
+        }
+    }
+}
+
+fn claim_dkg(st: &Shared, data: &Path, pass: &str, vault_id: &str)
+    -> Result<Option<(Ceremony, DkgRunner)>, String>
+{
+    let _guard = st.ceremony.lock().map_err(|e| e.to_string())?;
+    let mut c = load(data, pass, vault_id)?;
+    let mut active = st.active_dkgs.lock().map_err(|e| e.to_string())?;
+    // dkg_started is persisted across restarts; only active_dkgs tracks a live runner.
+    if dir(data, vault_id)?.exists("vault.sealed") || active.contains(vault_id) {
+        return Ok(None);
+    }
+    if (c.my_slot == 1 && c.agreed.len() != usize::from(c.members))
+        || (c.my_slot != 1 && !c.agreed.contains(&c.my_slot))
+    {
+        return Ok(None);
+    }
+    c.dkg_started = true;
+    save(data, pass, &c)?;
+    active.insert(vault_id.to_owned());
+    Ok(Some((c, DkgRunner { st: st.clone(), vault: vault_id.to_owned() })))
+}
+
 fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result<Value, String> {
-    let mut c = {
-        let _guard = st.ceremony.lock().map_err(|e| e.to_string())?;
-        let mut c = load(data, pass, vault_id)?;
-        if c.dkg_started || dir(data, vault_id)?.exists("vault.sealed") {
-            return Ok(json!({"ok":true}));
-        }
-        if (c.my_slot == 1 && c.agreed.len() != usize::from(c.members))
-            || (c.my_slot != 1 && !c.agreed.contains(&c.my_slot))
-        {
-            return Ok(json!({"ok":true}));
-        }
-        c.dkg_started = true;
-        save(data, pass, &c)?;
-        st.active_dkgs.lock().map_err(|e| e.to_string())?.insert(vault_id.to_owned());
-        c
+    let Some((mut c, _runner)) = claim_dkg(&st, data, pass, vault_id)? else {
+        return Ok(json!({"ok":true}));
     };
     let outcome: Result<Value, String> = (|| {
         let me = identity(data, pass, c.my_slot)?;
@@ -1209,6 +1225,110 @@ fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result
 mod tests {
     use super::*;
     use crate::host::state::{AppState, Config, Session};
+
+    fn dkg_fixture(dkg_started: bool) -> (Shared, Ceremony) {
+        let data = std::env::temp_dir().join(format!("loki-dkg-runner-{}", Uuid::new_v4()));
+        let c = Ceremony {
+            vault: hex::encode([8u8; 32]), name: "test".into(), members: 3, threshold: 2,
+            my_slot: 1, creator_base_url: String::new(), frostd_url: String::new(),
+            slots: BTreeMap::new(), fingerprint: None, agreed: (1..=3).collect(),
+            session_id: None, coordinator_peer: None, vs_session_id: None,
+            dkg_started, error: None,
+        };
+        save(&data, "pass", &c).unwrap();
+        let st = std::sync::Arc::new(AppState::new(Config {
+            data, port: 3001, network: "regtest".into(),
+            lightwalletd: None, transport: "local".into(), secure_element: "software".into(),
+            operator_bundle: None, operator_key: None, enrollment_issuer: None,
+            development_http: false, token: "test".into(), frostd_url: String::new(),
+            peers: BTreeMap::new(),
+        }));
+        (st, c)
+    }
+
+    #[tokio::test]
+    async fn dkg_runner_resumes_interrupted_ceremony_without_double_driving() {
+        let (st, c) = dkg_fixture(true);
+        let data = &st.config.data;
+        assert!(!dir(data, &c.vault).unwrap().exists("vault.sealed"));
+        assert!(st.active_dkgs.lock().unwrap().is_empty());
+        let (claimed, runner) = claim_dkg(&st, data, "pass", &c.vault).unwrap()
+            .expect("an interrupted DKG must acquire a runner");
+        assert!(claimed.dkg_started);
+        assert!(load(data, "pass", &c.vault).unwrap().dkg_started);
+        assert!(st.active_dkgs.lock().unwrap().contains(&c.vault));
+        assert!(claim_dkg(&st, data, "pass", &c.vault).unwrap().is_none());
+        *st.session.write().await = Some(Session {
+            passphrase: Zeroizing::new("pass".into()), data: data.clone(),
+        });
+        let reply = resume(State(st.clone()), Json(json!({"vault":c.vault}))).await;
+        assert_eq!(reply.0, StatusCode::OK);
+        assert_eq!(reply.1 .0, json!({"resumed":false,"reason":"already running"}));
+        assert!(st.active_dkgs.lock().unwrap().contains(&c.vault));
+        drop(runner);
+        assert!(st.active_dkgs.lock().unwrap().is_empty());
+        assert!(claim_dkg(&st, data, "pass", &c.vault).unwrap().is_some());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn dkg_runner_claim_is_exclusive_for_concurrent_fresh_starts() {
+        let (st, c) = dkg_fixture(false);
+        let data = &st.config.data;
+        let barrier = std::sync::Barrier::new(2);
+        let claims = std::thread::scope(|scope| {
+            let start = || {
+                barrier.wait();
+                claim_dkg(&st, data, "pass", &c.vault).unwrap()
+            };
+            let first = scope.spawn(start);
+            let second = scope.spawn(start);
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(claims.iter().filter(|claim| claim.is_some()).count(), 1);
+        assert!(load(data, "pass", &c.vault).unwrap().dkg_started);
+        assert!(st.active_dkgs.lock().unwrap().contains(&c.vault));
+        // A skipped background task must not release the live runner's claim.
+        assert!(run_background(st.clone(), data, "pass", &c.vault).is_ok());
+        assert!(st.active_dkgs.lock().unwrap().contains(&c.vault));
+        drop(claims);
+        assert!(st.active_dkgs.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn dkg_runner_requires_agreement_and_an_unsealed_vault() {
+        let (st, mut c) = dkg_fixture(false);
+        let data = &st.config.data;
+        c.agreed.clear();
+        for slot in [1, 2] {
+            c.my_slot = slot;
+            save(data, "pass", &c).unwrap();
+            assert!(claim_dkg(&st, data, "pass", &c.vault).unwrap().is_none());
+            assert!(!load(data, "pass", &c.vault).unwrap().dkg_started);
+            assert!(st.active_dkgs.lock().unwrap().is_empty());
+        }
+        c.agreed = (1..=3).collect();
+        save(data, "pass", &c).unwrap();
+        dir(data, &c.vault).unwrap().write_sealed("vault.sealed", b"sealed", "pass").unwrap();
+        assert!(claim_dkg(&st, data, "pass", &c.vault).unwrap().is_none());
+        assert!(!load(data, "pass", &c.vault).unwrap().dkg_started);
+        assert!(st.active_dkgs.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn dkg_runner_releases_claim_on_failure() {
+        let (st, c) = dkg_fixture(false);
+        let data = &st.config.data;
+        // The empty roster fails before any relay connection is attempted.
+        assert!(run_background(st.clone(), data, "pass", &c.vault).is_err());
+        assert!(st.active_dkgs.lock().unwrap().is_empty());
+        let saved = load(data, "pass", &c.vault).unwrap();
+        assert!(saved.dkg_started);
+        assert!(saved.error.is_some());
+        std::fs::remove_dir_all(data).unwrap();
+    }
 
     #[test]
     fn recovery_restore_rebuilds_the_sealed_vault_from_the_words() {
