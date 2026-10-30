@@ -364,6 +364,16 @@ fn roster_of(c: &Ceremony) -> Result<FrostRoster, String> {
     ))
 }
 
+/// The authenticated original roster used to authorize a hosted repair.
+pub(super) fn repair_roster(data: &Path, pass: &str, vault: &str) -> Result<FrostRoster, String> {
+    let c = load(data, pass, vault)?;
+    let roster = roster_of(&c)?;
+    if c.fingerprint.as_deref() != Some(hex::encode(roster.fingerprint()).as_str()) {
+        return Err("stored roster fingerprint mismatch".into());
+    }
+    Ok(roster)
+}
+
 fn invitations(c: &Ceremony) -> Result<Vec<Value>, String> {
     (2..=c.members)
         .map(|slot| {

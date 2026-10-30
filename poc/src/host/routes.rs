@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::{
-    ceremony, device, payment, recovery,
+    ceremony, device, payment, recovery, repair,
     state::{Session, Shared},
 };
 
@@ -63,6 +63,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/payments", get(payment::payments))
         .route("/api/pending", get(payment::pending))
         .route("/api/proposed", get(payment::proposed))
+        .route("/api/repair-begin", post(repair::repair_begin))
+        .route("/api/repair-contribute", post(repair::repair_contribute))
         .route("/api/recovery-setup", post(recovery::setup))
         .route("/api/recovery-status", get(recovery::status))
         .route("/api/recovery-backup", get(recovery::fetch))
