@@ -157,6 +157,12 @@ export default function App() {
           LOKI
         </button>
         <div className="flex items-center gap-3">
+          {profile?.name && (
+            <span className="flex items-center gap-1.5 text-xs text-muted" title="Signed in">
+              <span className="h-1.5 w-1.5 rounded-full bg-mint" />
+              <span className="text-white/90">{profile.name}</span>
+            </span>
+          )}
           <span className="rounded-full border border-amber/40 bg-amber/10 px-2.5 py-0.5 text-[11px] font-medium uppercase tracking-wider text-amber">
             {network} — not real funds
           </span>
