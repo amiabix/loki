@@ -7,8 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 POC="$(cd .. && pwd)"
 
-echo "== 1. Rust signer static lib (+ Enclave backend) =="
-( cd "$POC" && cargo build --features apple-enclave )
+echo "== 1. Rust signer static lib (+ Enclave backend + live member-app serve) =="
+( cd "$POC" && cargo build --features apple-enclave,relay-communication )
 
 echo "== 2. stage libs =="
 mkdir -p libs

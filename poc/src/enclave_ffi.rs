@@ -111,3 +111,28 @@ pub extern "C" fn loki_signer_enclave_dkg_member_selftest() -> i32 {
         }
     }
 }
+
+/// Run the LIVE member-app signer (the axum coordinator + frostd DKG/payment loop) inside the
+/// provisioned app, with the member's FROST share held in the Secure Enclave. This is the real
+/// native signer: `LokiSigner serve --data <dir> --port <n> --frostd-url <url> --advertise-url
+/// <url> --peer <slot=url>...`. Reads the member args from this process's own argv (skipping the
+/// binary name and the `serve` verb), forces the Apple Enclave backend, and serves. Blocks.
+#[cfg(feature = "relay-communication")]
+#[no_mangle]
+pub extern "C" fn loki_member_app_serve() -> i32 {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let mut config = match crate::host::config_from_args(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("serve config: {e}");
+            return 2;
+        }
+    };
+    // The whole point of the native signer: the share lives in the Secure Enclave.
+    config.secure_element = "apple".into();
+    if let Err(e) = config.validate_secure_element().and_then(|_| crate::host::run(config)) {
+        eprintln!("serve: {e}");
+        return 1;
+    }
+    0
+}

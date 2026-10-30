@@ -23,6 +23,16 @@ func loki_signer_enclave_payment_selftest() -> Int32
 @_silgen_name("loki_signer_enclave_dkg_member_selftest")
 func loki_signer_enclave_dkg_member_selftest() -> Int32
 
+// `serve` mode: run the LIVE member-app signer with the member's FROST share held in the Secure
+// Enclave, joining a vault over frostd. Args after `serve` are the member flags (--data, --port,
+// --frostd-url, --advertise-url, --peer, ...). Blocks until the process is stopped.
+@_silgen_name("loki_member_app_serve")
+func loki_member_app_serve() -> Int32
+
+if mode == "serve" {
+    exit(loki_member_app_serve())
+}
+
 if mode == "rust" {
     let rc = loki_signer_enclave_selftest()
     if rc == 0 {

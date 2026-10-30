@@ -13,6 +13,57 @@ mod state;
 
 pub use state::Config;
 
+/// Parse member-app CLI args into a `Config`. Shared by the `loki_member_app` bin and the native
+/// signer app's FFI `serve` entry point, so both build the member identically.
+pub fn config_from_args(args: &[String]) -> Result<Config, String> {
+    use base64::Engine;
+    use rand_core::{OsRng, RngCore};
+    use std::{collections::BTreeMap, path::PathBuf};
+    let value = |name: &str| -> Option<String> {
+        args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+    };
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let data = value("--data").map(PathBuf::from).ok_or("--data <dir> is required")?;
+    let port = value("--port").and_then(|p| p.parse::<u16>().ok()).ok_or("--port <n> is required")?;
+    let bind = if flag("--bind") {
+        value("--bind").and_then(|a| a.parse::<std::net::IpAddr>().ok()).ok_or("--bind requires an IP address")?
+    } else {
+        std::net::Ipv4Addr::LOCALHOST.into()
+    };
+    if flag("--secure-element") && value("--secure-element").is_none() {
+        return Err("--secure-element requires <software|apple>".into());
+    }
+    let mut token = [0u8; 32];
+    OsRng.fill_bytes(&mut token);
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
+    let mut peers = BTreeMap::new();
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--peer" {
+            let (slot, url) = args.get(index + 1).and_then(|s| s.split_once('=')).ok_or("--peer requires <slot=baseurl>")?;
+            let slot = slot.parse::<u16>().map_err(|_| format!("invalid peer slot: {slot}"))?;
+            if slot == 0 || !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(format!("invalid peer: {slot}={url}"));
+            }
+            peers.insert(slot, url.trim_end_matches('/').to_owned());
+        }
+    }
+    Ok(Config {
+        data, port, bind,
+        advertise_url: value("--advertise-url"),
+        network: value("--network").unwrap_or_else(|| "regtest".into()),
+        lightwalletd: value("--lightwalletd-url"),
+        transport: value("--transport").unwrap_or_else(|| "local".into()),
+        secure_element: value("--secure-element").unwrap_or_else(|| "software".into()),
+        operator_bundle: value("--operator-bundle").map(PathBuf::from),
+        operator_key: value("--operator-key"),
+        enrollment_issuer: value("--enrollment-issuer").map(PathBuf::from),
+        development_http: flag("--development-http"),
+        token,
+        frostd_url: value("--frostd-url").unwrap_or_else(|| "http://127.0.0.1:2744".into()),
+        peers,
+    })
+}
+
 /// Build the axum app and serve on the configured bind IP and port. Blocks.
 pub fn run(config: Config) -> Result<(), String> {
     // rustls has no default provider; install one before any relay/lightwalletd TLS.
