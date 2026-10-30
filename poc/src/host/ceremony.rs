@@ -777,12 +777,16 @@ pub(super) async fn status(st: Shared, vault: String) -> Reply {
     blocking(move || {
         let _guard = st.ceremony.lock().map_err(|e| e.to_string())?;
         let mut c = load(&data, &pass, &vault)?;
-        if c.my_slot != 1 && c.fingerprint.is_none() {
+        // Keep a joiner's view fresh through the agreement phase: re-fetch the creator's roster
+        // and agreed set on every poll until the vault seals or the DKG starts, so Compare-roster
+        // shows every member's confirmation as they arrive — not just this one. (Fails gracefully
+        // until the creator's roster is ready; stops once agreement is over.)
+        let active = dir(&data, &vault)?.exists("vault.sealed");
+        if c.my_slot != 1 && !active && !c.dkg_started {
             if refresh_roster(&mut c).is_ok() {
                 save(&data, &pass, &c)?;
             }
         }
-        let active = dir(&data, &vault)?.exists("vault.sealed");
         let running_here = st.active_dkgs.lock().map_err(|e| e.to_string())?.contains(&vault);
         let phase = if active {
             "active"
