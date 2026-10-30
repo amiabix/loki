@@ -566,7 +566,11 @@ impl VaultWallet {
             self.network.network_type(),
         ))
         .map_err(|e| format!("recipient: {e}"))?;
-        let confirmations = ConfirmationsPolicy::default();
+        // ZIP-315 default is 3 (trusted) / 10 (untrusted) confirmations before a received note is
+        // spendable — ~12 min on testnet, which is painful for a disposable-funds demo with no
+        // real reorg risk. Use the minimum (1 confirmation) so funds are spendable as soon as the
+        // funding block syncs. (Revisit if this ever targets mainnet.)
+        let confirmations = ConfirmationsPolicy::MIN;
         let proposal = match amount {
             Some(amount) => {
                 let payment = Payment::new(recipient, Some(amount), Some(memo), None, None, vec![])

@@ -727,7 +727,21 @@ pub(super) async fn draft(State(st): State<Shared>, Json(body): Json<Value>) -> 
         let expiry = tip.checked_add(match v.network { VaultNetwork::Regtest => 8_064, VaultNetwork::Testnet => 24_192 }).ok_or("expiry overflow")?.div_ceil(1_152).checked_mul(1_152).ok_or("expiry overflow")?;
         // The wallet's own coin selection picks exactly the notes that cover amount + fee (one
         // or several). Spend that whole set — one signing lane per note downstream.
-        let funding = w.propose(address, Some(amount), memo_bytes.clone())?;
+        let funding = match w.propose(address, Some(amount), memo_bytes.clone()) {
+            Ok(f) => f,
+            // Distinguish "not synced/confirmed yet" from "genuinely no funds": the overview may
+            // already show a balance that this draft can't spend until its block is synced.
+            Err(e) if e.contains("Insufficient balance") => {
+                let total = w.ironwood_balance_zat().unwrap_or(0);
+                let taz = total as f64 / 100_000_000.0;
+                return Err(if total >= amount_zat {
+                    format!("funds are still syncing — {taz} TAZ detected but not spendable yet; try again in a moment")
+                } else {
+                    format!("not enough funds — this vault holds {taz} TAZ; fund its address and let it sync")
+                });
+            }
+            Err(e) => return Err(e),
+        };
         let notes = funding.notes.clone();
         if notes.is_empty() { return Err("wallet proposed no Ironwood notes".into()); }
         let inputs = CandidateInputs { vault_fvk: &v.fvk, notes: notes.clone(), recipient: address, amount, memo: memo_bytes, change: Zatoshis::ZERO, target_height: tip, expiry_height: expiry };
