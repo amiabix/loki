@@ -1277,6 +1277,7 @@ mod tests {
     #[test]
     fn payment_runner_claim_is_exclusive_and_released_on_drop() {
         let st = std::sync::Arc::new(super::super::state::AppState::new(super::super::state::Config {
+            bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: PathBuf::new(), port: 3701, network: "regtest".into(), lightwalletd: None,
             transport: "local".into(), secure_element: "software".into(), operator_bundle: None,
             operator_key: None, enrollment_issuer: None, development_http: false,

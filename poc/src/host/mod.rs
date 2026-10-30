@@ -13,7 +13,7 @@ mod state;
 
 pub use state::Config;
 
-/// Build the axum app and serve on 127.0.0.1:<port> until the process is killed. Blocks.
+/// Build the axum app and serve on the configured bind IP and port. Blocks.
 pub fn run(config: Config) -> Result<(), String> {
     // rustls has no default provider; install one before any relay/lightwalletd TLS.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -25,8 +25,8 @@ pub fn run(config: Config) -> Result<(), String> {
 
     runtime.block_on(async move {
         let state: state::Shared = std::sync::Arc::new(state::AppState::new(config));
-        let addr = format!("127.0.0.1:{}", state.config.port);
-        let listener = tokio::net::TcpListener::bind(&addr)
+        let addr = std::net::SocketAddr::new(state.config.bind, state.config.port);
+        let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| format!("bind {addr}: {e}"))?;
         // The web proxy injects X-Loki-Token; this line is what the launcher parses.

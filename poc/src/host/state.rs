@@ -10,6 +10,8 @@ use crate::signer::secure_element::{SecureElement, SoftwareSecureElement, Wrappe
 pub struct Config {
     pub data: PathBuf,
     pub port: u16,
+    pub bind: std::net::IpAddr,
+    pub advertise_url: Option<String>,
     pub network: String,
     pub lightwalletd: Option<String>,
     pub transport: String,
@@ -134,6 +136,7 @@ mod tests {
 
     fn config(secure_element: &str) -> Config {
         Config {
+            bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: PathBuf::new(), port: 3001, network: "regtest".into(),
             lightwalletd: None, transport: "local".into(), secure_element: secure_element.into(),
             operator_bundle: None, operator_key: None, enrollment_issuer: None,

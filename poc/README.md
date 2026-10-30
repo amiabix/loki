@@ -83,6 +83,23 @@ spend before real custody use.
 | **Structured review** | the relay-enabled CLI can return a verified payment summary and exact-package review token, then recheck that token before `approve-reviewed` signs. The token binds bytes; an app still has to show the summary and obtain the member's explicit consent |
 | **Recovery, key rotation, custody** | guided two-card relay-free regtest sweep added with offline scenario tests; live member journey, key rotation in the wallet, and custody readiness **not established** ([Step 4 status](../STEP4-STATUS.md)) |
 
+## Members on different machines
+
+`loki_member_app` listens on `127.0.0.1` by default. For peers on a private
+Tailscale network, set `--bind <this-machine-Tailscale-IP>` and
+`--advertise-url http://<this-machine-Tailscale-IP>:<port>` on each member.
+`--bind` accepts an IPv4 or IPv6 address; `--port` still selects the port.
+The advertised URL is embedded in invitations and must exactly match one of
+each joiner's `--peer <slot=baseurl>` entries (without a trailing slash).
+Without `--advertise-url`, invitations retain the `http://127.0.0.1:<port>` default.
+
+Use the same reachable peer URLs on all members and configure `--frostd-url`
+for the relay as reachable from each machine. The printed `Signer:` link uses
+the bind address; its fragment is the process token for `X-Loki-Token` API calls.
+Bind to the private interface for HTTP: tokens and profile passphrases rely on
+Tailscale's encrypted connection between machines. Each member keeps its own
+`--data` directory and sealed share locally; do not copy signer data to the server.
+
 ## Quick start
 
 Prerequisites: Rust, Python 3, Docker, and [THS](https://github.com/zcashlabs/thus-spoke-zakura).

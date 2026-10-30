@@ -3,6 +3,7 @@
 //!
 //!   loki_member_app --data <dir> --port <n> [--network testnet] [--lightwalletd-url <url>]
 //!       [--frostd-url <url>] [--peer <slot=baseurl>]...
+//!       [--bind <IP>] [--advertise-url <url>]
 //!       [--secure-element <software|apple>]
 //!       [--transport hosted --operator-bundle <cbor> --operator-key <hex>
 //!        --enrollment-issuer <path> --development-http]
@@ -30,6 +31,15 @@ fn main() {
     let Some(port) = value("--port").and_then(|p| p.parse::<u16>().ok()) else {
         eprintln!("--port <n> is required");
         std::process::exit(2);
+    };
+    let bind = if flag("--bind") {
+        let Some(bind) = value("--bind").and_then(|addr| addr.parse::<std::net::IpAddr>().ok()) else {
+            eprintln!("--bind requires an IP address");
+            std::process::exit(2);
+        };
+        bind
+    } else {
+        std::net::Ipv4Addr::LOCALHOST.into()
     };
     if flag("--secure-element") && value("--secure-element").is_none() {
         eprintln!("--secure-element requires <software|apple>");
@@ -61,6 +71,8 @@ fn main() {
     let config = Config {
         data,
         port,
+        bind,
+        advertise_url: value("--advertise-url"),
         network: value("--network").unwrap_or_else(|| "regtest".into()),
         lightwalletd: value("--lightwalletd-url"),
         transport: value("--transport").unwrap_or_else(|| "local".into()),

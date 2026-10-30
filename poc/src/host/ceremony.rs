@@ -492,7 +492,8 @@ pub(super) async fn create(State(st): State<Shared>, Json(body): Json<Value>) ->
             // The creator must advertise its OWN address so joiners reach the app that
             // holds this vault's ceremony — not a fixed peer. (peers[1] is always signer 1,
             // so the old lookup broke every vault created by any other signer.)
-            creator_base_url: format!("http://127.0.0.1:{}", st.config.port),
+            creator_base_url: st.config.advertise_url.clone()
+                .unwrap_or_else(|| format!("http://127.0.0.1:{}", st.config.port)),
             frostd_url: st.config.frostd_url.clone(),
             slots,
             fingerprint: None,
@@ -1324,6 +1325,7 @@ mod tests {
         };
         save(&data, "pass", &c).unwrap();
         let st = std::sync::Arc::new(AppState::new(Config {
+            bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data, port: 3001, network: "regtest".into(),
             lightwalletd: None, transport: "local".into(), secure_element: "software".into(),
             operator_bundle: None, operator_key: None, enrollment_issuer: None,
@@ -1331,6 +1333,34 @@ mod tests {
             peers: BTreeMap::new(),
         }));
         (st, c)
+    }
+
+    #[tokio::test]
+    async fn creator_invites_use_own_advertised_url_or_loopback_default() {
+        for advertised in [None, Some("http://100.109.83.103:7003")] {
+            let (mut st, _) = dkg_fixture(false);
+            let config = &mut std::sync::Arc::get_mut(&mut st).unwrap().config;
+            config.port = 7003;
+            config.advertise_url = advertised.map(str::to_owned);
+            config.peers.insert(1, "http://100.83.113.38:7001".into());
+            *st.session.write().await = Some(Session {
+                passphrase: Zeroizing::new("pass".into()), data: st.config.data.clone(),
+            });
+            let created = create(
+                State(st.clone()), Json(json!({"name":"test","members":3,"threshold":2})),
+            ).await;
+            assert_eq!(created.0, StatusCode::OK, "{}", created.1 .0);
+            let expected = advertised.unwrap_or("http://127.0.0.1:7003");
+            for item in created.1 .0["invites"].as_array().unwrap() {
+                let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(item["code"].as_str().unwrap()).unwrap();
+                let invite: Invite = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(invite.creator_base_url, expected);
+                let saved = load(&st.config.data, "pass", &invite.vault).unwrap();
+                assert_eq!(saved.creator_base_url, expected);
+            }
+            std::fs::remove_dir_all(&st.config.data).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1613,6 +1643,7 @@ mod tests {
         };
         save(&data, "pass", &ceremony).unwrap();
         let st = std::sync::Arc::new(AppState::new(Config {
+            bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: data.clone(), port: 3001, network: "regtest".into(),
             lightwalletd: None, transport: "local".into(), secure_element: "software".into(), operator_bundle: None,
             operator_key: None, enrollment_issuer: None, development_http: false,
@@ -1642,6 +1673,7 @@ mod tests {
         let mut peers = BTreeMap::new();
         peers.insert(1u16, "http://127.0.0.1:3601".to_string());
         let st = std::sync::Arc::new(AppState::new(Config {
+            bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: data.clone(),
             port: 3602,
             network: "regtest".into(),
@@ -1696,6 +1728,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("loki-ceremony-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&data).unwrap();
         let st = std::sync::Arc::new(AppState::new(Config {
+            bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: data.clone(),
             port: 3001,
             network: "regtest".into(),

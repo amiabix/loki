@@ -202,6 +202,7 @@ mod tests {
 
     fn state(data: &Path) -> Shared {
         std::sync::Arc::new(AppState::new(Config {
+            bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: data.to_path_buf(), port: 3001, network: "regtest".into(),
             lightwalletd: None, transport: "local".into(), secure_element: "software".into(),
             operator_bundle: None, operator_key: None, enrollment_issuer: None,
