@@ -13,6 +13,9 @@ export type VaultSummary = {
 export type StatusResponse = {
   phase: "new_profile" | "locked" | "home";
   network?: string;
+  // Where this signer keeps its keys: "apple" = the device's Secure Enclave, "software" = a
+  // passphrase-sealed file on this device.
+  secure_element?: "apple" | "software" | string;
   profile?: { name: string; id: string };
   vaults?: VaultSummary[];
 };

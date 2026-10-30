@@ -232,6 +232,7 @@ function ViewRouter({
         <Home
           profile={profile}
           vaults={status?.vaults ?? []}
+          secureElement={status?.secure_element}
           onNavigate={onNavigate}
           onRefresh={onStatusRefresh}
         />
@@ -255,6 +256,7 @@ function ViewRouter({
       return (
         <CeremonyView
           vault={view.vault}
+          secureElement={status?.secure_element}
           onDone={() => { onNavigate({ id: "home" }); onStatusRefresh(); }}
         />
       );
@@ -595,23 +597,43 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   );
 }
 
+// Where this signer keeps its keys. On a device running the Secure Enclave the share never leaves
+// the hardware; the hosted demo seals it with a passphrase instead.
+function SecureStorageBadge({ se }: { se?: string }) {
+  const enclave = se === "apple";
+  return (
+    <span
+      className="pill text-[11px] text-muted"
+      title={enclave
+        ? "Your share is sealed inside this device's Secure Enclave and never leaves the hardware."
+        : "Your share is sealed by your passphrase on this device."}
+    >
+      <span className={`dot ${enclave ? "bg-mint text-mint" : "bg-amber text-amber"}`} />
+      {enclave ? "🔒 Secure Enclave · Face ID" : "Passphrase-secured"}
+    </span>
+  );
+}
+
 // ─── home ─────────────────────────────────────────────────────────────────────
 
 function Home({
   profile,
   vaults,
+  secureElement,
   onNavigate,
   onRefresh,
 }: {
   profile: { name: string; id: string } | undefined;
   vaults: VaultSummary[];
+  secureElement?: string;
   onNavigate: (v: View) => void;
   onRefresh: () => void;
 }) {
   return (
     <div>
-      <div className="mb-6">
+      <div className="mb-6 flex items-center justify-between gap-3">
         <h2 className="text-2xl font-semibold">{profile?.name ?? "Wallet"}</h2>
+        <SecureStorageBadge se={secureElement} />
       </div>
 
       {vaults.length > 0 ? (
@@ -811,9 +833,11 @@ const PHASE_LABEL: Record<CeremonyStatus["phase"], string> = {
 
 function CeremonyView({
   vault,
+  secureElement,
   onDone,
 }: {
   vault: string;
+  secureElement?: string;
   onDone: () => void;
 }) {
   const { data: cs, error } = useCeremonyStatus(vault, true);
@@ -836,7 +860,13 @@ function CeremonyView({
       <div className="text-center on-shader">
         <div className="text-5xl mb-4">✓</div>
         <h2 className="text-2xl font-semibold text-mint mb-2">Vault ready</h2>
-        <p className="text-muted text-sm mb-8">The ceremony is complete and the vault is active.</p>
+        <p className="text-muted text-sm mb-4">The ceremony is complete and the vault is active.</p>
+        <p className="mb-6 text-sm text-foreground/90">
+          {secureElement === "apple"
+            ? "Your share for this vault is sealed in this device's Secure Enclave — Face ID unlocks it, and it never leaves the hardware."
+            : "Your share for this vault is sealed with your passphrase on this device."}
+        </p>
+        <div className="mb-8 flex justify-center"><SecureStorageBadge se={secureElement} /></div>
         <Btn onClick={onDone}>Go to vault →</Btn>
       </div>
     );
