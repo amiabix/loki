@@ -31,6 +31,7 @@ pub fn run(config: Config) -> Result<(), String> {
             .map_err(|e| format!("bind {addr}: {e}"))?;
         // The web proxy injects X-Loki-Token; this line is what the launcher parses.
         println!("Signer: http://{addr}/#{}", state.config.token);
+        ceremony::spawn_auto_resume(state.clone());
         axum::serve(listener, routes::router(state))
             .await
             .map_err(|e| format!("serve: {e}"))

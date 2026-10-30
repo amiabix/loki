@@ -797,6 +797,43 @@ pub(super) async fn status(st: Shared, vault: String) -> Reply {
     .await
 }
 
+async fn interrupted_dkgs(st: Shared) -> Result<Vec<String>, String> {
+    let (data, pass) = match unlocked(&st).await {
+        Ok(x) => x,
+        Err(_) => return Ok(Vec::new()),
+    };
+    tokio::task::spawn_blocking(move || {
+        let _guard = st.ceremony.lock().map_err(|e| e.to_string())?;
+        let active = st.active_dkgs.lock().map_err(|e| e.to_string())?;
+        let mut vaults = Vec::new();
+        for summary in vault_summaries(&data, &pass)? {
+            let Some(vault) = summary["vault"].as_str() else { continue };
+            if summary["active"] == true || active.contains(vault) {
+                continue;
+            }
+            if load(&data, &pass, vault).is_ok_and(|c| c.dkg_started) {
+                vaults.push(vault.to_owned());
+            }
+        }
+        Ok(vaults)
+    })
+    .await
+    .map_err(|e| format!("task join: {e}"))?
+}
+
+pub(super) fn spawn_auto_resume(st: Shared) {
+    tokio::spawn(async move {
+        loop {
+            if let Ok(vaults) = interrupted_dkgs(st.clone()).await {
+                for vault in vaults {
+                    let _ = resume(State(st.clone()), Json(json!({"vault":vault}))).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+}
+
 /// Re-drive an INTERRUPTED DKG (a transient frostd/network blip killed the background task,
 /// leaving `dkg_started` but no runner). This RESUMES — `run_background` re-opens the persisted
 /// signer and `redeliver_dkg` replays the saved relay-log wires, continuing from where it
@@ -1026,9 +1063,13 @@ fn claim_dkg(st: &Shared, data: &Path, pass: &str, vault_id: &str)
     {
         return Ok(None);
     }
+    let resuming = c.dkg_started;
     c.dkg_started = true;
     save(data, pass, &c)?;
     active.insert(vault_id.to_owned());
+    if resuming {
+        eprintln!("ceremony DKG: resuming {vault_id}");
+    }
     Ok(Some((c, DkgRunner { st: st.clone(), vault: vault_id.to_owned() })))
 }
 
@@ -1244,6 +1285,40 @@ mod tests {
             peers: BTreeMap::new(),
         }));
         (st, c)
+    }
+
+    #[tokio::test]
+    async fn auto_resume_scan_selects_only_interrupted_dkgs_when_unlocked() {
+        let (st, mut c) = dkg_fixture(true);
+        let data = &st.config.data;
+        let interrupted = c.vault.clone();
+        c.vault = hex::encode([9u8; 32]);
+        save(data, "pass", &c).unwrap();
+        dir(data, &c.vault).unwrap().write_sealed("vault.sealed", b"sealed", "pass").unwrap();
+        c.vault = hex::encode([10u8; 32]);
+        save(data, "pass", &c).unwrap();
+        let (_, running) = claim_dkg(&st, data, "pass", &c.vault).unwrap().unwrap();
+        c.vault = hex::encode([11u8; 32]);
+        c.dkg_started = false;
+        save(data, "pass", &c).unwrap();
+
+        assert!(interrupted_dkgs(st.clone()).await.unwrap().is_empty());
+        *st.session.write().await = Some(Session {
+            passphrase: Zeroizing::new("pass".into()), data: data.clone(),
+        });
+        assert_eq!(interrupted_dkgs(st.clone()).await.unwrap(), vec![interrupted.clone()]);
+        assert_eq!(st.active_dkgs.lock().unwrap().len(), 1);
+        assert!(!load(data, "pass", &c.vault).unwrap().dkg_started);
+
+        // A browser resume winning the claim makes the next scan skip this vault too.
+        let (_, resumed) = claim_dkg(&st, data, "pass", &interrupted).unwrap().unwrap();
+        assert!(interrupted_dkgs(st.clone()).await.unwrap().is_empty());
+        drop(resumed);
+        assert_eq!(interrupted_dkgs(st.clone()).await.unwrap(), vec![interrupted]);
+        *st.session.write().await = None;
+        assert!(interrupted_dkgs(st.clone()).await.unwrap().is_empty());
+        drop(running);
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[tokio::test]
