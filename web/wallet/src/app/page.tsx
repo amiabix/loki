@@ -449,14 +449,16 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
     if (member === null) throw new Error("no signer is free right now — try again shortly");
     let words: string[] | null | undefined;
     if (claiming) {
+      let claimed = member;
       try {
         const res = await signup(member, name, passphrase);
         words = res.recovery_words;
+        claimed = res.member ?? member; // the server may have assigned a different free slot
       } catch (e) {
-        listSlots().then(setSlots).catch(() => {}); // someone took it — advance to the next free one
+        listSlots().then(setSlots).catch(() => {}); // refresh availability and try again
         throw e;
       }
-      remember(member, name);
+      remember(claimed, name);
     } else {
       await login(member, passphrase);
     }

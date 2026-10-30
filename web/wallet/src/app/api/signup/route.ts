@@ -1,4 +1,4 @@
-import { memberById } from "@/lib/members";
+import { memberById, slots } from "@/lib/members";
 import { COOKIE, createSession } from "@/lib/session";
 
 /**
@@ -29,7 +29,13 @@ export async function POST(req: Request) {
   ) {
     return bad("enter a name and passphrase");
   }
-  const m = memberById(id);
+  // Pick the slot server-side. The browser's slot list can be stale (an earlier attempt, or
+  // another tester, already claimed the one it's offering), so honor the client's choice only if
+  // it is actually free — otherwise take the next free slot instead of failing.
+  const free = (await slots()).filter((s) => s.available).map((s) => s.id);
+  const chosen = free.includes(id) ? id : free[0];
+  if (chosen === undefined) return bad("all signers are in use right now — try again shortly");
+  const m = memberById(chosen);
   if (!m) return bad();
 
   let res: Response;
@@ -45,14 +51,14 @@ export async function POST(req: Request) {
   if (!res.ok) return bad("that signer is already taken");
   const data = await res.json();
 
-  const sid = createSession(id);
+  const sid = createSession(chosen);
   const https =
     req.headers.get("x-forwarded-proto") === "https" || new URL(req.url).protocol === "https:";
   const cookie = [`${COOKIE}=${sid}`, "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=28800", https ? "Secure" : ""]
     .filter(Boolean)
     .join("; ");
 
-  return new Response(JSON.stringify({ ok: true, recovery_words: data.recovery_words ?? null }), {
+  return new Response(JSON.stringify({ ok: true, member: chosen, recovery_words: data.recovery_words ?? null }), {
     status: 200,
     headers: { "Content-Type": "application/json", "Set-Cookie": cookie, "Cache-Control": "no-store" },
   });
