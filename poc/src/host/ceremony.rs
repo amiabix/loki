@@ -484,12 +484,10 @@ pub(super) async fn create(State(st): State<Shared>, Json(body): Json<Value>) ->
             members,
             threshold,
             my_slot: 1,
-            creator_base_url: st
-                .config
-                .peers
-                .get(&1)
-                .cloned()
-                .unwrap_or_else(|| format!("http://127.0.0.1:{}", st.config.port)),
+            // The creator must advertise its OWN address so joiners reach the app that
+            // holds this vault's ceremony — not a fixed peer. (peers[1] is always signer 1,
+            // so the old lookup broke every vault created by any other signer.)
+            creator_base_url: format!("http://127.0.0.1:{}", st.config.port),
             frostd_url: st.config.frostd_url.clone(),
             slots,
             fingerprint: None,
