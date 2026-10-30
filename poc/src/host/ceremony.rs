@@ -829,7 +829,9 @@ pub(super) fn spawn_auto_resume(st: Shared) {
                     let _ = resume(State(st.clone()), Json(json!({"vault":vault}))).await;
                 }
             }
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            // Short interval: a DKG's in-process coordination window is ~60s, so an interrupted
+            // member must rejoin quickly or the others give up. The scan is a cheap dir walk.
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
 }
