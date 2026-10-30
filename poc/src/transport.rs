@@ -1,5 +1,5 @@
-//! WS3 transport: move the PUBLIC protocol messages (DKG wires, signing commitments,
-//! signing packages, randomizer seeds, signature shares) between the coordinator and the
+//! WS3 transport: move DKG wires and recipient-encrypted payment messages
+//! (with public nonce commitments) between the coordinator and the
 //! signers over the audited ZF `frostd` relay (`docs/product/ws3-transport.md`).
 //!
 //! `frostd` is an honest-but-curious JSON-over-HTTP(S) relay: it queues opaque bytes
@@ -10,9 +10,9 @@
 //! What may be sent is a closed set, [`Outbound`]: a [`DkgWire`] (only the signer makes
 //! one; round two is a v2 envelope sealed under one-setup fresh keys, so recorded relay
 //! traffic does not open even after a later compromise of the long-lived identity keys),
-//! or one of the public FROST signing artifacts. [`Transport::send`] takes nothing else,
-//! so raw bytes, and with them a plaintext round-two package, a share or a nonce, cannot
-//! be handed to the relay. This module holds no share, nonce, or viewing key.
+//! or a typed payment artifact. Candidates contain viewing keys and notes: they,
+//! signing packages, randomizers and signature shares require [`PaymentEncryption`]
+//! before sending. A bare transport refuses to serialize them.
 //!
 //! The [`Transport`] trait is the stable interface (ws3 §5) so the serverless
 //! Zcash-memo transport can be added later behind the same methods without touching
@@ -39,6 +39,8 @@ use tokio::runtime::Runtime;
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
+
+use crate::setup_transport::{Identity, PublicIdentity};
 
 pub use crate::setup_transport::{DkgWire, DkgWireKind};
 
@@ -93,11 +95,11 @@ pub enum Outbound {
     Dkg(DkgWire),
     /// One commitment per signing lane (one lane per input note being spent).
     Commitments(Vec<frost::round1::SigningCommitments>),
-    /// The proposer signer's unsigned candidate (one spend per lane), for every member to render.
+    /// Private unsigned candidate (one spend per lane), encrypted to the selected quorum.
     Candidate(crate::signer::CandidatePczt),
-    /// One signing package per lane.
+    /// One signing package per lane; its sighash identifies the transaction.
     Package(Vec<frost::SigningPackage>),
-    /// One rerandomizer seed/alpha per lane.
+    /// One rerandomizer seed/alpha per lane; keep the vault-to-spend linkage private.
     RandomizerSeed(Vec<[u8; 32]>),
     /// One signature share per lane.
     Share(Vec<frost::round2::SignatureShare>),
@@ -133,8 +135,15 @@ pub(crate) fn decode_batch(bytes: &[u8]) -> Result<Vec<Vec<u8>>, TransportError>
 }
 
 impl Outbound {
-    /// The bytes the relay carries.
+    /// Only public artifacts can be serialized without recipient encryption.
     pub fn to_bytes(&self) -> Result<Vec<u8>, TransportError> {
+        match self {
+            Self::Dkg(_) | Self::Commitments(_) => self.encode_plaintext(),
+            _ => Err(TransportError::Auth("payment message requires recipient encryption".into())),
+        }
+    }
+
+    fn encode_plaintext(&self) -> Result<Vec<u8>, TransportError> {
         let encoding = |e: frost::Error| TransportError::Decode(e.to_string());
         match self {
             Self::Dkg(wire) => Ok(wire.as_bytes().to_vec()),
@@ -165,9 +174,71 @@ impl Outbound {
     }
 }
 
-/// One inbound message: who sent it and the opaque public bytes they sent. The relay
-/// authenticates `from` (it is the sender's logged-in pubkey); E2E auth of the body is
-/// Loki's sealed-message layer above this seam. The relay delivery itself is the
+/// Roster-pinned payment encryption. The id-0 coordinator runs in the proposer's
+/// member app; its public identity is delivered in the authenticated payment intent.
+/// Long-lived roster keys are used, so this does not claim DKG v2 forward secrecy.
+pub struct PaymentEncryption {
+    identity: Identity,
+    members: BTreeMap<u16, PublicIdentity>,
+    context: [u8; 32],
+}
+
+impl PaymentEncryption {
+    pub fn new(
+        identity: &Identity, members: BTreeMap<u16, PublicIdentity>,
+        vault: &[u8; 32], attempt: &[u8; 32], session: Uuid,
+    ) -> Result<Self, TransportError> {
+        let own = identity.public();
+        if members.get(&own.id) != Some(&own) || !members.contains_key(&0)
+            || members.iter().any(|(id, member)| *id != member.id)
+            || members.values().map(|m| m.encryption).collect::<std::collections::BTreeSet<_>>().len() != members.len()
+        {
+            return Err(TransportError::Auth("invalid payment roster".into()));
+        }
+        let mut hash = blake3::Hasher::new_derive_key("Loki frostd payment context v1");
+        hash.update(vault).update(attempt).update(session.as_bytes());
+        for member in members.values() {
+            hash.update(&member.id.to_be_bytes()).update(&member.signing).update(&member.encryption);
+        }
+        Ok(Self {
+            identity: Identity::from_secret_bytes(&*Zeroizing::new(identity.to_secret_bytes())).map_err(TransportError::Auth)?,
+            members,
+            context: hash.finalize().into(),
+        })
+    }
+
+    fn member(&self, peer: &Peer) -> Result<&PublicIdentity, TransportError> {
+        self.members.values().find(|member| member.encryption == peer.0)
+            .ok_or_else(|| TransportError::Auth("peer outside payment roster".into()))
+    }
+
+    pub(crate) fn seal(&self, recipient: &Peer, message: &Outbound) -> Result<Vec<u8>, TransportError> {
+        let recipient = self.member(recipient)?;
+        if matches!(message, Outbound::Commitments(_)) {
+            return message.to_bytes();
+        }
+        let body = Zeroizing::new(message.encode_plaintext()?);
+        self.identity.seal_payment(recipient, &self.context, &body).map_err(TransportError::Auth)
+    }
+
+    pub(crate) fn open(&self, sender: &Peer, wire: &[u8]) -> Result<Vec<u8>, TransportError> {
+        let sender = self.member(sender)?;
+        // The only accepted plaintext payment artifact is a canonical batch of
+        // public nonce commitments. PCZTs, packages, scalars and seeds fail closed.
+        if let Ok(items) = decode_batch(wire) {
+            if !items.is_empty() && encode_batch(&items) == wire
+                && items.iter().all(|item| frost::round1::SigningCommitments::deserialize(item).is_ok())
+            {
+                return Ok(wire.to_vec());
+            }
+        }
+        self.identity.open_payment(sender, &self.context, wire).map_err(TransportError::Auth)
+    }
+}
+
+/// One inbound message: sender and body, decrypted and authenticated for payments
+/// except public nonce commitments. The relay authenticates the commitment sender;
+/// private payment bodies also authenticate against the pinned roster. Delivery is the
 /// "receipt" the `signing_session` relay-receipt rules consume (ws3 §5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Incoming {
@@ -193,7 +264,7 @@ pub trait Transport {
     /// out of band / via the roster layer, ws3 §4).
     fn join(&mut self, session: Uuid) -> Result<Self::Channel, Self::Error>;
 
-    /// Send one typed public message to the given recipients. Empty `to` means "to the
+    /// Send one typed message to the given recipients. Empty `to` means "to the
     /// coordinator" (frostd convention).
     fn send(&self, channel: &Self::Channel, to: &[Peer], message: &Outbound)
         -> Result<(), Self::Error>;
@@ -254,6 +325,7 @@ pub struct FrostdTransport {
     me: Peer,
     login: FrostdLoginKey,
     token: Option<Uuid>,
+    payment: Option<PaymentEncryption>,
 }
 
 // Wire types mirrored from `frost_client::api` (frostd speaks these). Kept local so poc
@@ -321,9 +393,27 @@ impl FrostdTransport {
             me: login.peer(),
             login,
             token: None,
+            payment: None,
         };
         t.login()?;
         Ok(t)
+    }
+
+    pub fn encrypt_payments(&mut self, payment: PaymentEncryption) -> Result<(), TransportError> {
+        if self.me.0 != payment.identity.public().encryption {
+            return Err(TransportError::Auth("payment identity differs from relay login".into()));
+        }
+        self.payment = Some(payment);
+        Ok(())
+    }
+
+    fn send_bytes(&self, channel: &FrostdChannel, to: &[Peer], message: Vec<u8>) -> Result<(), TransportError> {
+        let recipients: Vec<String> = to.iter().map(|p| hex::encode(p.0)).collect();
+        self.runtime.block_on(Self::post::<serde_json::Value>(
+            &self.client, format!("{}/send", self.base_url), self.token,
+            json!({ "session_id": channel.session, "recipients": recipients, "msg": hex::encode(message) }),
+        ))?;
+        Ok(())
     }
 
     async fn post<O: for<'de> Deserialize<'de>>(
@@ -418,22 +508,25 @@ impl Transport for FrostdTransport {
     }
 
     fn send(&self, channel: &FrostdChannel, to: &[Peer], message: &Outbound) -> Result<(), TransportError> {
-        let message = message.to_bytes()?;
-        let base = self.base_url.clone();
-        let client = self.client.clone();
-        let token = self.token;
-        let recipients: Vec<String> = to.iter().map(|p| hex::encode(p.0)).collect();
-        self.runtime.block_on(Self::post::<serde_json::Value>(
-            &client,
-            format!("{base}/send"),
-            token,
-            json!({
-                "session_id": channel.session,
-                "recipients": recipients,
-                "msg": hex::encode(message),
-            }),
-        ))?;
-        Ok(())
+        if let Some(payment) = &self.payment {
+            if matches!(message, Outbound::Dkg(_)) {
+                return Err(TransportError::Auth("DKG wire in payment session".into()));
+            }
+            let recipients = if to.is_empty() {
+                vec![Peer(payment.members[&0].encryption)]
+            } else {
+                to.to_vec()
+            };
+            for recipient in recipients {
+                let bytes = payment.seal(&recipient, message)?;
+                // Empty recipients addresses the coordinator's separate frostd mailbox.
+                let route = if to.is_empty() { vec![] } else { vec![recipient] };
+                self.send_bytes(channel, &route, bytes)?;
+            }
+            Ok(())
+        } else {
+            self.send_bytes(channel, to, message.to_bytes()?)
+        }
     }
 
     fn recv(&self, channel: &FrostdChannel, as_coordinator: bool) -> Result<Vec<Incoming>, TransportError> {
@@ -456,7 +549,10 @@ impl Transport for FrostdTransport {
                     .map_err(|_| TransportError::Decode("sender pubkey length".into()))?;
                 Ok(Incoming {
                     from: Peer(key),
-                    message: m.msg,
+                    message: match &self.payment {
+                        Some(payment) => payment.open(&Peer(key), &m.msg)?,
+                        None => m.msg,
+                    },
                 })
             })
             .collect()
@@ -633,6 +729,56 @@ impl RelayLog {
 mod tests {
     use super::*;
     use crate::setup_transport::Identity;
+
+    #[test]
+    fn candidate_cannot_be_serialized_without_recipient_encryption() {
+        let candidate = crate::signer::CandidatePczt(b"private candidate and viewing key".to_vec());
+        assert!(Outbound::Candidate(candidate).to_bytes().is_err());
+    }
+
+    #[test]
+    fn payment_packages_randomizers_and_shares_are_private_but_commitments_are_public() {
+        let coordinator = Identity::new(0);
+        let member = Identity::new(1);
+        let roster = BTreeMap::from([(0, coordinator.public()), (1, member.public())]);
+        let session = Uuid::new_v4();
+        let sender = PaymentEncryption::new(&coordinator, roster.clone(), &[4; 32], &[5; 32], session).unwrap();
+        let receiver = PaymentEncryption::new(&member, roster, &[4; 32], &[5; 32], session).unwrap();
+        let (shares, _) = frost::keys::generate_with_dealer(3, 2, frost::keys::IdentifierList::Default, &mut rand_core::OsRng).unwrap();
+        let keys: Vec<_> = shares.values().take(2).map(|s| frost::keys::KeyPackage::try_from(s.clone()).unwrap()).collect();
+        let (nonces, commitments): (Vec<_>, Vec<_>) = keys.iter().map(|k| frost::round1::commit(k.signing_share(), &mut rand_core::OsRng)).unzip();
+        let package = frost::SigningPackage::new(keys.iter().zip(&commitments).map(|(k, c)| (*k.identifier(), *c)).collect(), &[9; 32]);
+        let share = frost::round2::sign(&package, &nonces[0], &keys[0]).unwrap();
+        let from = Peer(coordinator.public().encryption);
+        let to = Peer(member.public().encryption);
+        for message in [Outbound::Package(vec![package]), Outbound::RandomizerSeed(vec![[7; 32]]), Outbound::Share(vec![share])] {
+            let plain = message.encode_plaintext().unwrap();
+            assert!(message.to_bytes().is_err());
+            assert!(receiver.open(&from, &plain).is_err());
+            let wire = sender.seal(&to, &message).unwrap();
+            assert!(!wire.windows(plain.len()).any(|w| w == plain));
+            assert_eq!(receiver.open(&from, &wire).unwrap(), plain);
+        }
+        let public = Outbound::Commitments(commitments);
+        let wire = sender.seal(&to, &public).unwrap();
+        assert_eq!(wire, public.to_bytes().unwrap());
+        assert_eq!(receiver.open(&from, &wire).unwrap(), wire);
+    }
+
+    #[test]
+    fn payment_box_reuses_dkg_authentication_without_dkg_size_or_domain_confusion() {
+        let alice = Identity::new(1);
+        let bob = Identity::new(2);
+        let context = [3; 32];
+        let large = vec![42; 128 * 1024];
+        assert!(alice.seal_round2(&bob.public(), &context, &large).is_err());
+        let wire = alice.seal_payment(&bob.public(), &context, &large).unwrap();
+        assert_eq!(bob.open_payment(&alice.public(), &context, &wire).unwrap(), large);
+        assert!(bob.open_round2(&alice.public(), &context, &wire).is_err());
+        let dkg = alice.seal_round2(&bob.public(), &context, b"share").unwrap();
+        assert_eq!(bob.open_round2(&alice.public(), &context, &dkg).unwrap(), b"share");
+        assert!(bob.open_payment(&alice.public(), &context, &dkg).is_err());
+    }
 
     #[test]
     fn relay_log_checks_senders_survives_restart_and_deletes_only_when_active() {

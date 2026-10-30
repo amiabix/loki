@@ -162,7 +162,7 @@ pub struct Identity {
     encryption: StaticSecret,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PublicIdentity {
     pub id: u16,
     pub signing: [u8; 32],
@@ -342,13 +342,29 @@ impl Identity {
         vault: &[u8; 32],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, String> {
-        if recipient.id == self.id || plaintext.len() > 64 * 1024 {
+        self.seal_box(recipient, vault, plaintext, MAGIC, 64 * 1024)
+    }
+
+    /// Payment transport uses the same signed recipient box as DKG v1, with a
+    /// separate domain and a larger bound for multi-note PCZTs. `context` binds the
+    /// vault, attempt and relay session (or the authenticated peer HTTP exchange).
+    pub fn seal_payment(
+        &self, recipient: &PublicIdentity, context: &[u8; 32], plaintext: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.seal_box(recipient, context, plaintext, b"LOKIPAY1", 8 * 1024 * 1024)
+    }
+
+    fn seal_box(
+        &self, recipient: &PublicIdentity, vault: &[u8; 32], plaintext: &[u8],
+        magic: &[u8; 8], limit: usize,
+    ) -> Result<Vec<u8>, String> {
+        if recipient.id == self.id || plaintext.len() > limit {
             return Err("invalid DKG recipient or oversized share".into());
         }
         let key = self.box_key(recipient, vault)?;
         let cipher = XChaCha20Poly1305::new(&key.into());
         let mut header = Vec::with_capacity(HEADER);
-        header.extend_from_slice(MAGIC);
+        header.extend_from_slice(magic);
         header.extend_from_slice(vault);
         header.extend_from_slice(&self.id.to_be_bytes());
         header.extend_from_slice(&recipient.id.to_be_bytes());
@@ -378,7 +394,20 @@ impl Identity {
         vault: &[u8; 32],
         wire: &[u8],
     ) -> Result<Vec<u8>, String> {
-        if wire.len() < HEADER + 16 + SIGNATURE || &wire[..8] != MAGIC {
+        self.open_box(sender, vault, wire, MAGIC, 64 * 1024)
+    }
+
+    pub fn open_payment(
+        &self, sender: &PublicIdentity, context: &[u8; 32], wire: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.open_box(sender, context, wire, b"LOKIPAY1", 8 * 1024 * 1024)
+    }
+
+    fn open_box(
+        &self, sender: &PublicIdentity, vault: &[u8; 32], wire: &[u8],
+        magic: &[u8; 8], limit: usize,
+    ) -> Result<Vec<u8>, String> {
+        if wire.len() < HEADER + 16 + SIGNATURE || &wire[..8] != magic {
             return Err("invalid DKG envelope".into());
         }
         if &wire[8..40] != vault
@@ -388,7 +417,7 @@ impl Identity {
             return Err("DKG envelope belongs to another vault or member".into());
         }
         let size = u32::from_be_bytes(wire[68..72].try_into().unwrap()) as usize;
-        if size > 64 * 1024 + 16 || wire.len() != HEADER + size + SIGNATURE {
+        if size > limit + 16 || wire.len() != HEADER + size + SIGNATURE {
             return Err("invalid DKG envelope length".into());
         }
         let verify = VerifyingKey::from_bytes(&sender.signing).map_err(|_| "invalid sender key")?;

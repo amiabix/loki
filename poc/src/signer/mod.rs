@@ -115,8 +115,8 @@ pub struct ReleasedAddress {
     pub address: String,
 }
 
-/// An unsigned, IO-finalized candidate PCZT built by the proposer signer. Public. Only a
-/// signer makes one, so it cannot carry arbitrary bytes onto the transport.
+/// An unsigned, IO-finalized candidate PCZT built by the proposer signer. Contains
+/// the viewing key and note details; transport must encrypt it to authorized recipients.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CandidatePczt(pub(crate) Vec<u8>);
 

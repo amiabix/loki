@@ -56,6 +56,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/payment-draft", post(payment::draft))
         .route("/api/payment-publish", post(payment::publish))
         .route("/api/payment-session", get(payment::session))
+        .route("/api/payment-peer", post(payment::peer_session))
         .route("/api/payment-review", post(payment::review))
         .route("/api/payment-approve", post(payment::approve))
         .route("/api/payment-finish", post(payment::finish))
@@ -77,7 +78,8 @@ pub fn router(state: Shared) -> Router {
         .with_state(state)
 }
 
-/// Every `/api/*` request must carry the process token (the web proxy injects it).
+/// Local member endpoints require the process token. Peer protocol handlers
+/// authenticate their own roster-bound messages; payment-peer returns only ciphertext.
 async fn auth(State(st): State<Shared>, req: Request, next: Next) -> Result<Response, Response> {
     if matches!(
         req.uri().path(),
@@ -85,8 +87,7 @@ async fn auth(State(st): State<Shared>, req: Request, next: Next) -> Result<Resp
             | "/api/agreed"
             | "/api/roster"
             | "/api/session"
-            | "/api/payment-session"
-            | "/api/proposed"
+            | "/api/payment-peer"
     ) {
         return Ok(next.run(req).await);
     }
@@ -207,6 +208,22 @@ mod tests {
             development_http: false, token: "test".into(),
             frostd_url: "http://127.0.0.1:2744".into(), peers: BTreeMap::new(),
         }))
+    }
+
+    #[tokio::test]
+    async fn payment_reads_require_process_authentication() {
+        use tonic::codegen::Service;
+        let mut app = router(state(Path::new("/unused")));
+        for path in ["payment-session", "proposed"] {
+            for token in [None, Some("wrong"), Some("test")] {
+                let mut request = Request::builder().uri(format!("/api/{path}"));
+                if let Some(token) = token { request = request.header("x-loki-token", token); }
+                let request = request.body(axum::body::Body::empty()).unwrap();
+                let response = app.call(request).await.unwrap();
+                let expected = if token == Some("test") { StatusCode::BAD_REQUEST } else { StatusCode::UNAUTHORIZED };
+                assert_eq!(response.status(), expected);
+            }
+        }
     }
 
     #[tokio::test]

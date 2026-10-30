@@ -33,13 +33,13 @@ use crate::{
     candidate::{quote_fee, CandidateInputs},
     network::{VaultNetwork, TESTNET_NU7_BIRTH},
     payment_transport::{coordinate, signer_loop},
-    setup_transport::Identity,
+    setup_transport::{Identity, PublicIdentity},
     signer::{
         local::LocalSigner, secure_element::SoftwareSecureElement, CandidateRef, Network,
         PublicPaymentParams, Signer,
     },
     state::MemberDir,
-    transport::{FrostdChannel, FrostdLoginKey, FrostdTransport, Incoming, Outbound, Peer, Transport},
+    transport::{FrostdChannel, FrostdLoginKey, FrostdTransport, Incoming, Outbound, PaymentEncryption, Peer, Transport},
     tx_finalize::prove,
     vault,
     verify::{check_candidate, Expectations, Refusal},
@@ -67,6 +67,8 @@ struct Payment {
     session_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     coordinator_secret: Option<String>,
+    #[serde(default)]
+    coordinator: Option<PublicIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     review_token: Option<String>,
     #[serde(default)]
@@ -92,6 +94,7 @@ struct Vault {
     threshold: u16,
     slot: u16,
     peers: BTreeMap<u16, Peer>,
+    roster: BTreeMap<u16, PublicIdentity>,
     birth_height: u32,
 }
 
@@ -216,12 +219,15 @@ fn load_vault(data: &Path, pass: &str, vault: &str, configured: &str) -> Result<
         return Err("ceremony and vault differ".into());
     }
     let mut peers = BTreeMap::new();
+    let mut roster = BTreeMap::new();
     for n in 1..=v["members"].as_u64().ok_or("missing members")? {
         let slot: u16 = n.try_into().map_err(|_| "invalid member id")?;
         let encryption = required(&c["slots"][slot.to_string()]["identity"], "encryption")?;
+        let signing = required(&c["slots"][slot.to_string()]["identity"], "signing")?;
+        roster.insert(slot, PublicIdentity { id: slot, signing: hex32(signing)?, encryption: hex32(encryption)? });
         peers.insert(slot, Peer(hex32(encryption)?));
     }
-    if peers.get(&slot) != Some(&Peer(identity.public().encryption)) {
+    if roster.get(&slot) != Some(&identity.public()) {
         return Err("member relay identity mismatch".into());
     }
     // shortcut: older Testnet seals scan from NU7; upgrade when migrating those vaults to stored birth checkpoints.
@@ -241,6 +247,7 @@ fn load_vault(data: &Path, pass: &str, vault: &str, configured: &str) -> Result<
         threshold,
         slot,
         peers,
+        roster,
         birth_height,
     })
 }
@@ -411,56 +418,92 @@ fn check_intent(p: &Payment, v: &Vault) -> Result<(), String> {
     Ok(())
 }
 fn public_intent(p: &Payment) -> Value {
-    json!({"attempt":p.attempt,"vault":p.vault,"proposer":p.proposer,"recipient":p.recipient,"amount_zat":p.amount_zat,"memo":p.memo,"fee_zat":p.fee_zat,"change_zat":p.change_zat,"note_selection":p.note_selection,"target_height":p.target_height,"expiry_height":p.expiry_height,"signers":p.signers,"phase":p.phase,"session_id":p.session_id})
+    json!({"attempt":p.attempt,"vault":p.vault,"proposer":p.proposer,"recipient":p.recipient,"amount_zat":p.amount_zat,"memo":p.memo,"fee_zat":p.fee_zat,"change_zat":p.change_zat,"note_selection":p.note_selection,"target_height":p.target_height,"expiry_height":p.expiry_height,"signers":p.signers,"phase":p.phase,"session_id":p.session_id,"coordinator":p.coordinator})
 }
-fn peer_get(url: &str, vault: &str, attempt: &str) -> Result<Value, String> {
+// Process tokens stay local. Peers prove roster membership with the same signed
+// recipient box as the relay, and receive only encrypted, request-bound responses.
+fn peer_context(vault: &str) -> Result<[u8; 32], String> {
+    let mut hash = blake3::Hasher::new_derive_key("Loki payment peer HTTP v1");
+    hash.update(&hex32(vault)?);
+    Ok(hash.finalize().into())
+}
+fn peer_read(url: &str, vault: &str, attempt: Option<&str>, v: &Vault, slot: u16) -> Result<Value, String> {
+    let peer = v.roster.get(&slot).ok_or("peer outside vault roster")?;
+    let context = peer_context(vault)?;
+    let request = Uuid::new_v4().to_string();
+    let body = serde_json::to_vec(&json!({"request":request,"attempt":attempt})).map_err(|e| e.to_string())?;
+    let wire = v.identity.seal_payment(peer, &context, &body)?;
     let rt = runtime()?;
-    rt.block_on(async {
+    let response: Value = rt.block_on(async {
         let response = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?
-            .get(format!(
-                "{url}/api/payment-session?vault={vault}&attempt={attempt}"
-            ))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !response.status().is_success() {
-            return Err("payment session unavailable".into());
-        }
+            .timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?
+            .post(format!("{url}/api/payment-peer"))
+            .json(&json!({"vault":vault,"sender":v.slot,"body":hex::encode(wire)}))
+            .send().await.map_err(|e| e.to_string())?;
+        if !response.status().is_success() { return Err("payment peer unavailable".into()); }
         response.json().await.map_err(|e| e.to_string())
-    })
+    })?;
+    let wire = hex::decode(required(&response, "body")?).map_err(|e| e.to_string())?;
+    let body = Zeroizing::new(v.identity.open_payment(peer, &context, &wire)?);
+    let response: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    if response["request"].as_str() != Some(request.as_str()) { return Err("payment peer response mismatch".into()); }
+    Ok(response["response"].clone())
 }
-/// Ask a peer coordinator which payments it has in the `signing` phase (public intent only).
-/// Used by `pending` so a co-signer can discover payments awaiting its approval.
-fn peer_proposed(url: &str, vault: &str) -> Result<Value, String> {
-    let rt = runtime()?;
-    rt.block_on(async {
-        let response = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?
-            .get(format!("{url}/api/proposed?vault={vault}"))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !response.status().is_success() {
-            return Err("proposed unavailable".into());
-        }
-        response.json().await.map_err(|e| e.to_string())
-    })
+
+fn session_view(p: &Payment) -> Result<Value, String> {
+    let id = p.session_id.ok_or("payment session pending")?;
+    Ok(json!({"session_id":id,"intent":public_intent(p),"approval_started":p.approval_started}))
 }
-fn ready_to_send(st: &Shared, p: &Payment, own_slot: u16) -> bool {
+
+/// Authenticated peer reads: verify a signed recipient envelope against the sealed
+/// vault roster before reading any payment. The response is encrypted to that member.
+pub(super) async fn peer_session(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
+    with_body(st, body, |st, data, pass, body| {
+        let vault = required(&body, "vault")?;
+        let v = load_vault(&data, &pass, vault, &st.config.network)?;
+        let slot: u16 = body["sender"].as_u64().ok_or("missing sender")?
+            .try_into().map_err(|_| "invalid sender")?;
+        let peer = v.roster.get(&slot).ok_or("sender outside vault roster")?;
+        let context = peer_context(vault)?;
+        let wire = hex::decode(required(&body, "body")?).map_err(|e| e.to_string())?;
+        let plain = Zeroizing::new(v.identity.open_payment(peer, &context, &wire)?);
+        let request: Value = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+        let nonce = required(&request, "request")?;
+        Uuid::parse_str(nonce).map_err(|e| e.to_string())?;
+        let response = if let Some(attempt) = request["attempt"].as_str() {
+            let p = read_payment(&data, &pass, vault, attempt)?;
+            if !p.signers.contains(&slot) { return Err("sender outside payment quorum".into()); }
+            session_view(&p)?
+        } else {
+            proposed_view(&data, &pass, vault, Some(slot))?
+        };
+        let plain = Zeroizing::new(serde_json::to_vec(&json!({"request":nonce,"response":response})).map_err(|e| e.to_string())?);
+        let wire = v.identity.seal_payment(peer, &context, &plain)?;
+        Ok(json!({"body":hex::encode(wire)}))
+    }).await
+}
+
+fn payment_encryption(identity: &Identity, p: &Payment, v: &Vault) -> Result<PaymentEncryption, String> {
+    let coordinator = p.coordinator.clone().ok_or("missing authenticated payment coordinator")?;
+    if coordinator.id != 0 { return Err("invalid payment coordinator".into()); }
+    let mut members = p.signers.iter().map(|id| {
+        v.roster.get(id).cloned().map(|member| (*id, member)).ok_or("signer outside roster")
+    }).collect::<Result<BTreeMap<_, _>, _>>()?;
+    members.insert(0, coordinator);
+    PaymentEncryption::new(identity, members, &hex32(&p.vault)?, &hex32(&p.attempt)?,
+        p.session_id.ok_or("missing payment session")?).map_err(|e| e.to_string())
+}
+
+fn ready_to_send(st: &Shared, p: &Payment, v: &Vault) -> bool {
     p.phase == "signing"
         && p.signers.iter().all(|slot| {
-            if *slot == own_slot {
+            if *slot == v.slot {
                 p.approval_started
             } else {
                 st.config
                     .peers
                     .get(slot)
-                    .and_then(|url| peer_get(url, &p.vault, &p.attempt).ok())
+                    .and_then(|url| peer_read(url, &p.vault, Some(&p.attempt), v, *slot).ok())
                     .and_then(|r| r["approval_started"].as_bool())
                     .unwrap_or(false)
             }
@@ -481,7 +524,7 @@ fn discover(
         if slot == v.slot {
             continue;
         }
-        let Ok(response) = peer_get(url, vault, attempt) else {
+        let Ok(response) = peer_read(url, vault, Some(attempt), v, slot) else {
             continue;
         };
         let mut p: Payment =
@@ -576,7 +619,7 @@ pub(super) async fn draft(State(st): State<Shared>, Json(body): Json<Value>) -> 
         signers.extend(v.peers.keys().copied().filter(|id| *id != v.slot && st.config.peers.contains_key(id)).take(usize::from(v.threshold - 1)));
         if signers.len() != usize::from(v.threshold) { return Err("not enough configured signer coordinators".into()); }
         let note_selection: Vec<String> = notes.iter().map(|n| hex::encode(n.nullifier(&v.fvk).to_bytes())).collect();
-        let p = Payment { attempt: attempt.clone(), vault: vault.to_owned(), proposer: v.slot, recipient: recipient.to_owned(), amount_zat, memo: memo.to_owned(), fee_zat, change_zat, note_selection, target_height: tip, expiry_height: expiry, signers, phase: "draft".into(), session_id: None, coordinator_secret: None, review_token: None, approval_requested: false, approval_started: false, txid: None, signed_pczt: None, raw_tx: None, error: None };
+        let p = Payment { attempt: attempt.clone(), vault: vault.to_owned(), proposer: v.slot, recipient: recipient.to_owned(), amount_zat, memo: memo.to_owned(), fee_zat, change_zat, note_selection, target_height: tip, expiry_height: expiry, signers, phase: "draft".into(), session_id: None, coordinator_secret: None, coordinator: None, review_token: None, approval_requested: false, approval_started: false, txid: None, signed_pczt: None, raw_tx: None, error: None };
         check_intent(&p, &v)?;
         let nullifiers: Vec<[u8; 32]> = p.note_selection.iter().map(|s| hex32(s)).collect::<Result<_, _>>()?;
         w.reserve_inputs(zcash_client_backend::wallet::LockOwner::new(random), &nullifiers, expiry)?;
@@ -604,6 +647,7 @@ pub(super) async fn publish(State(st): State<Shared>, Json(body): Json<Value>) -
         let ch = tx.open(&peers, 4).map_err(|e| e.to_string())?;
         p.session_id = Some(ch.session_id());
         p.coordinator_secret = Some(hex::encode(&*Zeroizing::new(coord.to_secret_bytes())));
+        p.coordinator = Some(coord.public());
         p.phase = "signing".into();
         save_payment(&data, &pass, &p)?;
         Ok(json!({"phase":p.phase,"session_id":p.session_id}))
@@ -625,8 +669,7 @@ pub(super) async fn session(
     };
     blocking(move || {
         let p = read_payment(&data, &pass, &vault, &attempt)?;
-        let id = p.session_id.ok_or("payment session pending")?;
-        Ok(json!({"session_id":id,"intent":public_intent(&p),"approval_started":p.approval_started}))
+        session_view(&p)
     }).await
 }
 
@@ -698,6 +741,7 @@ pub(super) async fn approve(State(st): State<Shared>, Json(body): Json<Value>) -
 }
 fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<(), String> {
     let mut tx = relay(&v.identity, &st.config.frostd_url)?;
+    tx.encrypt_payments(payment_encryption(&v.identity, p, v)?).map_err(|e| e.to_string())?;
     let ch = tx
         .join(p.session_id.ok_or("missing signing session")?)
         .map_err(|e| e.to_string())?;
@@ -830,7 +874,7 @@ pub(super) async fn finish(State(st): State<Shared>, Json(body): Json<Value>) ->
             return Err("only the proposer can finish a signing payment".into());
         }
         check_intent(&p, &v)?;
-        if p.signed_pczt.is_none() && !ready_to_send(&st, &p, v.slot) {
+        if p.signed_pczt.is_none() && !ready_to_send(&st, &p, &v) {
             return Err("signer approvals are not ready".into());
         }
         if p.signed_pczt.is_none() {
@@ -843,6 +887,7 @@ pub(super) async fn finish(State(st): State<Shared>, Json(body): Json<Value>) ->
                 .map_err(|e| e.to_string())?,
             )?;
             let mut tx = relay(&coord, &st.config.frostd_url)?;
+            tx.encrypt_payments(payment_encryption(&coord, &p, &v)?).map_err(|e| e.to_string())?;
             let ch = tx
                 .join(p.session_id.ok_or("missing signing session")?)
                 .map_err(|e| e.to_string())?;
@@ -972,49 +1017,36 @@ pub(super) async fn payments(
             let Some(attempt) = name.strip_suffix(".json") else { continue };
             if hex32(attempt).is_err() { continue; }
             let p = read_payment(&data, &pass, &vault, attempt)?;
-            let ready = ready_to_send(&st, &p, v.slot);
+            let ready = ready_to_send(&st, &p, &v);
             out.push(json!({"attempt":p.attempt,"phase":p.phase,"recipient":p.recipient,"amount_zat":p.amount_zat.to_string(),"ready_to_send":ready,"txid":p.txid,"signers":p.signers}));
         }
         Ok(json!({"payments":out}))
     }).await
 }
 
-/// GET /api/proposed?vault=X — token-exempt, peer-reachable. This member's own payments in the
-/// `signing` phase, as PUBLIC intent only (no secrets), so a co-signer on another host can learn
-/// which attempts exist and whether it is a required signer. Requires an unlocked session.
-pub(super) async fn proposed(
-    State(st): State<Shared>,
-    Query(query): Query<BTreeMap<String, String>>,
-) -> Reply {
-    let Some(vault) = query.get("vault") else {
-        return err(StatusCode::BAD_REQUEST, "missing vault");
-    };
-    let vault = vault.clone();
-    let (data, pass) = match unlocked(&st).await {
-        Ok(x) => x,
-        Err(e) => return e,
-    };
-    blocking(move || {
-        let dir = payment_dir(&data, &vault)?;
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(dir.path()).map_err(|e| e.to_string())? {
-            let name = entry
-                .map_err(|e| e.to_string())?
-                .file_name()
-                .to_string_lossy()
-                .into_owned();
-            let Some(attempt) = name.strip_suffix(".json") else { continue };
-            if hex32(attempt).is_err() {
-                continue;
-            }
-            let p = read_payment(&data, &pass, &vault, attempt)?;
-            if p.phase == "signing" {
-                out.push(json!({"attempt":p.attempt,"proposer":p.proposer,"amount_zat":p.amount_zat.to_string(),"recipient":p.recipient,"signers":p.signers}));
-            }
+fn proposed_view(data: &Path, pass: &str, vault: &str, member: Option<u16>) -> Result<Value, String> {
+    let dir = payment_dir(data, vault)?;
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir.path()).map_err(|e| e.to_string())? {
+        let name = entry.map_err(|e| e.to_string())?.file_name().to_string_lossy().into_owned();
+        let Some(attempt) = name.strip_suffix(".json") else { continue };
+        if hex32(attempt).is_err() { continue; }
+        let p = read_payment(data, pass, vault, attempt)?;
+        if p.phase == "signing" && member.is_none_or(|id| p.signers.contains(&id)) {
+            out.push(json!({"attempt":p.attempt,"proposer":p.proposer,"amount_zat":p.amount_zat.to_string(),"recipient":p.recipient,"signers":p.signers}));
         }
-        Ok(json!({ "proposed": out }))
-    })
-    .await
+    }
+    Ok(json!({"proposed":out}))
+}
+
+/// Local payment discovery requires the process token; peers use encrypted reads.
+pub(super) async fn proposed(
+    State(st): State<Shared>, Query(query): Query<BTreeMap<String, String>>,
+) -> Reply {
+    let Some(vault) = query.get("vault") else { return err(StatusCode::BAD_REQUEST, "missing vault"); };
+    let vault = vault.clone();
+    let (data, pass) = match unlocked(&st).await { Ok(x) => x, Err(e) => return e };
+    blocking(move || proposed_view(&data, &pass, &vault, None)).await
 }
 
 /// GET /api/pending?vault=X — payments awaiting THIS member's approval, discovered from peers.
@@ -1041,7 +1073,7 @@ pub(super) async fn pending(
             if slot == v.slot {
                 continue;
             }
-            let Ok(resp) = peer_proposed(url, &vault) else { continue };
+            let Ok(resp) = peer_read(url, &vault, None, &v, slot) else { continue };
             let Some(list) = resp["proposed"].as_array() else { continue };
             for item in list {
                 let Some(attempt) = item["attempt"].as_str() else { continue };
@@ -1140,6 +1172,7 @@ mod tests {
             .unwrap()
             .serialize()
             .unwrap();
+        assert_candidate_wire_is_private(&pczt, &fvk);
         let identity = Identity::new(1);
         let v = Vault {
             network: VaultNetwork::Regtest,
@@ -1150,6 +1183,7 @@ mod tests {
             threshold: 2,
             slot: 1,
             peers: BTreeMap::new(),
+            roster: BTreeMap::new(),
             birth_height: 2,
         };
         let mut p = Payment {
@@ -1168,6 +1202,7 @@ mod tests {
             phase: "signing".into(),
             session_id: None,
             coordinator_secret: None,
+            coordinator: None,
             review_token: None,
             approval_requested: false,
             approval_started: false,
@@ -1179,5 +1214,38 @@ mod tests {
         review_candidate(&pczt, &p, &v).unwrap();
         p.amount_zat += 1;
         assert!(review_candidate(&pczt, &p, &v).is_err());
+    }
+
+    fn assert_candidate_wire_is_private(pczt: &[u8], fvk: &FullViewingKey) {
+        let identities = [Identity::new(0), Identity::new(1), Identity::new(2)];
+        let roster: BTreeMap<_, _> = identities.iter().map(|i| (i.public().id, i.public())).collect();
+        let session = Uuid::new_v4();
+        let encryption = |id: usize, attempt, session| PaymentEncryption::new(
+            &identities[id], roster.clone(), &[4; 32], &attempt, session,
+        ).unwrap();
+        let proposer = encryption(1, [5; 32], session);
+        let fvk_bytes = fvk.to_bytes();
+        assert!(pczt.windows(fvk_bytes.len()).any(|w| w == fvk_bytes), "fixture must contain the real FVK");
+        let message = Outbound::Candidate(crate::signer::CandidatePczt(pczt.to_vec()));
+        assert!(message.to_bytes().is_err());
+        let sender = Peer(identities[1].public().encryption);
+        let mut wires = Vec::new();
+        for id in [0, 2] {
+            let wire = proposer.seal(&Peer(identities[id].public().encryption), &message).unwrap();
+            assert!(!wire.windows(pczt.len()).any(|w| w == pczt));
+            assert!(!wire.windows(fvk_bytes.len()).any(|w| w == fvk_bytes));
+            let recipient = encryption(id, [5; 32], session);
+            assert_eq!(recipient.open(&sender, &wire).unwrap(), pczt);
+            assert!(recipient.open(&sender, pczt).is_err(), "plaintext downgrade");
+            assert!(encryption(id, [6; 32], session).open(&sender, &wire).is_err());
+            assert!(encryption(id, [5; 32], Uuid::new_v4()).open(&sender, &wire).is_err());
+            assert!(recipient.open(&Peer(Identity::new(3).public().encryption), &wire).is_err());
+            let mut tampered = wire.clone();
+            tampered[80] ^= 1;
+            assert!(recipient.open(&sender, &tampered).is_err());
+            wires.push(wire);
+        }
+        assert_ne!(wires[0], wires[1]);
+        assert!(encryption(2, [5; 32], session).open(&sender, &wires[0]).is_err());
     }
 }

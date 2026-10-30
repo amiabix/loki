@@ -403,7 +403,7 @@ mod tests {
         member.join(first).unwrap();
         member.join(second).unwrap();
         member
-            .send(&first, &[], &Outbound::RandomizerSeed(vec![[7; 32]]))
+            .send(&first, &[], &Outbound::Commitments(vec![]))
             .unwrap();
         assert!(coordinator.recv(&second, true).unwrap().is_empty());
         assert_eq!(coordinator.recv(&first, true).unwrap().len(), 1);
