@@ -129,8 +129,9 @@ export default function App() {
 
   const signOut = async () => {
     await logout();
-    // Clear the remembered slot/name so a shared demo browser doesn't leak the prior tester.
-    try { localStorage.removeItem("loki_me"); } catch {}
+    // Keep the remembered identity so logging back in shows "Welcome back" + passphrase,
+    // instead of stranding a returning member as a brand-new signup. A shared/other person
+    // uses "Not {name}? Start over" on the login screen to drop it.
     setView({ id: "home" });
     setAuthed(false);
   };
@@ -500,7 +501,7 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
           </p>
         </div>
 
-        <p className="mb-7 text-base text-foreground/90">
+        <p className="mb-3 text-base text-foreground/90">
           {claiming ? (
             "Create your account"
           ) : (
@@ -509,6 +510,12 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
             </>
           )}
         </p>
+        {claiming && (
+          <p className="mb-6 text-xs leading-relaxed text-muted">
+            Testnet demo — <span className="text-amber">not real funds</span>. This browser becomes your
+            signer; your passphrase unlocks it on this device and never leaves it in the clear.
+          </p>
+        )}
 
         <div className="space-y-4">
           {noOpen ? (
@@ -1022,7 +1029,7 @@ function CompareRoster({
       <div className="space-y-1 mb-4">
         {confirmations.map((c) => (
           <div key={c.slot} className="flex justify-between text-sm">
-            <span className="text-muted">Member {c.slot + 1}</span>
+            <span className="text-muted">Member {c.slot}</span>
             <span className={c.confirmed ? (c.matches ? "text-mint" : "text-danger") : "text-muted"}>
               {c.confirmed ? (c.matches ? "✓ confirmed" : "✗ mismatch") : "waiting"}
             </span>
@@ -1477,7 +1484,7 @@ function Send({
         <input
           placeholder="Recipient address"
           value={recipient}
-          onChange={(e) => setRecipient(e.target.value)}
+          onChange={(e) => { setRecipient(e.target.value); setDraft(null); }}
           className="glass w-full rounded-full px-5 py-2.5 font-mono text-sm outline-none placeholder:text-muted"
         />
         <input
@@ -1486,13 +1493,13 @@ function Send({
           step="0.00000001"
           min="0"
           value={amountTaz}
-          onChange={(e) => setAmountTaz(e.target.value)}
+          onChange={(e) => { setAmountTaz(e.target.value); setDraft(null); }}
           className="glass w-full rounded-full px-5 py-2.5 text-sm outline-none placeholder:text-muted"
         />
         <input
           placeholder="Memo (optional)"
           value={memo}
-          onChange={(e) => setMemo(e.target.value)}
+          onChange={(e) => { setMemo(e.target.value); setDraft(null); }}
           className="glass w-full rounded-full px-5 py-2.5 text-sm outline-none placeholder:text-muted"
         />
       </GlassCard>
@@ -1500,7 +1507,8 @@ function Send({
       {draft && (
         <GlassCard className="mb-4">
           <p className="text-xs text-muted mb-3 uppercase tracking-wider">Transaction summary</p>
-          <Row label="Attempt" value={short(draft.attempt, 10, 6)} mono />
+          <Row label="Recipient" value={short(recipient, 14, 10)} mono />
+          <Row label="Amount" value={`${amountTaz} TAZ`} />
           <Row label="Fee" value={`${zatToTaz(draft.fee_zat)} TAZ`} />
           <Row label="Change" value={`${zatToTaz(draft.change_zat)} TAZ`} />
         </GlassCard>
@@ -1511,9 +1519,14 @@ function Send({
           {busy ? "Preparing…" : "Prepare →"}
         </Btn>
       ) : (
-        <Btn variant="amber" onClick={publish} disabled={busy}>
-          {busy ? "Publishing…" : "Publish payment"}
-        </Btn>
+        <>
+          <Btn variant="amber" onClick={publish} disabled={busy}>
+            {busy ? "Requesting…" : "Request approvals"}
+          </Btn>
+          <p className="mt-2 text-center text-xs text-muted">
+            Sends this exact payment to the group for approval. It only moves funds once the required members approve.
+          </p>
+        </>
       )}
       <ErrMsg msg={err} />
     </div>
@@ -1740,7 +1753,7 @@ function History({
                     disabled={finishing === p.attempt}
                     className="flex-1 rounded-full bg-mint/20 border border-mint/40 text-mint py-1.5 text-xs hover:bg-mint/30 transition disabled:opacity-40"
                   >
-                    {finishing === p.attempt ? "Sending…" : "Send →"}
+                    {finishing === p.attempt ? "Broadcasting…" : "Broadcast →"}
                   </button>
                 )}
                 {txids[p.attempt] && (

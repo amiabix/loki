@@ -782,8 +782,13 @@ pub(super) async fn status(st: Shared, vault: String) -> Reply {
         } else {
             "waiting_for_members"
         };
+        // Per-member roster-agreement status (the UI's Compare-roster screen expects an array,
+        // one entry per member). `agreed` holds the slots that confirmed the matching fingerprint.
+        let confirmations: Vec<Value> = (1..=c.members)
+            .map(|slot| json!({"slot": slot, "confirmed": c.agreed.contains(&slot), "matches": c.agreed.contains(&slot)}))
+            .collect();
         let mut value = json!({"phase":phase,"members":c.members,"threshold":c.threshold,
-            "confirmations":c.agreed.len(),"fingerprint":c.fingerprint});
+            "confirmations":confirmations,"fingerprint":c.fingerprint});
         if c.my_slot == 1 {
             value["invites"] = json!(invitations(&c)?);
         }
