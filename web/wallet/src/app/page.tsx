@@ -174,7 +174,7 @@ export default function App() {
       </header>
 
       {/* main view */}
-      <main className="flex h-dvh w-screen items-center justify-center px-6 pt-16">
+      <main className="flex min-h-dvh w-screen items-center justify-center overflow-y-auto px-6 py-20">
         <Screen key={view.id}>
           <ViewRouter
             view={view}
@@ -776,14 +776,12 @@ function JoinVault({
 
 // ─── ceremony ─────────────────────────────────────────────────────────────────
 
+// The phases the host actually emits (see host/ceremony.rs status): waiting → roster → keys →
+// active. Backup is done inside the key-generation step, not as its own phase.
 const CEREMONY_PHASES: CeremonyStatus["phase"][] = [
   "waiting_for_members",
   "compare_roster",
   "creating_keys",
-  "back_up",
-  "waiting_for_backups",
-  "final_backup",
-  "connecting_relays",
   "active",
 ];
 
@@ -1214,11 +1212,16 @@ function VaultOverview({
     api<{ address: string }>(`address?vault=${vault.vault}`)
       .then((r) => active && setAddress(r.address))
       .catch((e) => active && setLoadErr((e as Error).message));
-    api<{ balance_zat: number }>("balance", { vault: vault.vault })
-      .then((r) => active && setBalance(r))
-      .catch(() => active && setBalanceErr(true));
+    // Poll the balance so a deposit (or a still-scanning signer) shows up without a reload.
+    const loadBalance = () =>
+      api<{ balance_zat: number }>("balance", { vault: vault.vault })
+        .then((r) => { if (active) { setBalance(r); setBalanceErr(false); } })
+        .catch(() => active && setBalanceErr(true));
+    loadBalance();
+    const timer = setInterval(loadBalance, 5000);
     return () => {
       active = false;
+      clearInterval(timer);
     };
   }, [vault.vault]);
 
@@ -1253,7 +1256,7 @@ function VaultOverview({
       </div>
 
       {!balance && balanceErr && (
-        <p className="mb-3 text-xs text-muted">Balance unavailable — the signer may still be scanning the chain.</p>
+        <p className="mb-3 text-xs text-muted">Scanning the chain for this vault… balance will appear here automatically.</p>
       )}
       {loadErr && <p className="mb-3 text-sm text-amber">{loadErr}</p>}
 
@@ -1266,6 +1269,7 @@ function VaultOverview({
                 <div className="min-w-0">
                   <p className="font-mono text-sm">{zatToTaz(p.amount_zat)} TAZ</p>
                   <p className="truncate font-mono text-[11px] text-muted">to {short(p.recipient, 12, 8)}</p>
+                  <p className="text-[11px] text-muted">proposed by Member {p.proposer}</p>
                 </div>
                 <button
                   onClick={() => onApprove(p.attempt)}
@@ -1757,9 +1761,13 @@ function History({
                   </button>
                 )}
                 {txids[p.attempt] && (
-                  <span className="flex-1 text-center text-xs text-mint py-1.5">
-                    {verified[p.attempt] ? "✓ Confirmed" : `txid: ${short(txids[p.attempt], 8, 6)}`}
-                  </span>
+                  <button
+                    onClick={() => { navigator.clipboard?.writeText(txids[p.attempt]).catch(() => {}); }}
+                    title={`Copy full txid: ${txids[p.attempt]}`}
+                    className="flex-1 truncate py-1.5 text-center text-xs text-mint hover:underline"
+                  >
+                    {verified[p.attempt] ? "✓ Confirmed" : "Broadcast"} · {short(txids[p.attempt], 8, 6)} ⧉
+                  </button>
                 )}
               </div>
             </GlassCard>
