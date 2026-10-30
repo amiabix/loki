@@ -249,6 +249,64 @@ where
     }
 }
 
+/// Drive a saved DKG until every certificate and backup receipt has arrived.
+/// Expiry leaves the signer's checkpoint and relay log intact for the next runner.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_dkg<S, T>(
+    signer: &mut S,
+    session: &Session,
+    vault: &VaultRef,
+    transport: &T,
+    channel: &T::Channel,
+    coordinator_peer: &Peer,
+    coordinator: Option<(&T, &T::Channel)>,
+    mut log: Option<&mut RelayLog>,
+    peers: &BTreeMap<u16, Peer>,
+    deadline: std::time::Instant,
+) -> Result<(), String>
+where
+    S: Signer<Error = crate::signer::local::SignerError>,
+    T: Transport,
+    T::Error: std::fmt::Display,
+{
+    use crate::signer::local::SignerError;
+    use std::time::{Duration, Instant};
+    let mut backed_up = false;
+    let mut redeliver_at = Instant::now();
+    while Instant::now() < deadline {
+        if let (Some((coord_tx, coord_ch)), Some(log)) = (&coordinator, &mut log) {
+            relay_dkg(log, *coord_tx, *coord_ch, peers)?;
+            if Instant::now() >= redeliver_at {
+                // A peer may have restarted after draining its mailbox but before saving.
+                redeliver_dkg(log, *coord_tx, *coord_ch, peers)?;
+                redeliver_at = Instant::now() + Duration::from_secs(5);
+            }
+        }
+        member_dkg_step(signer, session, vault, transport, channel, coordinator_peer)?;
+        if !backed_up {
+            match signer.backup(session) {
+                Ok(wires) => {
+                    for wire in wires {
+                        transport.send(channel, &[], &Outbound::Dkg(wire))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    backed_up = true;
+                }
+                Err(SignerError::NotReady) => {}
+                Err(e) => return Err(format!("backup: {e}")),
+            }
+        }
+        if let (Some((coord_tx, coord_ch)), Some(log)) = (&coordinator, &mut log) {
+            relay_dkg(log, *coord_tx, *coord_ch, peers)?;
+        }
+        if signer.list_vaults(session).map_err(|e| e.to_string())?[0].ready {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err("DKG receipts did not complete; saved setup can be resumed".into())
+}
+
 /// Coordinator side of one setup pass: log each wire a member sent, then forward it to
 /// its recipients. A message from outside the roster, or one that is not a well-formed
 /// wire from its relay sender, is dropped. Returns how many new wires it forwarded.

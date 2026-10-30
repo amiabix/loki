@@ -710,6 +710,44 @@ fn a_bad_message_after_the_share_exists_is_refused_and_the_share_kept() {
 }
 
 #[test]
+fn delayed_certificates_are_saved_across_restart_without_redealing() {
+    let (mut members, document) = setup_members(2, 3, [96; 32]);
+    let vault_ref = begin(&mut members, &document);
+    let mut inbox = Inbox::new();
+    let mut tape = Vec::new();
+    let mut delayed = BTreeMap::new();
+    for _ in 0..6 {
+        for m in &mut members {
+            let mut inputs = inbox.remove(&m.id).unwrap_or_default();
+            if m.id == 1 {
+                inputs.retain(|input| {
+                    if DkgWire::parse(input.bytes.clone()).unwrap().kind() == DkgWireKind::Certificate {
+                        delayed.insert(input.sender, input.clone());
+                        false
+                    } else { true }
+                });
+            }
+            let out = m.step(&vault_ref, &inputs).unwrap();
+            route(m.id, out, 3, &mut inbox, &mut tape);
+        }
+    }
+    assert_eq!(phase(&members[0]), DkgPhase::Certificate);
+    let share = members[0].signer.open_key().unwrap().serialize().unwrap();
+    members[0].step(&vault_ref, &[delayed.remove(&2).unwrap()]).unwrap();
+    members[0].reopen();
+    assert_eq!(phase(&members[0]), DkgPhase::Certificate);
+    assert!(matches!(members[0].release(), Err(SignerError::NotReady)));
+    let certificate = delayed.remove(&3).unwrap();
+    let mut forged = certificate.clone();
+    *forged.bytes.last_mut().unwrap() ^= 1;
+    assert!(matches!(members[0].step(&vault_ref, &[forged]), Err(SignerError::MessageRefused(_))));
+    members[0].step(&vault_ref, &[certificate]).unwrap();
+    assert_eq!(phase(&members[0]), DkgPhase::Certified);
+    assert_eq!(members[0].signer.open_key().unwrap().serialize().unwrap(), share);
+    complete(&mut members, &vault_ref, &mut tape);
+}
+
+#[test]
 fn abandoned_setup_is_wiped_and_final() {
     let vault = [65u8; 32];
     let (mut members, document) = setup_members(2, 3, vault);

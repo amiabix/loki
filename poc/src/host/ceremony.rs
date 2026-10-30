@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -30,12 +30,11 @@ use crate::{
     setup_transport::{Identity, PublicIdentity},
     signer::{
         backup::BackupArtifact,
-        coordination::{member_dkg_step, redeliver_dkg, relay_dkg},
-        local::{BackupDevice, DevicePrompts, LocalSigner, RosterDecision, SignerError},
+        local::{BackupDevice, DevicePrompts, LocalSigner, RosterDecision},
         Network, Signer,
     },
     state::MemberDir,
-    transport::{FrostdLoginKey, FrostdTransport, Outbound, Peer, RelayLog, Transport},
+    transport::{FrostdLoginKey, FrostdTransport, Peer, RelayLog, Transport},
     vault, zip2005,
 };
 
@@ -229,6 +228,8 @@ struct Ceremony {
     coordinator_peer: Option<String>,
     #[serde(default)]
     vs_session_id: Option<Uuid>,
+    #[serde(default)]
+    birth_height: Option<u32>,
     dkg_started: bool,
     error: Option<String>,
 }
@@ -499,6 +500,7 @@ pub(super) async fn create(State(st): State<Shared>, Json(body): Json<Value>) ->
             session_id: None,
             coordinator_peer: None,
             vs_session_id: None,
+            birth_height: None,
             dkg_started: false,
             error: None,
         };
@@ -584,6 +586,7 @@ pub(super) async fn join(State(st): State<Shared>, Json(body): Json<Value>) -> R
             session_id: None,
             coordinator_peer: None,
             vs_session_id: None,
+            birth_height: None,
             dkg_started: false,
             error: None,
         };
@@ -834,8 +837,7 @@ pub(super) fn spawn_auto_resume(st: Shared) {
                     let _ = resume(State(st.clone()), Json(json!({"vault":vault}))).await;
                 }
             }
-            // Short interval: a DKG's in-process coordination window is ~60s, so an interrupted
-            // member must rejoin quickly or the others give up. The scan is a cheap dir walk.
+            // Reopen saved DKG state after a transient error or the bounded wait expires.
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
@@ -1002,10 +1004,20 @@ pub(super) async fn session(
         if c.my_slot != 1 {
             return Err("not creator".into());
         }
+        let mut birth_height = c.birth_height;
+        let store = dir(&data, &vault)?;
+        if birth_height.is_none() && store.exists("vault.sealed") {
+            // Completed ceremonies from older hosts kept the height only in the vault.
+            #[derive(Deserialize)]
+            struct VaultHeight { birth_height: u32 }
+            let raw = Zeroizing::new(store.read_sealed("vault.sealed", &pass).map_err(|e| e.to_string())?);
+            birth_height = Some(serde_json::from_slice::<VaultHeight>(&raw).map_err(|e| e.to_string())?.birth_height);
+        }
         Ok(json!({
             "session_id": c.session_id.ok_or("session pending")?,
             "coordinator_peer": c.coordinator_peer,
             "vs_session_id": c.vs_session_id,
+            "birth_height": birth_height,
         }))
     })
     .await;
@@ -1072,12 +1084,24 @@ fn claim_dkg(st: &Shared, data: &Path, pass: &str, vault_id: &str)
     }
     let resuming = c.dkg_started;
     c.dkg_started = true;
+    c.error = None;
     save(data, pass, &c)?;
     active.insert(vault_id.to_owned());
     if resuming {
         eprintln!("ceremony DKG: resuming {vault_id}");
     }
     Ok(Some((c, DkgRunner { st: st.clone(), vault: vault_id.to_owned() })))
+}
+
+fn dkg_coordinator(data: &Path, pass: &str, vault_id: &str) -> Result<Identity, String> {
+    let store = dir(data, vault_id)?;
+    if !store.exists("dkg-coordinator.sealed") {
+        let identity = Identity::new(0);
+        let raw = Zeroizing::new(identity.to_secret_bytes());
+        store.write_sealed("dkg-coordinator.sealed", &*raw, pass).map_err(|e| e.to_string())?;
+    }
+    let raw = Zeroizing::new(store.read_sealed("dkg-coordinator.sealed", pass).map_err(|e| e.to_string())?);
+    Identity::from_secret_bytes(&raw)
 }
 
 fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result<Value, String> {
@@ -1088,72 +1112,7 @@ fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result
         let me = identity(data, pass, c.my_slot)?;
         let roster = roster_of(&c)?;
         let network = VaultNetwork::parse(&st.config.network)?;
-        let birth_height = match network {
-            VaultNetwork::Regtest => 2,
-            VaultNetwork::Testnet => {
-                let url = st.config.lightwalletd.as_deref().ok_or("Testnet vault requires a lightwalletd URL")?;
-                let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-                let channel = runtime.block_on(crate::wallet_store::lightwalletd_endpoint(url)?.connect())
-                    .map_err(|e| format!("connect to lightwalletd: {e}"))?;
-                let mut client = crate::wallet_store::Lightwalletd::new(channel);
-                let info = runtime.block_on(client.get_lightd_info(zcash_client_backend::proto::service::Empty {}))
-                    .map_err(|e| format!("lightwalletd info: {e}"))?.into_inner();
-                if info.chain_name != "test"
-                    || Some(info.sapling_activation_height) != network.activation_height(zcash_protocol::consensus::NetworkUpgrade::Sapling).map(u64::from) {
-                    return Err("lightwalletd serves another chain".into());
-                }
-                u32::try_from(info.block_height).map_err(|_| "chain height overflow")?
-            }
-        };
-        let peers: BTreeMap<u16, Peer> = roster.members.values()
-            .map(|identity| (identity.id, Peer(identity.encryption))).collect();
         let identity_secret = Zeroizing::new(me.to_secret_bytes());
-        let secret: [u8; 32] = identity_secret[34..]
-            .try_into().map_err(|_| "identity secret length")?;
-        let mut transport = FrostdTransport::new(
-            &c.frostd_url, FrostdLoginKey::from_secret_bytes(secret),
-        ).map_err(|e| e.to_string())?;
-        let (session_id, coordinator, coordinator_peer) = if c.my_slot == 1 {
-            // frostd requires a distinct session opener; id 0 is not a DKG member.
-            let coord = Identity::new(0);
-            let raw = Zeroizing::new(coord.to_secret_bytes());
-            let coord_secret: [u8; 32] = raw[34..].try_into()
-                .map_err(|_| "coordinator secret length")?;
-            let mut coord_tx = FrostdTransport::new(
-                &c.frostd_url, FrostdLoginKey::from_secret_bytes(coord_secret),
-            ).map_err(|e| e.to_string())?;
-            let coord_ch = coord_tx.open(&roster.peer_list(), 255)
-                .map_err(|e| e.to_string())?;
-            let id = coord_ch.session_id();
-            let peer = Peer(coord.public().encryption);
-            c.session_id = Some(id);
-            c.coordinator_peer = Some(hex::encode(peer.0));
-            {
-                let _guard = st.ceremony.lock().map_err(|e| e.to_string())?;
-                save(data, pass, &c)?;
-            }
-            (id, Some((coord_tx, coord_ch)), peer)
-        } else {
-            let mut found = None;
-            for _ in 0..200 {
-                if let Ok(response) = peer_request(
-                    "GET", &format!("{}/api/session?vault={}", c.creator_base_url, c.vault), None,
-                ) {
-                    if let (Some(id), Some(peer)) = (
-                        response["session_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()),
-                        response["coordinator_peer"].as_str().and_then(|s| hex::decode(s).ok())
-                            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok()),
-                    ) {
-                        found = Some((id, Peer(peer)));
-                        break;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            let (id, peer) = found.ok_or("creator session not available")?;
-            (id, None, peer)
-        };
-        let channel = transport.join(session_id).map_err(|e| e.to_string())?;
         let signer_dir = signer_dir(data, vault_id)?;
         let se = st.config.open_secure_element(&signer_dir, pass)?;
         let signer_network = match network {
@@ -1186,6 +1145,98 @@ fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result
             return Err("signer identity differs from enrolled member".into());
         }
         let session = connection.session;
+        // One hour per runner, including waiting for the creator; expiry only pauses setup.
+        let deadline = Instant::now() + Duration::from_secs(60 * 60);
+        let saved_height = signer.setup_birth_height();
+        let observed_height = match network {
+            VaultNetwork::Regtest => 2,
+            VaultNetwork::Testnet => {
+                let url = st.config.lightwalletd.as_deref().ok_or("Testnet vault requires a lightwalletd URL")?;
+                let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+                let channel = runtime.block_on(crate::wallet_store::lightwalletd_endpoint(url)?.connect())
+                    .map_err(|e| format!("connect to lightwalletd: {e}"))?;
+                let mut client = crate::wallet_store::Lightwalletd::new(channel);
+                let info = runtime.block_on(client.get_lightd_info(zcash_client_backend::proto::service::Empty {}))
+                    .map_err(|e| format!("lightwalletd info: {e}"))?.into_inner();
+                if info.chain_name != "test"
+                    || Some(info.sapling_activation_height) != network.activation_height(zcash_protocol::consensus::NetworkUpgrade::Sapling).map(u64::from) {
+                    return Err("lightwalletd serves another chain".into());
+                }
+                u32::try_from(info.block_height).map_err(|_| "chain height overflow")?
+            }
+        };
+        let mut birth_height = c.birth_height.or(saved_height);
+        if c.my_slot == 1 && birth_height.is_none() {
+            birth_height = Some(observed_height);
+        }
+        let peers: BTreeMap<u16, Peer> = roster.members.values()
+            .map(|identity| (identity.id, Peer(identity.encryption))).collect();
+        let secret: [u8; 32] = identity_secret[34..]
+            .try_into().map_err(|_| "identity secret length")?;
+        let mut transport = FrostdTransport::new(
+            &c.frostd_url, FrostdLoginKey::from_secret_bytes(secret),
+        ).map_err(|e| e.to_string())?;
+        let (session_id, coordinator, coordinator_peer) = if c.my_slot == 1 {
+            // frostd requires a distinct session opener; id 0 is not a DKG member.
+            let coord = dkg_coordinator(data, pass, vault_id)?;
+            let raw = Zeroizing::new(coord.to_secret_bytes());
+            let coord_secret: [u8; 32] = raw[34..].try_into()
+                .map_err(|_| "coordinator secret length")?;
+            let mut coord_tx = FrostdTransport::new(
+                &c.frostd_url, FrostdLoginKey::from_secret_bytes(coord_secret),
+            ).map_err(|e| e.to_string())?;
+            let peer = Peer(coord.public().encryption);
+            let coord_ch = match c.session_id.filter(|_| c.coordinator_peer.as_deref() == Some(&hex::encode(peer.0))) {
+                Some(id) => coord_tx.join(id),
+                None => coord_tx.open(&roster.peer_list(), 255),
+            }.map_err(|e| e.to_string())?;
+            let id = coord_ch.session_id();
+            c.birth_height = birth_height;
+            c.session_id = Some(id);
+            c.coordinator_peer = Some(hex::encode(peer.0));
+            {
+                let _guard = st.ceremony.lock().map_err(|e| e.to_string())?;
+                save(data, pass, &c)?;
+            }
+            (id, Some((coord_tx, coord_ch)), peer)
+        } else {
+            let mut found = None;
+            while Instant::now() < deadline {
+                if let Ok(response) = peer_request(
+                    "GET", &format!("{}/api/session?vault={}", c.creator_base_url, c.vault), None,
+                ) {
+                    if let (Some(id), Some(peer)) = (
+                        response["session_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()),
+                        response["coordinator_peer"].as_str().and_then(|s| hex::decode(s).ok())
+                            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok()),
+                    ) {
+                        birth_height = match network {
+                            VaultNetwork::Regtest => Some(2),
+                            VaultNetwork::Testnet => response["birth_height"].as_u64()
+                                .and_then(|height| u32::try_from(height).ok()),
+                        };
+                        if birth_height.is_some() {
+                            found = Some((id, Peer(peer)));
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let (id, peer) = found.ok_or("creator session not available")?;
+            (id, None, peer)
+        };
+        let birth_height = birth_height.ok_or("creator birth height not available")?;
+        if c.birth_height.is_some_and(|height| height != birth_height)
+            || saved_height.is_some_and(|height| height != birth_height) {
+            return Err("creator birth height differs from the saved setup roster".into());
+        }
+        c.birth_height = Some(birth_height);
+        {
+            let _guard = st.ceremony.lock().map_err(|e| e.to_string())?;
+            save(data, pass, &c)?;
+        }
+        let channel = transport.join(session_id).map_err(|e| e.to_string())?;
         let document = json!({
             "vault": c.vault, "threshold": c.threshold, "setup_version": 2,
             "network": network.label(),
@@ -1208,37 +1259,11 @@ fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result
             Some(RelayLog::open(&dir(data, vault_id)?.path().join("dkg-relay"), c.members)
                 .map_err(|e| e.to_string())?)
         } else { None };
-        if let (Some((coord_tx, coord_ch)), Some(log)) = (&coordinator, &log) {
-            redeliver_dkg(log, coord_tx, coord_ch, &peers)?;
-        }
-        let mut backed_up = false;
-        let mut ready = false;
-        for _ in 0..1200 {
-            if let (Some((coord_tx, coord_ch)), Some(log)) = (&coordinator, &mut log) {
-                relay_dkg(log, coord_tx, coord_ch, &peers)?;
-            }
-            member_dkg_step(&mut signer, &session, &vault_ref, &transport, &channel, &coordinator_peer)?;
-            if !backed_up {
-                match signer.backup(&session) {
-                    Ok(wires) => {
-                        for wire in wires {
-                            transport.send(&channel, &[], &Outbound::Dkg(wire))
-                                .map_err(|e| e.to_string())?;
-                        }
-                        backed_up = true;
-                    }
-                    Err(SignerError::NotReady) => {}
-                    Err(e) => return Err(format!("backup: {e}")),
-                }
-            }
-            if let (Some((coord_tx, coord_ch)), Some(log)) = (&coordinator, &mut log) {
-                relay_dkg(log, coord_tx, coord_ch, &peers)?;
-            }
-            ready = signer.list_vaults(&session).map_err(|e| e.to_string())?[0].ready;
-            if ready { break; }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        if !ready { return Err("DKG receipts did not complete".into()); }
+        crate::signer::coordination::drive_dkg(
+            &mut signer, &session, &vault_ref, &transport, &channel, &coordinator_peer,
+            coordinator.as_ref().map(|(tx, ch)| (tx, ch)), log.as_mut(), &peers,
+            deadline,
+        )?;
         if let Some(log) = log {
             if log.active() { log.delete().map_err(|e| e.to_string())?; }
         }
@@ -1281,7 +1306,7 @@ mod tests {
             my_slot: 1, creator_base_url: String::new(), frostd_url: String::new(),
             slots: BTreeMap::new(), fingerprint: None, agreed: (1..=3).collect(),
             session_id: None, coordinator_peer: None, vs_session_id: None,
-            dkg_started, error: None,
+            birth_height: None, dkg_started, error: None,
         };
         save(&data, "pass", &c).unwrap();
         let st = std::sync::Arc::new(AppState::new(Config {
@@ -1292,6 +1317,47 @@ mod tests {
             peers: BTreeMap::new(),
         }));
         (st, c)
+    }
+
+    #[tokio::test]
+    async fn creator_session_publishes_saved_birth_height_to_late_members() {
+        let (st, mut c) = dkg_fixture(true);
+        c.session_id = Some(Uuid::new_v4());
+        c.coordinator_peer = Some(hex::encode([4; 32]));
+        let mut saved = serde_json::to_value(&c).unwrap();
+        saved["birth_height"] = json!(3_000_000);
+        let c: Ceremony = serde_json::from_value(saved.clone()).unwrap();
+        save(&st.config.data, "pass", &c).unwrap();
+        *st.session.write().await = Some(Session {
+            passphrase: Zeroizing::new("pass".into()), data: st.config.data.clone(),
+        });
+        let reply = session(State(st.clone()), Query(BTreeMap::from([("vault".into(), c.vault)]))).await;
+        assert_eq!(reply.0, StatusCode::OK);
+        assert_eq!(reply.1 .0["birth_height"], 3_000_000);
+
+        // A creator that finished under the old host has the height only in vault.sealed.
+        saved.as_object_mut().unwrap().remove("birth_height");
+        let c: Ceremony = serde_json::from_value(saved).unwrap();
+        save(&st.config.data, "pass", &c).unwrap();
+        dir(&st.config.data, &c.vault).unwrap().write_sealed(
+            "vault.sealed", br#"{"birth_height":3000000}"#, "pass",
+        ).unwrap();
+        let reply = session(State(st.clone()), Query(BTreeMap::from([("vault".into(), c.vault)]))).await;
+        assert_eq!(reply.0, StatusCode::OK);
+        assert_eq!(reply.1 .0["birth_height"], 3_000_000);
+        std::fs::remove_dir_all(&st.config.data).unwrap();
+    }
+
+    #[test]
+    fn dkg_coordinator_identity_survives_resume_and_rejects_wrong_passphrase() {
+        let (st, c) = dkg_fixture(true);
+        let first = dkg_coordinator(&st.config.data, "pass", &c.vault).unwrap().public();
+        let again = dkg_coordinator(&st.config.data, "pass", &c.vault).unwrap().public();
+        assert_eq!(first, again);
+        assert_eq!(first.id, 0);
+        assert!(dkg_coordinator(&st.config.data, "wrong", &c.vault).is_err());
+        assert_eq!(dkg_coordinator(&st.config.data, "pass", &c.vault).unwrap().public(), first);
+        std::fs::remove_dir_all(&st.config.data).unwrap();
     }
 
     #[tokio::test]
@@ -1504,6 +1570,7 @@ mod tests {
             session_id: None,
             coordinator_peer: None,
             vs_session_id: None,
+            birth_height: None,
             dkg_started: false,
             error: None,
         };
@@ -1528,7 +1595,7 @@ mod tests {
             my_slot: 1, creator_base_url: String::new(), frostd_url: String::new(),
             slots, fingerprint: Some("fingerprint".into()), agreed: BTreeSet::new(),
             session_id: None, coordinator_peer: None, vs_session_id: None,
-            dkg_started: true, error: None,
+            birth_height: None, dkg_started: true, error: None,
         };
         save(&data, "pass", &ceremony).unwrap();
         let st = std::sync::Arc::new(AppState::new(Config {

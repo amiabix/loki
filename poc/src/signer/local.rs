@@ -856,6 +856,11 @@ impl<SE: SecureElement> LocalSigner<SE> {
         self.vault_fvk = Some(share.fvk);
     }
 
+    /// Preserve the agreed height when resuming a hosted ceremony saved by an older host.
+    pub(crate) fn setup_birth_height(&self) -> Option<u32> {
+        self.roster.as_ref().and_then(|(roster, _)| roster.birth_height)
+    }
+
     /// Check a share born in (or reloaded for) the certified setup: it must match the
     /// setup's group key and `vs`; the viewing key is derived from the real `vs`.
     #[allow(clippy::too_many_arguments)]

@@ -236,6 +236,79 @@ impl Member {
     }
 }
 
+#[test]
+fn staggered_dkg_waits_past_old_window_and_reopens_saved_shares() {
+    use loki_poc::signer::coordination::drive_dkg;
+    use std::time::Instant;
+
+    let relay = MemoryRelay::default();
+    let coordinator_peer = Peer(Identity::new(0).public().encryption);
+    let mut coordinator = MemoryTransport {
+        payment: None, relay: relay.clone(), me: coordinator_peer.clone(),
+    };
+    let mut members: Vec<_> = (1..=3).map(|id| Member::create(id, [0x6b; 32])).collect();
+    let identities: Vec<_> = members.iter_mut().map(|m| {
+        let connection = m.signer.connect(ORIGIN, Network::Regtest, b"roster").unwrap();
+        m.session = connection.session;
+        connection.member
+    }).collect();
+    let peers: BTreeMap<_, _> = identities.iter().map(|p| (p.id, Peer(p.encryption))).collect();
+    coordinator.open(&peers.values().cloned().collect::<Vec<_>>(), 255).unwrap();
+    let document = serde_json::to_vec(&serde_json::json!({
+        "vault": hex::encode([0x6b; 32]), "threshold": 2, "setup_version": 2,
+        "members": identities.iter().map(|p| serde_json::json!({
+            "id": p.id, "signing": hex::encode(p.signing), "encryption": hex::encode(p.encryption),
+        })).collect::<Vec<_>>(),
+    })).unwrap();
+    let log_dir = tempdir("staggered-relay");
+    let started = Instant::now();
+    let handles: Vec<_> = members.into_iter().enumerate().map(|(index, mut m)| {
+        let (relay, peers, coordinator_peer, document, log_dir) = (
+            relay.clone(), peers.clone(), coordinator_peer.clone(), document.clone(), log_dir.clone(),
+        );
+        std::thread::spawn(move || {
+            // A real delay beyond the former 1200 * 50ms rendezvous window.
+            if index == 2 { std::thread::sleep(Duration::from_secs(180)); }
+            let vault = m.signer.dkg_begin(&m.session, &document).unwrap();
+            let transport = MemoryTransport { payment: None, relay: relay.clone(), me: peers[&m.id].clone() };
+            let coord = MemoryTransport { payment: None, relay, me: coordinator_peer.clone() };
+            let mut log = (index == 0).then(|| RelayLog::open(&log_dir, 3).unwrap());
+            drive_dkg(
+                &mut m.signer, &m.session, &vault, &transport, &(), &coordinator_peer,
+                (index == 0).then_some((&coord, &())), log.as_mut(), &peers,
+                started + Duration::from_secs(210),
+            ).unwrap_or_else(|error| panic!("member {} after {:?}: {error}", m.id, started.elapsed()));
+            assert!(m.ready());
+            let before = m.signer.hosted_material().unwrap().0.serialize().unwrap();
+            let address = m.signer.release_address(&m.session).unwrap().address;
+            m.restart();
+            assert!(m.ready());
+            assert_eq!(m.signer.hosted_material().unwrap().0.serialize().unwrap(), before);
+            assert_eq!(m.signer.release_address(&m.session).unwrap().address, address);
+            m
+        })
+    }).collect();
+    let mut members: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let addresses: Vec<_> = members.iter_mut().map(|m| m.signer.release_address(&m.session).unwrap().address).collect();
+    assert!(addresses.iter().all(|a| a == &addresses[0]));
+    let material: Vec<_> = members.iter().map(|m| m.signer.hosted_material().unwrap()).collect();
+    assert!(material.iter().all(|(_, public, vs)| public == &material[0].1 && **vs == *material[0].2));
+    let (nonce1, commit1) = frost::round1::commit(material[0].0.signing_share(), &mut rand_core::OsRng);
+    let (nonce2, commit2) = frost::round1::commit(material[1].0.signing_share(), &mut rand_core::OsRng);
+    let ids = [frost::Identifier::try_from(1u16).unwrap(), frost::Identifier::try_from(2u16).unwrap()];
+    let message = b"staggered DKG shares sign together";
+    let package = frost::SigningPackage::new(BTreeMap::from([(ids[0], commit1), (ids[1], commit2)]), message);
+    let shares = BTreeMap::from([
+        (ids[0], frost::round2::sign(&package, &nonce1, &material[0].0).unwrap()),
+        (ids[1], frost::round2::sign(&package, &nonce2, &material[1].0).unwrap()),
+    ]);
+    let signature = frost::aggregate(&package, &shares, &material[0].1).unwrap();
+    material[0].1.verifying_key().verify(message, &signature).unwrap();
+    eprintln!("staggered DKG: third member joined at +180s; all ready after {:?}; address {}", started.elapsed(), addresses[0]);
+    for m in members { std::fs::remove_dir_all(m.dir).unwrap(); }
+    std::fs::remove_dir_all(log_dir).unwrap();
+}
+
 /// Poll until `want` messages arrived (frostd is store-and-forward).
 fn recv_until<T: Transport>(t: &T, ch: &T::Channel, coordinator: bool, want: usize) -> Vec<Incoming>
 where
