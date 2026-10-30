@@ -910,6 +910,16 @@ function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
       /* clipboard denied (e.g. non-HTTPS) — the link is still shown to copy manually */
     }
   };
+  // A joiner's status carries no invite list (only the creator holds it), so an empty
+  // array here means the viewer has already joined and is just waiting for the others.
+  if (invites.length === 0) {
+    return (
+      <p className="text-sm text-muted">
+        You&apos;re in. Waiting for the other members to join — the ceremony advances
+        automatically once everyone has joined.
+      </p>
+    );
+  }
   const joined = invites.filter((i) => i.joined).length;
   return (
     <div className="space-y-3">
@@ -1167,7 +1177,7 @@ function VaultOverview({
     let active = true;
     // Load independently: a hosted vault's balance can be unavailable (needs a scan /
     // roster the signer can't open), but the address must still render.
-    api<{ address: string }>("address", { vault: vault.vault })
+    api<{ address: string }>(`address?vault=${vault.vault}`)
       .then((r) => active && setAddress(r.address))
       .catch((e) => active && setLoadErr((e as Error).message));
     api<{ balance_zat: number }>("balance", { vault: vault.vault })
