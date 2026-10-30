@@ -386,6 +386,8 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [usePass, setUsePass] = useState(false);
   const [recoveryWords, setRecoveryWords] = useState<string[] | null>(null);
   const [copiedWords, setCopiedWords] = useState(false);
+  // New account: hold the key on the hosted demo signer, or on your own device's Secure Enclave.
+  const [signerChoice, setSignerChoice] = useState<"hosted" | "device">("hosted");
   const copyWords = async () => {
     try {
       await navigator.clipboard.writeText(recoveryWords?.join(" ") ?? "");
@@ -525,6 +527,26 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
           )}
         </p>
         {claiming && (
+          <div className="mb-5 grid grid-cols-2 gap-2 text-left">
+            <button
+              type="button"
+              onClick={() => setSignerChoice("hosted")}
+              className={`glass rounded-2xl p-3 transition ${signerChoice === "hosted" ? "border-mint/60" : "opacity-60 hover:opacity-100"}`}
+            >
+              <div className="text-xs font-medium text-foreground">Hosted signer</div>
+              <div className="mt-0.5 text-[11px] text-muted">Zero install · this browser</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSignerChoice("device")}
+              className={`glass rounded-2xl p-3 transition ${signerChoice === "device" ? "border-mint/60" : "opacity-60 hover:opacity-100"}`}
+            >
+              <div className="text-xs font-medium text-foreground">My device 🔒</div>
+              <div className="mt-0.5 text-[11px] text-muted">Secure Enclave · Face ID</div>
+            </button>
+          </div>
+        )}
+        {claiming && signerChoice === "hosted" && (
           <p className="mb-6 text-xs leading-relaxed text-muted">
             Testnet demo — <span className="text-amber">not real funds</span>. This browser becomes your
             signer; your passphrase unlocks it on this device and never leaves it in the clear.
@@ -532,7 +554,20 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
         )}
 
         <div className="space-y-4">
-          {noOpen ? (
+          {claiming && signerChoice === "device" ? (
+            <div className="rounded-2xl border border-mint/30 bg-mint/5 p-4 text-left text-xs leading-relaxed text-muted">
+              <p className="mb-2 text-sm font-medium text-foreground">Your keys, in your Secure Enclave</p>
+              <p>
+                Your FROST share is generated and sealed inside <span className="text-foreground">this device&apos;s Secure Enclave</span>,
+                unlocked by Face&nbsp;ID. It never leaves the hardware, and no server ever holds it —
+                you run your own signer and join vaults over the relay.
+              </p>
+              <p className="mt-2 text-[11px]">
+                Runs the native signer app on your Mac or phone. Ask the Loki operator for your one-command
+                setup; you&apos;ll then onboard here and see the <span className="text-mint">🔒 Secure Enclave</span> badge.
+              </p>
+            </div>
+          ) : noOpen ? (
             <p className="rounded-2xl border border-amber/30 bg-amber/10 px-4 py-3 text-sm text-amber">
               Every signer is in use right now — check back shortly.
             </p>
