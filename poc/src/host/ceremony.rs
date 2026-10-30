@@ -695,12 +695,15 @@ pub(super) async fn roster(
             return Err("not creator".into());
         }
         let fingerprint = c.fingerprint.ok_or("roster pending")?;
+        // The creator is the only node that aggregates every member's agreement, so it also
+        // reports the agreed set — joiners merge it to show the full Compare-roster state.
+        let agreed: Vec<u16> = c.agreed.iter().copied().collect();
         let roster: BTreeMap<_, _> = c
             .slots
             .into_iter()
             .map(|(slot, s)| (slot, s.identity))
             .collect();
-        Ok(json!({"fingerprint":fingerprint,"roster":roster}))
+        Ok(json!({"fingerprint":fingerprint,"roster":roster,"agreed":agreed}))
     })
     .await;
     if reply.1 .0["error"] == "roster pending" {
@@ -753,6 +756,13 @@ fn refresh_roster(c: &mut Ceremony) -> Result<(), String> {
         return Err("roster fingerprint mismatch".into());
     }
     c.fingerprint = Some(actual);
+    // Merge the creator's aggregated agreement so a joiner's Compare-roster shows everyone, not
+    // just itself. Grow-only: we never drop this member's own agreement on a stale fetch.
+    if let Some(agreed) = remote["agreed"].as_array() {
+        for slot in agreed.iter().filter_map(|v| v.as_u64()).filter_map(|n| u16::try_from(n).ok()) {
+            c.agreed.insert(slot);
+        }
+    }
     Ok(())
 }
 
