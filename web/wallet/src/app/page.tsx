@@ -382,6 +382,16 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [enableBio, setEnableBio] = useState(true);
   const [usePass, setUsePass] = useState(false);
   const [recoveryWords, setRecoveryWords] = useState<string[] | null>(null);
+  const [copiedWords, setCopiedWords] = useState(false);
+  const copyWords = async () => {
+    try {
+      await navigator.clipboard.writeText(recoveryWords?.join(" ") ?? "");
+      setCopiedWords(true);
+      setTimeout(() => setCopiedWords(false), 1500);
+    } catch {
+      /* clipboard denied (e.g. non-HTTPS) — the words are still shown to copy manually */
+    }
+  };
 
   useEffect(() => {
     setBio(passkey.supported());
@@ -459,10 +469,18 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
             your account on a new device. They are shown only once — save them before leaving
             this screen and never share them with anyone.
           </p>
-          <div className="my-6 grid grid-cols-2 gap-x-3 gap-y-2 rounded-xl border border-white/10 bg-black/30 p-3 text-left font-mono text-xs sm:grid-cols-3">
-            {recoveryWords.map((word, i) => (
-              <span key={i}><span className="text-muted">{i + 1}.</span> {word}</span>
-            ))}
+          <div className="mb-3 mt-6 rounded-xl border border-white/10 bg-black/30 p-3">
+            <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-left font-mono text-xs sm:grid-cols-3">
+              {recoveryWords.map((word, i) => (
+                <span key={i}><span className="text-muted">{i + 1}.</span> {word}</span>
+              ))}
+            </div>
+            <button
+              onClick={copyWords}
+              className="mt-3 w-full rounded-full border border-white/15 py-2 text-xs text-muted transition hover:bg-white/10 hover:text-white"
+            >
+              {copiedWords ? "✓ Copied to clipboard" : "Copy phrase"}
+            </button>
           </div>
           <Btn onClick={() => { setRecoveryWords(null); onLoggedIn(); }}>
             I&apos;ve written them down
