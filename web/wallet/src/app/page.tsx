@@ -403,6 +403,16 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
     listSlots().then(setSlots).catch(() => {}).finally(() => setChecked(true));
   }, []);
 
+  // A remembered identity whose slot is now unclaimed means the account is gone (the server was
+  // reset, or this slot was never really claimed) — forget it so the user starts fresh instead of
+  // looping on "invalid login" against a profile that no longer exists.
+  useEffect(() => {
+    if (checked && me && slots.find((s) => s.id === me.slot)?.available) {
+      try { localStorage.removeItem("loki_me"); } catch {}
+      setMe(null);
+    }
+  }, [checked, me, slots]);
+
   const claiming = !me;
   // Returning: your own signer. New: the next free one, assigned behind the scenes.
   const member = me ? me.slot : slots.find((s) => s.available)?.id ?? null;
