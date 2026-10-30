@@ -90,6 +90,7 @@ impl FrostdLoginKey {
 /// ```compile_fail
 /// let candidate = loki_poc::signer::CandidatePczt(vec![0u8; 200]);
 /// ```
+#[derive(Clone)]
 pub enum Outbound {
     /// A setup message produced by the signer.
     Dkg(DkgWire),
@@ -99,7 +100,9 @@ pub enum Outbound {
     Candidate(crate::signer::CandidatePczt),
     /// One signing package per lane; its sighash identifies the transaction.
     Package(Vec<frost::SigningPackage>),
-    /// One rerandomizer seed/alpha per lane; keep the vault-to-spend linkage private.
+    /// Proposer-only randomizers, distinguished from round-two seeds on redelivery.
+    Randomizers(Vec<[u8; 32]>),
+    /// One rerandomizer seed per lane; keep the vault-to-spend linkage private.
     RandomizerSeed(Vec<[u8; 32]>),
     /// One signature share per lane.
     Share(Vec<frost::round2::SignatureShare>),
@@ -164,6 +167,11 @@ impl Outbound {
                     .map_err(encoding)?;
                 Ok(encode_batch(&blobs))
             }
+            Self::Randomizers(items) => {
+                let mut bytes = b"LOKIALP1".to_vec();
+                bytes.extend(encode_batch(&items.iter().map(|s| s.to_vec()).collect::<Vec<_>>()));
+                Ok(bytes)
+            }
             Self::RandomizerSeed(items) => {
                 Ok(encode_batch(&items.iter().map(|s| s.to_vec()).collect::<Vec<_>>()))
             }
@@ -212,7 +220,7 @@ impl PaymentEncryption {
             .ok_or_else(|| TransportError::Auth("peer outside payment roster".into()))
     }
 
-    pub(crate) fn seal(&self, recipient: &Peer, message: &Outbound) -> Result<Vec<u8>, TransportError> {
+    pub fn seal(&self, recipient: &Peer, message: &Outbound) -> Result<Vec<u8>, TransportError> {
         let recipient = self.member(recipient)?;
         if matches!(message, Outbound::Commitments(_)) {
             return message.to_bytes();
@@ -221,7 +229,7 @@ impl PaymentEncryption {
         self.identity.seal_payment(recipient, &self.context, &body).map_err(TransportError::Auth)
     }
 
-    pub(crate) fn open(&self, sender: &Peer, wire: &[u8]) -> Result<Vec<u8>, TransportError> {
+    pub fn open(&self, sender: &Peer, wire: &[u8]) -> Result<Vec<u8>, TransportError> {
         let sender = self.member(sender)?;
         // The only accepted plaintext payment artifact is a canonical batch of
         // public nonce commitments. PCZTs, packages, scalars and seeds fail closed.
@@ -751,7 +759,7 @@ mod tests {
         let share = frost::round2::sign(&package, &nonces[0], &keys[0]).unwrap();
         let from = Peer(coordinator.public().encryption);
         let to = Peer(member.public().encryption);
-        for message in [Outbound::Package(vec![package]), Outbound::RandomizerSeed(vec![[7; 32]]), Outbound::Share(vec![share])] {
+        for message in [Outbound::Package(vec![package]), Outbound::Randomizers(vec![[6; 32]]), Outbound::RandomizerSeed(vec![[7; 32]]), Outbound::Share(vec![share])] {
             let plain = message.encode_plaintext().unwrap();
             assert!(message.to_bytes().is_err());
             assert!(receiver.open(&from, &plain).is_err());

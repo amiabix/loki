@@ -6,13 +6,13 @@ use std::{
 
 use loki_poc::candidate::{quote_fee, CandidateInputs};
 use loki_poc::network::VaultNetwork;
-use loki_poc::payment_transport::{coordinate, signer_loop};
+use loki_poc::payment_transport::{coordinate_resumable, signer_loop_resumable, Progress, SigningRun};
 use loki_poc::setup_transport::Identity;
 use loki_poc::signer::{
     local::LocalSigner, secure_element::SoftwareSecureElement, CandidateRef, Network,
     PublicPaymentParams, Signer,
 };
-use loki_poc::transport::{FrostdLoginKey, FrostdTransport, Incoming, Outbound, Peer, Transport};
+use loki_poc::transport::{FrostdLoginKey, FrostdTransport, Incoming, Outbound, PaymentEncryption, Peer, Transport};
 use loki_poc::zip2005;
 use orchard::{
     keys::{FullViewingKey, Scope},
@@ -24,8 +24,8 @@ use reddsa_frost::frost::redpallas as frost;
 use uuid::Uuid;
 use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
 
-#[derive(Clone)]
 struct MemoryTransport {
+    payment: Option<PaymentEncryption>,
     me: Peer,
     coordinator: Peer,
     inboxes: Arc<Mutex<BTreeMap<[u8; 32], Vec<Incoming>>>>,
@@ -42,7 +42,6 @@ impl Transport for MemoryTransport {
         Ok(session)
     }
     fn send(&self, _channel: &Uuid, to: &[Peer], message: &Outbound) -> Result<(), String> {
-        let message = message.to_bytes().map_err(|e| e.to_string())?;
         let recipients = if to.is_empty() {
             std::slice::from_ref(&self.coordinator)
         } else {
@@ -52,7 +51,7 @@ impl Transport for MemoryTransport {
         for recipient in recipients {
             inboxes.entry(recipient.0).or_default().push(Incoming {
                 from: self.me.clone(),
-                message: message.clone(),
+                message: self.payment.as_ref().unwrap().seal(recipient, message).map_err(|e| e.to_string())?,
             });
         }
         Ok(())
@@ -63,7 +62,9 @@ impl Transport for MemoryTransport {
             .lock()
             .unwrap()
             .remove(&self.me.0)
-            .unwrap_or_default())
+            .unwrap_or_default().into_iter().map(|incoming| {
+                Ok(Incoming { message: self.payment.as_ref().unwrap().open(&incoming.from, &incoming.message).map_err(|e| e.to_string())?, ..incoming })
+            }).collect::<Result<_, String>>()?)
     }
     fn close(&self, _channel: Uuid) -> Result<(), String> {
         Ok(())
@@ -89,7 +90,7 @@ fn vault_note(fvk: &FullViewingKey, seed: u8) -> orchard::Note {
 fn two_of_three_payment_pczt_verifies_over_frostd() {
     let url = std::env::var("FROSTD_URL").expect("set FROSTD_URL to the running frostd relay");
     roundtrip(
-        Identity::new(9),
+        Identity::new(0),
         VaultNetwork::Regtest,
         1,
         |identity| {
@@ -107,7 +108,7 @@ fn two_of_three_payment_pczt_verifies_over_frostd() {
 fn multi_note_payment_signs_every_spend_over_frostd() {
     let url = std::env::var("FROSTD_URL").expect("set FROSTD_URL to the running frostd relay");
     roundtrip(
-        Identity::new(9),
+        Identity::new(0),
         VaultNetwork::Regtest,
         2,
         |identity| {
@@ -122,13 +123,14 @@ fn multi_note_payment_signs_every_spend_over_frostd() {
 #[test]
 fn two_of_three_payment_pczt_verifies_in_memory() {
     let inboxes = Arc::new(Mutex::new(BTreeMap::new()));
-    let coordinator = Identity::new(9);
+    let coordinator = Identity::new(0);
     let coordinator_peer = Peer(coordinator.public().encryption);
     roundtrip(
         coordinator,
         VaultNetwork::Regtest,
         1,
         |identity| MemoryTransport {
+            payment: None,
             me: Peer(identity.public().encryption),
             coordinator: coordinator_peer.clone(),
             inboxes: inboxes.clone(),
@@ -143,13 +145,14 @@ fn two_of_three_payment_pczt_verifies_in_memory() {
 #[test]
 fn multi_note_payment_signs_every_spend_in_memory() {
     let inboxes = Arc::new(Mutex::new(BTreeMap::new()));
-    let coordinator = Identity::new(9);
+    let coordinator = Identity::new(0);
     let coordinator_peer = Peer(coordinator.public().encryption);
     roundtrip(
         coordinator,
         VaultNetwork::Regtest,
         2,
         |identity| MemoryTransport {
+            payment: None,
             me: Peer(identity.public().encryption),
             coordinator: coordinator_peer.clone(),
             inboxes: inboxes.clone(),
@@ -161,13 +164,14 @@ fn multi_note_payment_signs_every_spend_in_memory() {
 #[test]
 fn testnet_payment_uses_nu7_over_in_memory_transport() {
     let inboxes = Arc::new(Mutex::new(BTreeMap::new()));
-    let coordinator = Identity::new(9);
+    let coordinator = Identity::new(0);
     let coordinator_peer = Peer(coordinator.public().encryption);
     roundtrip(
         coordinator,
         VaultNetwork::Testnet,
         1,
         |identity| MemoryTransport {
+            payment: None,
             me: Peer(identity.public().encryption),
             coordinator: coordinator_peer.clone(),
             inboxes: inboxes.clone(),
@@ -176,16 +180,130 @@ fn testnet_payment_uses_nu7_over_in_memory_transport() {
     );
 }
 
-fn roundtrip<T: Transport + Send>(
+trait EncryptedTransport: Transport {
+    fn encrypt(&mut self, encryption: PaymentEncryption);
+}
+impl EncryptedTransport for MemoryTransport {
+    fn encrypt(&mut self, encryption: PaymentEncryption) { self.payment = Some(encryption); }
+}
+impl EncryptedTransport for FrostdTransport {
+    fn encrypt(&mut self, encryption: PaymentEncryption) { self.encrypt_payments(encryption).unwrap(); }
+}
+
+#[test]
+fn staggered_approval_after_old_ten_second_window() {
+    let inboxes = Arc::new(Mutex::new(BTreeMap::new()));
+    let coordinator = Identity::new(0);
+    let coordinator_peer = Peer(coordinator.public().encryption);
+    roundtrip_delayed(
+        coordinator, VaultNetwork::Regtest, 1,
+        |identity| MemoryTransport { payment: None, me: Peer(identity.public().encryption),
+            coordinator: coordinator_peer.clone(), inboxes: inboxes.clone() },
+        |channel| *channel, std::time::Duration::from_secs(20), Faults::default(),
+    );
+}
+
+#[test]
+fn payment_resumes_round_one_and_burned_shares_after_restart() {
+    let inboxes = Arc::new(Mutex::new(BTreeMap::new()));
+    let coordinator = Identity::new(0);
+    let coordinator_peer = Peer(coordinator.public().encryption);
+    roundtrip_delayed(
+        coordinator, VaultNetwork::Regtest, 2,
+        |identity| MemoryTransport { payment: None, me: Peer(identity.public().encryption),
+            coordinator: coordinator_peer.clone(), inboxes: inboxes.clone() },
+        |channel| *channel, std::time::Duration::from_millis(300), Faults { restart: true, ..Faults::default() },
+    );
+}
+
+#[derive(Default, Clone, Copy)]
+struct Faults { restart: bool, drop_package: bool, lose_shares: bool }
+
+fn payment_with_delivery_faults(faults: Faults) {
+    let inboxes = Arc::new(Mutex::new(BTreeMap::new()));
+    let coordinator = Identity::new(0);
+    let coordinator_peer = Peer(coordinator.public().encryption);
+    roundtrip_delayed(coordinator, VaultNetwork::Regtest, 2,
+        |identity| MemoryTransport { payment: None, me: Peer(identity.public().encryption),
+            coordinator: coordinator_peer.clone(), inboxes: inboxes.clone() },
+        |channel| *channel, std::time::Duration::ZERO, faults);
+}
+
+#[test]
+fn payment_accepts_seed_before_redelivered_package() {
+    payment_with_delivery_faults(Faults { drop_package: true, ..Faults::default() });
+}
+
+#[test]
+fn payment_recovers_shares_lost_by_destructive_receive() {
+    payment_with_delivery_faults(Faults { lose_shares: true, ..Faults::default() });
+}
+
+#[derive(Clone, Copy)]
+enum Interrupt { None, Commitment, Package, Share, DropPackage, LoseShares }
+struct Interrupted<T> { inner: T, at: Interrupt, fired: std::cell::Cell<bool> }
+impl<T: Transport> Transport for Interrupted<T> where T::Error: std::fmt::Display {
+    type Error = String;
+    type Channel = T::Channel;
+    fn open(&mut self, peers: &[Peer], n: u8) -> Result<T::Channel, String> { self.inner.open(peers, n).map_err(|e| e.to_string()) }
+    fn join(&mut self, session: Uuid) -> Result<T::Channel, String> { self.inner.join(session).map_err(|e| e.to_string()) }
+    fn send(&self, channel: &T::Channel, to: &[Peer], message: &Outbound) -> Result<(), String> {
+        if matches!((self.at, message), (Interrupt::DropPackage, Outbound::Package(_))) && !self.fired.replace(true) {
+            return Ok(()); // The relay accepted the package but its delivery was lost.
+        }
+        let interrupt = matches!((self.at, message),
+            (Interrupt::Commitment, Outbound::Commitments(_)) | (Interrupt::Package, Outbound::Package(_)) | (Interrupt::Share, Outbound::Share(_)));
+        if interrupt && !self.fired.replace(true) { return Err("injected process interruption".into()); }
+        self.inner.send(channel, to, message).map_err(|e| e.to_string())
+    }
+    fn recv(&self, channel: &T::Channel, coordinator: bool) -> Result<Vec<Incoming>, String> {
+        let messages = self.inner.recv(channel, coordinator).map_err(|e| e.to_string())?;
+        // This fixture has two 32-byte shares: count:u16 + 2 * (len:u32 + share).
+        if matches!(self.at, Interrupt::LoseShares) && messages.iter().any(|m| m.message.len() == 74)
+            && !self.fired.replace(true) {
+            return Err("injected lost receive response".into());
+        }
+        Ok(messages)
+    }
+    fn close(&self, channel: T::Channel) -> Result<(), String> { self.inner.close(channel).map_err(|e| e.to_string()) }
+}
+
+fn resumed_run(dir: &loki_poc::state::MemberDir) -> SigningRun<'_> {
+    let progress = if dir.exists("progress.sealed") {
+        serde_json::from_slice(&dir.read_sealed("progress.sealed", "test pass").unwrap()).unwrap()
+    } else { Progress::default() };
+    SigningRun::new(progress, std::time::Duration::from_secs(60), |progress| {
+        let bytes = serde_json::to_vec(progress).unwrap();
+        dir.write_sealed("next.sealed", &bytes, "test pass").unwrap();
+        std::fs::rename(dir.path().join("next.sealed"), dir.path().join("progress.sealed")).unwrap();
+        Ok(())
+    }, || Ok(())).unwrap()
+}
+
+fn roundtrip<T: EncryptedTransport + Send>(
     coordinator: Identity,
     network: VaultNetwork,
     notes_wanted: usize,
     make_transport: impl Fn(&Identity) -> T,
     session_id: impl Fn(&T::Channel) -> Uuid,
+) where T::Channel: Send, T::Error: std::fmt::Debug + std::fmt::Display {
+    roundtrip_delayed(coordinator, network, notes_wanted, make_transport, session_id, std::time::Duration::ZERO, Faults::default());
+}
+
+fn roundtrip_delayed<T: EncryptedTransport + Send>(
+    coordinator: Identity,
+    network: VaultNetwork,
+    notes_wanted: usize,
+    make_transport: impl Fn(&Identity) -> T,
+    session_id: impl Fn(&T::Channel) -> Uuid,
+    delay: std::time::Duration,
+    faults: Faults,
 ) where
     T::Channel: Send,
     T::Error: std::fmt::Debug + std::fmt::Display,
 {
+    let restart = faults.restart;
+    let received = std::sync::atomic::AtomicBool::new(false);
     let (shares, public) = frost::keys::generate_with_dealer(
         3,
         2,
@@ -248,7 +366,14 @@ fn roundtrip<T: Transport + Send>(
     let peers: Vec<_> = ids.iter().map(|id| peer_of[id].clone()).collect();
     let channel = tx.open(&peers, 4).unwrap();
     let session = session_id(&channel);
-    let member_transports: Vec<_> = identities.iter().map(make_transport).collect();
+    let roster: BTreeMap<_, _> = std::iter::once(coordinator.public()).chain(identities.iter().map(Identity::public))
+        .map(|identity| (identity.id, identity)).collect();
+    tx.encrypt(PaymentEncryption::new(&coordinator, roster.clone(), &[1; 32], &[9; 32], session).unwrap());
+    let member_transports: Vec<_> = identities.iter().map(|identity| {
+        let mut transport = make_transport(identity);
+        transport.encrypt(PaymentEncryption::new(identity, roster.clone(), &[1; 32], &[9; 32], session).unwrap());
+        transport
+    }).collect();
     let signer_network = if network == VaultNetwork::Testnet { Network::Testnet } else { Network::Regtest };
     let candidate = CandidateRef { vault_id: [1; 32], payment_id: [7; 32], attempt_id: [9; 32] };
     let params = PublicPaymentParams {
@@ -256,6 +381,8 @@ fn roundtrip<T: Transport + Send>(
         target_height: inputs.target_height, expiry_height: inputs.expiry_height,
     };
 
+    let coord_dir = loki_poc::state::MemberDir::create(&std::env::temp_dir(), &format!("loki-coord-{}", Uuid::new_v4())).unwrap();
+    let tx = Interrupted { inner: tx, at: if restart { Interrupt::Package } else if faults.drop_package { Interrupt::DropPackage } else if faults.lose_shares { Interrupt::LoseShares } else { Interrupt::None }, fired: std::cell::Cell::new(false) };
     thread::scope(|scope| {
         let handles: Vec<_> = identities
             .into_iter()
@@ -271,30 +398,51 @@ fn roundtrip<T: Transport + Send>(
                 let signer_fvk = fvk.clone();
                 let candidate = candidate.clone();
                 let notes = notes.clone();
+                let received = &received;
                 scope.spawn(move || {
+                    if proposer_inputs.is_none() { thread::sleep(delay); }
                     let channel = member_tx.join(session).unwrap();
                     let nonce_dir = std::env::temp_dir().join(format!("loki-payment-{}-{}", std::process::id(), rand_core::RngCore::next_u64(&mut rand_core::OsRng)));
-                    let mut signer = LocalSigner::with_sealed_share(
-                        identity.public().id, 2, 3, [1; 32], "payment test".into(), signer_network,
-                        SoftwareSecureElement::generate(), &key.serialize().unwrap(),
-                        public_bytes, signer_fvk, nonce_dir, Box::new(|_| true),
-                    ).unwrap();
-                    signer.set_candidate_notes(notes.clone());
-                    let signer_session = signer.connect("payment test", signer_network, b"test").unwrap().session;
-                    signer_loop(
-                        &member_tx,
-                        &channel,
-                        &mut signer, &signer_session, &candidate, &signer_public, id,
-                        proposer_inputs, &proposer_peer, &other_signers,
-                        notes_wanted,
-                    )
-                    .unwrap();
+                    let saved = loki_poc::state::MemberDir::create(&nonce_dir, "exchange").unwrap();
+                    let member_tx = Interrupted { inner: member_tx,
+                        at: if !restart { Interrupt::None } else if proposer_inputs.is_some() { Interrupt::Commitment } else { Interrupt::Share },
+                        fired: std::cell::Cell::new(false) };
+                    for attempt in 0..if faults.lose_shares { 100 } else { 2 } {
+                        let mut signer = LocalSigner::with_sealed_share(
+                            identity.public().id, 2, 3, [1; 32], "payment test".into(), signer_network,
+                            SoftwareSecureElement::persistent(&nonce_dir, "test pass").unwrap(), &key.serialize().unwrap(),
+                            public_bytes.clone(), signer_fvk.clone(), nonce_dir.clone(), Box::new(|_| true),
+                        ).unwrap();
+                        signer.set_candidate_notes(notes.clone());
+                        let signer_session = signer.connect("payment test", signer_network, b"test").unwrap().session;
+                        let mut run = resumed_run(&saved);
+                        let result = signer_loop_resumable(
+                            &member_tx, &channel, &mut signer, &signer_session, &candidate, &signer_public, id,
+                            proposer_inputs, &proposer_peer, &other_signers, notes_wanted, &mut run,
+                        );
+                        if restart && attempt == 0 {
+                            assert!(result.unwrap_err().contains("injected process interruption"));
+                        } else {
+                            result.unwrap();
+                            if !faults.lose_shares || received.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                            thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        // Drop both signer and transcript, then reopen their sealed files.
+                    }
+                    std::fs::remove_dir_all(nonce_dir).unwrap();
                 })
             })
             .collect();
-        let signed =
-            coordinate(&tx, &channel, &public, &ids, &peer_of, 2, notes_wanted, rand_core::OsRng)
-                .unwrap();
+        let mut run = resumed_run(&coord_dir);
+        let mut signed = coordinate_resumable(&tx, &channel, &public, &ids, &peer_of, 2, notes_wanted, rand_core::OsRng, &mut run);
+        if restart || faults.lose_shares {
+            assert!(signed.unwrap_err().contains("injected"));
+            drop(run);
+            run = resumed_run(&coord_dir);
+            signed = coordinate_resumable(&tx, &channel, &public, &ids, &peer_of, 2, notes_wanted, rand_core::OsRng, &mut run);
+        }
+        let signed = signed.unwrap();
+        received.store(true, std::sync::atomic::Ordering::SeqCst);
         for handle in handles {
             handle.join().unwrap();
         }
@@ -330,4 +478,5 @@ fn roundtrip<T: Transport + Send>(
             .unwrap();
         }
     });
+    std::fs::remove_dir_all(coord_dir.path()).unwrap();
 }

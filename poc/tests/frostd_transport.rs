@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use loki_poc::setup_transport::wire_kind;
+use loki_poc::setup_transport::{wire_kind, Identity};
 use loki_poc::signer::backup::BackupArtifact;
 use loki_poc::signer::coordination::{member_dkg_step, redeliver_dkg, relay_dkg};
 use loki_poc::signer::local::{BackupDevice, DevicePrompts, LocalSigner, RosterDecision};
@@ -33,7 +33,7 @@ use loki_poc::signer::{
     CandidateRef, DkgWireKind, Network, PublicPaymentParams, Session, Signer, VaultRef,
 };
 use loki_poc::transport::{
-    FrostdLoginKey, FrostdTransport, Incoming, Outbound, Peer, RelayLog, Transport,
+    FrostdLoginKey, FrostdTransport, Incoming, Outbound, PaymentEncryption, Peer, RelayLog, Transport,
 };
 use reddsa_frost::frost::redpallas as frost;
 use uuid::Uuid;
@@ -76,6 +76,7 @@ impl MemoryRelay {
 }
 
 struct MemoryTransport {
+    payment: Option<PaymentEncryption>,
     relay: MemoryRelay,
     me: Peer,
 }
@@ -94,28 +95,17 @@ impl Transport for MemoryTransport {
     }
 
     fn send(&self, _: &(), to: &[Peer], message: &Outbound) -> Result<(), String> {
-        let message = message.to_bytes().map_err(|e| e.to_string())?;
         let mut state = self.relay.0.lock().unwrap();
-        state.tape.push(message.clone());
-        let incoming = Incoming {
-            from: self.me.clone(),
-            message,
-        };
-        if to.is_empty() {
-            let coordinator = state.coordinator.clone().ok_or("no session")?;
-            state
-                .boxes
-                .entry((coordinator.0.to_vec(), true))
-                .or_default()
-                .push(incoming);
-        } else {
-            for peer in to {
-                state
-                    .boxes
-                    .entry((peer.0.to_vec(), false))
-                    .or_default()
-                    .push(incoming.clone());
-            }
+        let recipients = if to.is_empty() { vec![state.coordinator.clone().ok_or("no session")?] } else { to.to_vec() };
+        for peer in recipients {
+            let message = match &self.payment {
+                Some(payment) => payment.seal(&peer, message),
+                None => message.to_bytes(),
+            }.map_err(|e| e.to_string())?;
+            state.tape.push(message.clone());
+            state.boxes.entry((peer.0.to_vec(), to.is_empty())).or_default().push(Incoming {
+                from: self.me.clone(), message,
+            });
         }
         Ok(())
     }
@@ -125,12 +115,38 @@ impl Transport for MemoryTransport {
         Ok(state
             .boxes
             .remove(&(self.me.0.to_vec(), as_coordinator))
-            .unwrap_or_default())
+            .unwrap_or_default().into_iter().map(|incoming| {
+                let message = match &self.payment {
+                    Some(payment) => payment.open(&incoming.from, &incoming.message).map_err(|e| e.to_string())?,
+                    None => incoming.message,
+                };
+                Ok(Incoming { from: incoming.from, message })
+            }).collect::<Result<_, String>>()?)
     }
 
     fn close(&self, _: ()) -> Result<(), String> {
         Ok(())
     }
+}
+
+trait EncryptedTransport: Transport {
+    fn encrypt(&mut self, encryption: PaymentEncryption);
+}
+impl EncryptedTransport for MemoryTransport {
+    fn encrypt(&mut self, encryption: PaymentEncryption) { self.payment = Some(encryption); }
+}
+impl EncryptedTransport for FrostdTransport {
+    fn encrypt(&mut self, encryption: PaymentEncryption) { self.encrypt_payments(encryption).unwrap(); }
+}
+fn payment_identity(id: u16, login: &FrostdLoginKey) -> Identity {
+    let mut bytes = Identity::new(id).to_secret_bytes();
+    bytes[34..].copy_from_slice(&*login.to_secret_bytes());
+    Identity::from_secret_bytes(&bytes).unwrap()
+}
+fn single(bytes: &[u8]) -> &[u8] {
+    assert_eq!(&bytes[..2], &1u16.to_le_bytes());
+    assert_eq!(u32::from_le_bytes(bytes[2..6].try_into().unwrap()) as usize, bytes.len() - 6);
+    &bytes[6..]
 }
 
 #[derive(Clone, Default)]
@@ -240,20 +256,22 @@ where
 /// relay log mid-setup (after `lose_queues` dropped what the relay still held for the
 /// members) and redelivers from it.
 fn setup_and_sign<T>(
-    members_tx: Vec<(T, T::Channel)>,
+    mut members_tx: Vec<(T, T::Channel)>,
     member_peers: Vec<Peer>,
     coordinator_peer: Peer,
     coordinator: (T, T::Channel),
     lose_queues: impl Fn(),
+    identities: Vec<Identity>,
+    payment_session: Uuid,
 ) -> Vec<String>
 where
-    T: Transport,
+    T: EncryptedTransport,
     T::Error: std::fmt::Display + std::fmt::Debug,
 {
     let (threshold, count, vault) = (2u16, 3u16, [0x5au8; 32]);
     let peers: BTreeMap<u16, Peer> = (1..=count).zip(member_peers).collect();
     let mut members: Vec<Member> = (1..=count).map(|id| Member::create(id, vault)).collect();
-    let (coord, coord_ch) = coordinator;
+    let (mut coord, coord_ch) = coordinator;
     let log_dir = tempdir("relay-log");
     let mut log = RelayLog::open(&log_dir, count).unwrap();
 
@@ -347,6 +365,12 @@ where
     )
     .unwrap();
 
+    // Pin the payment identities to the same relay login keys; DKG traffic stays unchanged.
+    let roster = identities.iter().map(|identity| (identity.public().id, identity.public())).collect::<BTreeMap<_, _>>();
+    coord.encrypt(PaymentEncryption::new(&identities[3], roster.clone(), &vault, &[9; 32], payment_session).unwrap());
+    for ((transport, _), identity) in members_tx.iter_mut().zip(&identities) {
+        transport.encrypt(PaymentEncryption::new(identity, roster.clone(), &vault, &[9; 32], payment_session).unwrap());
+    }
     // ---- Signing: members 1 and 2, every message typed ----
     let cand = CandidateRef {
         vault_id: vault,
@@ -360,7 +384,7 @@ where
         m.signer.set_candidate_notes(vec![note]);
         let commitments = m.signer.sign_commit(&m.session, &cand).unwrap();
         let (t, ch) = &members_tx[i];
-        t.send(ch, &[], &Outbound::Commitments(commitments)).unwrap();
+        t.send(ch, &[], &Outbound::Commitments(vec![commitments])).unwrap();
     }
     let commitments: BTreeMap<frost::Identifier, frost::round1::SigningCommitments> =
         recv_until(&coord, &coord_ch, true, 2)
@@ -368,7 +392,7 @@ where
             .map(|m| {
                 (
                     frost::Identifier::try_from(id_of(&m.from)).unwrap(),
-                    frost::round1::SigningCommitments::deserialize(&m.message).unwrap(),
+                    frost::round1::SigningCommitments::deserialize(single(&m.message)).unwrap(),
                 )
             })
             .collect();
@@ -389,7 +413,7 @@ where
     // The proposer's app answers the build request with the signer's candidate.
     let candidate = members[0]
         .signer
-        .build_candidate(&members[0].session, &cand, &intent, &alpha)
+        .build_candidate(&members[0].session, &cand, &intent, &[alpha])
         .unwrap();
     let sighash = pczt::roles::signer::Signer::new(pczt::Pczt::parse(candidate.as_bytes()).unwrap())
         .unwrap()
@@ -399,27 +423,27 @@ where
     for &i in &quorum {
         let to = [peers[&members[i].id].clone()];
         coord.send(&coord_ch, &to, &Outbound::Candidate(candidate.clone())).unwrap();
-        coord.send(&coord_ch, &to, &Outbound::Package(package.clone())).unwrap();
-        coord.send(&coord_ch, &to, &Outbound::RandomizerSeed(seed)).unwrap();
+        coord.send(&coord_ch, &to, &Outbound::Package(vec![package.clone()])).unwrap();
+        coord.send(&coord_ch, &to, &Outbound::RandomizerSeed(vec![seed])).unwrap();
     }
     for &i in &quorum {
         let (t, ch) = &members_tx[i];
         let got = recv_until(t, ch, false, 3);
-        let package = frost::SigningPackage::deserialize(&got[1].message).unwrap();
-        let seed: [u8; 32] = got[2].message.clone().try_into().unwrap();
+        let package = frost::SigningPackage::deserialize(single(&got[1].message)).unwrap();
+        let seed: [u8; 32] = single(&got[2].message).try_into().unwrap();
         let m = &mut members[i];
         let share = m
             .signer
             .sign_approve(&m.session, &cand, &got[0].message, &package, &seed)
             .unwrap();
-        t.send(ch, &[], &Outbound::Share(share)).unwrap();
+        t.send(ch, &[], &Outbound::Share(vec![share])).unwrap();
     }
     let shares: BTreeMap<_, _> = recv_until(&coord, &coord_ch, true, 2)
         .into_iter()
         .map(|m| {
             (
                 frost::Identifier::try_from(id_of(&m.from)).unwrap(),
-                frost::round2::SignatureShare::deserialize(&m.message).unwrap(),
+                frost::round2::SignatureShare::deserialize(single(&m.message)).unwrap(),
             )
         })
         .collect();
@@ -458,7 +482,9 @@ fn audit(tape: &[Vec<u8>]) {
 fn new_signer_setup_and_signing_over_an_in_memory_relay() {
     let relay = MemoryRelay::default();
     let login: Vec<FrostdLoginKey> = (0..4).map(|_| FrostdLoginKey::generate()).collect();
+    let identities = login.iter().enumerate().map(|(i, login)| payment_identity(if i == 3 { 0 } else { i as u16 + 1 }, login)).collect();
     let mut coordinator = MemoryTransport {
+        payment: None,
         relay: relay.clone(),
         me: login[3].peer(),
     };
@@ -469,6 +495,7 @@ fn new_signer_setup_and_signing_over_an_in_memory_relay() {
         .map(|peer| {
             (
                 MemoryTransport {
+                    payment: None,
                     relay: relay.clone(),
                     me: peer.clone(),
                 },
@@ -479,7 +506,7 @@ fn new_signer_setup_and_signing_over_an_in_memory_relay() {
     let lose = relay.clone();
     setup_and_sign(members, member_peers, login[3].peer(), (coordinator, ()), move || {
         lose.drop_member_queues()
-    });
+    }, identities, Uuid::new_v4());
     audit(&relay.tape());
 }
 
@@ -497,6 +524,7 @@ fn new_signer_setup_and_signing_over_real_frostd() {
         }
     };
     let login: Vec<FrostdLoginKey> = (0..4).map(|_| FrostdLoginKey::generate()).collect();
+    let identities = login.iter().enumerate().map(|(i, login)| payment_identity(if i == 3 { 0 } else { i as u16 + 1 }, login)).collect();
     let member_peers: Vec<Peer> = login[..3].iter().map(FrostdLoginKey::peer).collect();
     let coordinator_peer = login[3].peer();
     let mut login = login.into_iter();
@@ -520,7 +548,7 @@ fn new_signer_setup_and_signing_over_real_frostd() {
         member_peers,
         coordinator_peer,
         (coordinator, channel),
-        || {},
+        || {}, identities, session,
     );
     eprintln!("[WS3] v2 DKG and 2-of-3 signing over frostd at {url}: vault {}", addresses[0]);
 }

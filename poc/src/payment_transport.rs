@@ -1,6 +1,9 @@
 //! Keyless, one-note PCZT signing over a public-message transport.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+
+use rand_core::SeedableRng;
+use serde::{Deserialize, Serialize};
 
 use reddsa_frost::frost::redpallas as frost;
 
@@ -17,31 +20,111 @@ fn lane_cand(cand: &CandidateRef, lane: usize) -> CandidateRef {
     c
 }
 
-fn recv_until<T: Transport>(
-    transport: &T,
-    channel: &T::Channel,
-    as_coordinator: bool,
-    want: usize,
-) -> Result<Vec<Incoming>, String>
-where
-    T::Error: std::fmt::Display,
-{
-    let mut got = Vec::new();
-    for _ in 0..400 {
-        got.extend(
-            transport
-                .recv(channel, as_coordinator)
-                .map_err(|e| format!("relay recv: {e}"))?,
-        );
-        if got.len() >= want {
-            return Ok(got);
-        }
-        std::thread::sleep(Duration::from_millis(25));
+/// Absolute lifetime of a payment exchange, also bounded by the host's chain-expiry check.
+pub const SIGNING_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Private payment transcript, sealed by the host. Nonce secrets remain in NonceStore.
+/// Replaying this transcript preserves the original commitment, candidate and randomizers.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Progress {
+    started_ms: Option<u64>,
+    commitments: Vec<Vec<u8>>,
+    candidate: Option<Vec<u8>>,
+    randomizer_seed: Option<[u8; 32]>,
+    received: Vec<([u8; 32], Vec<u8>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessageKind { Commitments, Alphas, Candidate, Packages, Scalars }
+
+fn message_kind(bytes: &[u8]) -> Option<MessageKind> {
+    if bytes.starts_with(b"LOKIALP1") { return Some(MessageKind::Alphas); }
+    if pczt::Pczt::parse(bytes).is_ok() { return Some(MessageKind::Candidate); }
+    let blobs = decode_batch(bytes).ok()?;
+    if blobs.is_empty() || crate::transport::encode_batch(&blobs) != bytes { return None; }
+    if blobs.iter().all(|b| b.len() == 32) { return Some(MessageKind::Scalars); }
+    if blobs.iter().all(|b| frost::round1::SigningCommitments::deserialize(b).is_ok()) { return Some(MessageKind::Commitments); }
+    if blobs.iter().all(|b| frost::SigningPackage::deserialize(b).is_ok()) { return Some(MessageKind::Packages); }
+    None
+}
+
+pub struct SigningRun<'a> {
+    progress: Progress,
+    save: Box<dyn FnMut(&Progress) -> Result<(), String> + 'a>,
+    check_expiry: Box<dyn FnMut() -> Result<(), String> + 'a>,
+    deadline: Instant,
+    checked: Instant,
+    sent: Vec<(Vec<Peer>, Outbound)>,
+    redelivered: Instant,
+}
+
+impl<'a> SigningRun<'a> {
+    pub fn new(
+        mut progress: Progress, window: Duration,
+        mut save: impl FnMut(&Progress) -> Result<(), String> + 'a,
+        check_expiry: impl FnMut() -> Result<(), String> + 'a,
+    ) -> Result<Self, String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?;
+        let start = *progress.started_ms.get_or_insert(now.as_millis() as u64);
+        let remaining = window.min(SIGNING_WINDOW).saturating_sub(now.saturating_sub(Duration::from_millis(start)));
+        save(&progress)?;
+        let mut run = Self { progress, save: Box::new(save), check_expiry: Box::new(check_expiry),
+            deadline: Instant::now() + remaining, checked: Instant::now(),
+            sent: Vec::new(), redelivered: Instant::now() };
+        run.check_now()?;
+        Ok(run)
     }
-    Err(format!(
-        "relay delivered {} of {want} expected messages",
-        got.len()
-    ))
+
+    fn checkpoint(&mut self) -> Result<(), String> { (self.save)(&self.progress) }
+
+    fn check_now(&mut self) -> Result<(), String> {
+        if Instant::now() >= self.deadline { return Err("signing window expired".into()); }
+        (self.check_expiry)()?;
+        self.checked = Instant::now();
+        Ok(())
+    }
+
+    fn send<T: Transport>(&mut self, transport: &T, channel: &T::Channel, to: &[Peer], message: Outbound)
+        -> Result<(), String> where T::Error: std::fmt::Display
+    {
+        transport.send(channel, to, &message).map_err(|e| format!("relay send: {e}"))?;
+        self.sent.push((to.to_vec(), message));
+        Ok(())
+    }
+
+    fn recv<T: Transport>(&mut self, transport: &T, channel: &T::Channel, coordinator: bool, want: usize, kinds: &[MessageKind])
+        -> Result<Vec<Incoming>, String> where T::Error: std::fmt::Display
+    {
+        loop {
+            if Instant::now() >= self.deadline || self.checked.elapsed() >= Duration::from_secs(5) {
+                self.check_now()?;
+            }
+            let messages: Vec<_> = self.progress.received.iter()
+                .filter(|(_, message)| message_kind(message).is_some_and(|kind| kinds.contains(&kind)))
+                .map(|(from, message)| Incoming { from: Peer(*from), message: message.clone() }).collect();
+            if messages.len() > want { return Err("conflicting payment messages".into()); }
+            if messages.len() == want { return Ok(messages); }
+            // Re-delivery covers a lost response from the relay's destructive receive.
+            // Exact duplicates are ignored across phases, never counted toward the quorum.
+            if self.redelivered.elapsed() >= Duration::from_secs(5) {
+                for (to, message) in &self.sent {
+                    transport.send(channel, to, message).map_err(|e| format!("relay resend: {e}"))?;
+                }
+                self.redelivered = Instant::now();
+            }
+            let mut changed = false;
+            for incoming in transport.recv(channel, coordinator).map_err(|e| format!("relay recv: {e}"))? {
+                let record = (incoming.from.0, incoming.message);
+                if !self.progress.received.contains(&record) {
+                    if self.progress.received.len() >= 1024 { return Err("too many payment messages".into()); }
+                    self.progress.received.push(record);
+                    changed = true;
+                }
+            }
+            if changed { self.checkpoint()?; }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
 }
 
 /// Commit, optionally build the candidate as proposer, then sign the candidate-bound package.
@@ -64,58 +147,87 @@ where
     T::Error: std::fmt::Display,
     S::Error: std::fmt::Display,
 {
-    if lanes == 0 {
-        return Err("no signing lanes".into());
+    let mut run = SigningRun::new(Progress::default(), SIGNING_WINDOW, |_| Ok(()), || Ok(()))?;
+    signer_loop_resumable(transport, channel, signer, session, candidate_ref, group_vk, own_id,
+        proposer_inputs, proposer_peer, other_signers, lanes, &mut run)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn signer_loop_resumable<T: Transport, S: Signer>(
+    transport: &T,
+    channel: &T::Channel,
+    signer: &mut S,
+    session: &Session,
+    candidate_ref: &CandidateRef,
+    group_vk: &frost::keys::PublicKeyPackage,
+    own_id: frost::Identifier,
+    proposer_inputs: Option<&PublicPaymentParams>,
+    proposer_peer: &Peer,
+    other_signers: &[Peer],
+    lanes: usize,
+    run: &mut SigningRun<'_>,
+) -> Result<(), String>
+where
+    T::Error: std::fmt::Display,
+    S::Error: std::fmt::Display,
+{
+    if lanes == 0 || lanes > 256 {
+        return Err("invalid signing lane count".into());
     }
-    // Round 1: one commitment per lane, each under a distinct single-use nonce.
-    let mut commitments = Vec::with_capacity(lanes);
-    for i in 0..lanes {
-        commitments.push(
-            signer
-                .sign_commit(session, &lane_cand(candidate_ref, i))
-                .map_err(|e| format!("sign_commit lane {i}: {e}"))?,
-        );
+    run.check_now()?;
+    // Persist each public commitment before sending; NonceStore already sealed its nonce.
+    for i in run.progress.commitments.len()..lanes {
+        let commitment = signer.sign_commit(session, &lane_cand(candidate_ref, i))
+            .map_err(|e| format!("sign_commit lane {i}: {e}"))?;
+        run.progress.commitments.push(commitment.serialize().map_err(|e| e.to_string())?);
+        run.checkpoint()?;
     }
-    transport
-        .send(channel, &[], &Outbound::Commitments(commitments.clone()))
-        .map_err(|e| format!("send commitments: {e}"))?;
+    let commitments = run.progress.commitments.iter()
+        .map(|bytes| frost::round1::SigningCommitments::deserialize(bytes).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if commitments.len() != lanes { return Err("saved commitment lane count differs".into()); }
+    run.send(transport, channel, &[], Outbound::Commitments(commitments.clone()))?;
 
     let mut coordinator = None;
     let local_candidate = if let Some(inputs) = proposer_inputs {
-        let alpha_message = recv_until(transport, channel, false, 1)?.remove(0);
-        let alphas: Vec<[u8; 32]> = decode_batch(&alpha_message.message)
+        let alpha_message = run.recv(transport, channel, false, 1, &[MessageKind::Alphas])?.remove(0);
+        let alphas: Vec<[u8; 32]> = decode_batch(&alpha_message.message[8..])
             .map_err(|e| format!("decode alphas: {e}"))?
             .into_iter()
             .map(|b| b.try_into().map_err(|_| "alpha must be 32 bytes".to_string()))
             .collect::<Result<_, _>>()?;
         coordinator = Some(alpha_message.from);
-        let candidate = signer
-            .build_candidate(session, candidate_ref, inputs, &alphas)
-            .map_err(|e| format!("build_candidate: {e}"))?;
-        let bytes = candidate.as_bytes().to_vec();
-        transport
-            .send(channel, &[], &Outbound::Candidate(candidate.clone()))
-            .map_err(|e| format!("send candidate: {e}"))?;
+        if run.progress.candidate.is_none() {
+            let candidate = signer.build_candidate(session, candidate_ref, inputs, &alphas)
+                .map_err(|e| format!("build_candidate: {e}"))?;
+            run.progress.candidate = Some(candidate.as_bytes().to_vec());
+            run.checkpoint()?;
+        }
+        let bytes = run.progress.candidate.clone().ok_or("missing saved candidate")?;
+        let candidate = crate::signer::CandidatePczt(bytes.clone());
+        run.send(transport, channel, &[], Outbound::Candidate(candidate.clone()))?;
         for peer in other_signers {
-            transport
-                .send(channel, std::slice::from_ref(peer), &Outbound::Candidate(candidate.clone()))
-                .map_err(|e| format!("send candidate: {e}"))?;
+            run.send(transport, channel, std::slice::from_ref(peer), Outbound::Candidate(candidate.clone()))?;
         }
         Some(bytes)
     } else {
         None
     };
 
-    let got = recv_until(transport, channel, false, if local_candidate.is_some() { 2 } else { 3 })?;
-    let (candidate_bytes, package_index, seed_index) = if let Some(bytes) = local_candidate.as_deref() {
-        (bytes, 0, 1)
+    let kinds = if local_candidate.is_some() {
+        vec![MessageKind::Packages, MessageKind::Scalars]
+    } else { vec![MessageKind::Candidate, MessageKind::Packages, MessageKind::Scalars] };
+    let got = run.recv(transport, channel, false, kinds.len(), &kinds)?;
+    let package_index = got.iter().position(|m| message_kind(&m.message) == Some(MessageKind::Packages)).ok_or("missing signing packages")?;
+    let seed_index = got.iter().position(|m| message_kind(&m.message) == Some(MessageKind::Scalars)).ok_or("missing randomizer seeds")?;
+    let candidate_bytes = if let Some(bytes) = local_candidate.as_deref() {
+        bytes
     } else {
         let candidate_index = got
             .iter()
-            .position(|incoming| incoming.from == *proposer_peer)
+            .position(|incoming| incoming.from == *proposer_peer && message_kind(&incoming.message) == Some(MessageKind::Candidate))
             .ok_or("candidate came from a non-proposer")?;
-        let other = (0..got.len()).filter(|index| *index != candidate_index).collect::<Vec<_>>();
-        (got[candidate_index].message.as_slice(), other[0], other[1])
+        got[candidate_index].message.as_slice()
     };
     if got[package_index].from != got[seed_index].from
         || coordinator.is_some_and(|peer| peer != got[package_index].from)
@@ -162,15 +274,14 @@ where
         if !candidate.ironwood().actions().iter().any(|action| action.spend().rk() == &rk) {
             return Err(format!("candidate has no spend under lane {i}'s randomized group key"));
         }
+        run.check_now()?;
         shares.push(
             signer
                 .sign_approve(session, &lane_cand(candidate_ref, i), candidate_bytes, &package, &seed)
                 .map_err(|e| format!("sign_approve lane {i}: {e}"))?,
         );
     }
-    transport
-        .send(channel, &[], &Outbound::Share(shares))
-        .map_err(|e| format!("send shares: {e}"))
+    run.send(transport, channel, &[], Outbound::Share(shares))
 }
 
 /// Gather a threshold of commitments, request the proposer candidate, aggregate, and apply.
@@ -184,13 +295,32 @@ pub fn coordinate<T: Transport>(
     peer_of: &BTreeMap<frost::Identifier, Peer>,
     threshold: u16,
     lanes: usize,
-    mut rng: impl rand_core::CryptoRngCore,
+    rng: impl rand_core::CryptoRngCore,
 ) -> Result<Vec<u8>, String>
 where
     T::Error: std::fmt::Display,
 {
-    if lanes == 0 {
-        return Err("no signing lanes".into());
+    let mut run = SigningRun::new(Progress::default(), SIGNING_WINDOW, |_| Ok(()), || Ok(()))?;
+    coordinate_resumable(transport, channel, group_vk, peer_ids, peer_of, threshold, lanes, rng, &mut run)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn coordinate_resumable<T: Transport>(
+    transport: &T,
+    channel: &T::Channel,
+    group_vk: &frost::keys::PublicKeyPackage,
+    peer_ids: &[frost::Identifier],
+    peer_of: &BTreeMap<frost::Identifier, Peer>,
+    threshold: u16,
+    lanes: usize,
+    mut rng: impl rand_core::CryptoRngCore,
+    run: &mut SigningRun<'_>,
+) -> Result<Vec<u8>, String>
+where
+    T::Error: std::fmt::Display,
+{
+    if lanes == 0 || lanes > 256 {
+        return Err("invalid signing lane count".into());
     }
     if threshold == 0
         || peer_ids.len() != usize::from(threshold)
@@ -210,7 +340,7 @@ where
     // Round 1: collect one Commitments(Vec of N) per member → N per-lane commitment sets.
     let mut lane_commits: Vec<BTreeMap<frost::Identifier, frost::round1::SigningCommitments>> =
         vec![BTreeMap::new(); lanes];
-    for incoming in recv_until(transport, channel, true, peer_ids.len())? {
+    for incoming in run.recv(transport, channel, true, peer_ids.len(), &[MessageKind::Commitments])? {
         let id = sender_id(&incoming.from).ok_or("commitment from a non-signer")?;
         let blobs = decode_batch(&incoming.message).map_err(|e| format!("decode commitments: {e}"))?;
         if blobs.len() != lanes {
@@ -224,6 +354,14 @@ where
             }
         }
     }
+    // Fix the RNG stream before emitting alphas so a resumed coordinator cannot change them.
+    if run.progress.randomizer_seed.is_none() {
+        let mut seed = [0u8; 32];
+        rng.fill_bytes(&mut seed);
+        run.progress.randomizer_seed = Some(seed);
+        run.checkpoint()?;
+    }
+    let mut rng = rand_chacha::ChaCha20Rng::from_seed(run.progress.randomizer_seed.unwrap());
     // One rerandomizer per lane, each bound to that lane's commitments.
     let mut lane_params = Vec::with_capacity(lanes);
     let mut lane_seeds: Vec<[u8; 32]> = Vec::with_capacity(lanes);
@@ -252,10 +390,8 @@ where
     let proposer = peer_of
         .get(&peer_ids[0])
         .ok_or("proposer has no relay address")?;
-    transport
-        .send(channel, std::slice::from_ref(proposer), &Outbound::RandomizerSeed(alphas))
-        .map_err(|e| format!("send alphas: {e}"))?;
-    let candidate_message = recv_until(transport, channel, true, 1)?.remove(0);
+    run.send(transport, channel, std::slice::from_ref(proposer), Outbound::Randomizers(alphas))?;
+    let candidate_message = run.recv(transport, channel, true, 1, &[MessageKind::Candidate])?.remove(0);
     if candidate_message.from != *proposer {
         return Err("candidate came from a non-proposer".into());
     }
@@ -270,17 +406,13 @@ where
         .collect();
     for id in peer_ids {
         let peer = peer_of.get(id).ok_or("signer has no relay address")?;
-        transport
-            .send(channel, std::slice::from_ref(peer), &Outbound::Package(packages.clone()))
-            .map_err(|e| format!("send signing packages: {e}"))?;
-        transport
-            .send(channel, std::slice::from_ref(peer), &Outbound::RandomizerSeed(lane_seeds.clone()))
-            .map_err(|e| format!("send randomizer seeds: {e}"))?;
+        run.send(transport, channel, std::slice::from_ref(peer), Outbound::Package(packages.clone()))?;
+        run.send(transport, channel, std::slice::from_ref(peer), Outbound::RandomizerSeed(lane_seeds.clone()))?;
     }
     // Collect one Share(Vec of N) per member → N per-lane share sets.
     let mut lane_shares: Vec<BTreeMap<frost::Identifier, frost::round2::SignatureShare>> =
         vec![BTreeMap::new(); lanes];
-    for incoming in recv_until(transport, channel, true, peer_ids.len())? {
+    for incoming in run.recv(transport, channel, true, peer_ids.len(), &[MessageKind::Scalars])? {
         let id = sender_id(&incoming.from).ok_or("share from a non-signer")?;
         let blobs = decode_batch(&incoming.message).map_err(|e| format!("decode shares: {e}"))?;
         if blobs.len() != lanes {
@@ -342,4 +474,27 @@ where
         .finish()
         .serialize()
         .map_err(|e| format!("serialize signed: {e:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signing_cap_is_absolute_across_resume() {
+        let progress = Progress { started_ms: Some(0), ..Progress::default() };
+        assert!(matches!(SigningRun::new(progress, SIGNING_WINDOW, |_| Ok(()), || Ok(())),
+            Err(error) if error == "signing window expired"));
+    }
+
+    #[test]
+    fn chain_expiry_prevents_start_and_round_two() {
+        let expired = std::cell::Cell::new(false);
+        let check = || if expired.get() { Err("payment expired".into()) } else { Ok(()) };
+        let mut run = SigningRun::new(Progress::default(), SIGNING_WINDOW, |_| Ok(()), check).unwrap();
+        expired.set(true);
+        assert_eq!(run.check_now().unwrap_err(), "payment expired");
+        assert!(matches!(SigningRun::new(Progress::default(), SIGNING_WINDOW, |_| Ok(()), check),
+            Err(error) if error == "payment expired"));
+    }
 }

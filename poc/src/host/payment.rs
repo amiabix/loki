@@ -17,7 +17,7 @@ use reddsa_frost::frost::redpallas as frost;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
-use zcash_client_backend::proto::service::{BlockId, Empty, RawTransaction};
+use zcash_client_backend::proto::service::{BlockId, ChainSpec, Empty, RawTransaction};
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkUpgrade, Parameters},
     memo::MemoBytes,
@@ -32,10 +32,10 @@ use super::{
 use crate::{
     candidate::{quote_fee, CandidateInputs},
     network::{VaultNetwork, TESTNET_NU7_BIRTH},
-    payment_transport::{coordinate, signer_loop},
+    payment_transport::{coordinate_resumable, signer_loop_resumable, Progress, SigningRun, SIGNING_WINDOW},
     setup_transport::{Identity, PublicIdentity},
     signer::{
-        local::LocalSigner, secure_element::SoftwareSecureElement, CandidateRef, Network,
+        local::LocalSigner, CandidateRef, Network,
         PublicPaymentParams, Signer,
     },
     state::MemberDir,
@@ -75,6 +75,8 @@ struct Payment {
     approval_requested: bool,
     #[serde(default)]
     approval_started: bool,
+    #[serde(default)]
+    approval_complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     txid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,17 +138,135 @@ fn read_payment(data: &Path, pass: &str, vault: &str, attempt: &str) -> Result<P
     }
     Ok(p)
 }
+fn save_record(dir: &MemberDir, file: &str, pass: &str, value: &impl Serialize) -> Result<(), String> {
+    let temp = format!("{file}.{}.tmp", Uuid::new_v4());
+    let bytes = Zeroizing::new(serde_json::to_vec(value).map_err(|e| e.to_string())?);
+    dir.write_sealed(&temp, &bytes, pass).map_err(|e| e.to_string())?;
+    std::fs::rename(dir.path().join(temp), dir.path().join(file)).map_err(|e| e.to_string())?;
+    std::fs::File::open(dir.path()).and_then(|dir| dir.sync_all()).map_err(|e| e.to_string())
+}
 fn save_payment(data: &Path, pass: &str, p: &Payment) -> Result<(), String> {
+    save_record(&payment_dir(data, &p.vault)?, &format!("{}.json", p.attempt), pass, p)
+}
+
+// A separate sealed transcript for each role, bound to this exact relay session and intent.
+fn signing_run<'a>(st: &'a Shared, data: &'a Path, pass: &'a str, p: &'a Payment, role: &'a str)
+    -> Result<SigningRun<'a>, String>
+{
     let dir = payment_dir(data, &p.vault)?;
-    let file = format!("{}.json", p.attempt);
-    let temp = format!("{}.{}.tmp", p.attempt, Uuid::new_v4());
-    dir.write_sealed(
-        &temp,
-        &serde_json::to_vec(p).map_err(|e| e.to_string())?,
-        pass,
-    )
-    .map_err(|e| e.to_string())?;
-    std::fs::rename(dir.path().join(temp), dir.path().join(file)).map_err(|e| e.to_string())
+    let file = format!("{}.{role}.sealed", p.attempt);
+    let binding = (p.vault.clone(), p.attempt.clone(), p.session_id, role.to_owned());
+    let progress = if dir.exists(&file) {
+        let raw = Zeroizing::new(dir.read_sealed(&file, pass).map_err(|e| e.to_string())?);
+        let (saved, progress): ((String, String, Option<Uuid>, String), Progress) =
+            serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        if saved != binding { return Err("payment checkpoint identity mismatch".into()); }
+        progress
+    } else { Progress::default() };
+    let rt = runtime()?;
+    let channel = rt.block_on(lightwalletd_endpoint(url(st)?)?
+        .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(10)).connect())
+        .map_err(|e| format!("expiry connection: {e}"))?;
+    let mut client = Lightwalletd::new(channel);
+    SigningRun::new(progress, SIGNING_WINDOW,
+        move |progress| save_record(&dir, &file, pass, &(&binding, progress)),
+        move || {
+            if st.session.blocking_read().as_ref().is_none_or(|session| session.data != data) {
+                return Err("payment signing paused while profile is locked".into());
+            }
+            let height = rt.block_on(client.get_latest_block(ChainSpec {}))
+                .map_err(|e| format!("payment expiry height: {e}"))?.into_inner().height;
+            if height >= u64::from(p.expiry_height) { return Err("payment expired".into()); }
+            Ok(())
+        })
+}
+
+struct PaymentRunner { st: Shared, key: String }
+impl Drop for PaymentRunner {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.st.active_payments.lock() { active.remove(&self.key); }
+    }
+}
+fn claim_payment(st: &Shared, vault: &str, attempt: &str, role: &str) -> Result<Option<PaymentRunner>, String> {
+    let key = format!("{vault}:{attempt}:{role}");
+    if !st.active_payments.lock().map_err(|e| e.to_string())?.insert(key.clone()) { return Ok(None); }
+    Ok(Some(PaymentRunner { st: st.clone(), key }))
+}
+
+fn apply_signing_result(local: &mut Payment, slot: u16, received: bool, result: Result<(), String>) -> bool {
+    // Finalization may have advanced while this runner was waiting on the network.
+    if local.signed_pczt.is_some() || !matches!(local.phase.as_str(), "signing" | "approved") { return false; }
+    match result {
+        Ok(()) => {
+            local.approval_complete = received;
+            local.error = None;
+            if local.proposer != slot { local.phase = "approved".into(); }
+        }
+        Err(error) => {
+            if error == "payment expired" || error == "signing window expired" { local.phase = "expired".into(); }
+            local.error = Some(error);
+            // Retain authorization and the exact committed nonces for a transient-error resume.
+        }
+    }
+    true
+}
+
+fn spawn_signing(st: Shared, data: PathBuf, pass: Zeroizing<String>, vault: String, attempt: String) {
+    tokio::task::spawn_blocking(move || {
+        let outcome = (|| -> Result<(), String> {
+            let Some(_runner) = claim_payment(&st, &vault, &attempt, "signer")? else { return Ok(()) };
+            let p = read_payment(&data, &pass, &vault, &attempt)?;
+            if !matches!(p.phase.as_str(), "signing" | "approved") || !p.approval_requested || p.approval_complete { return Ok(()); }
+            let v = load_vault(&data, &pass, &vault, &st.config.network)?;
+            check_intent(&p, &v)?;
+            let received = if p.proposer == v.slot { p.signed_pczt.is_some() } else {
+                let url = st.config.peers.get(&p.proposer).ok_or("missing proposer peer")?;
+                peer_read(url, &vault, Some(&attempt), &v, p.proposer)?["signatures_received"] == true
+            };
+            let result = if received { Ok(()) } else { sign(&st, &data, &pass, &p, &v) };
+            let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+            let mut local = read_payment(&data, &pass, &vault, &attempt)?;
+            if !apply_signing_result(&mut local, v.slot, received, result) { return Ok(()); }
+            save_payment(&data, &pass, &local)
+        })();
+        if let Err(error) = outcome { eprintln!("payment signing: {error}"); }
+    });
+}
+
+/// As with DKG, persisted authorization survives a restart; only the runner claim is in memory.
+pub(super) fn spawn_auto_resume(st: Shared) {
+    tokio::spawn(async move {
+        loop {
+            if let Ok((data, pass)) = unlocked(&st).await {
+                let (scan_data, scan_pass) = (data.clone(), pass.clone());
+                let pending = tokio::task::spawn_blocking(move || -> Vec<(String, String)> {
+                    let mut pending = Vec::new();
+                    let Ok(vaults) = std::fs::read_dir(scan_data.join("vaults")) else { return pending };
+                    for vault in vaults.flatten() {
+                        let vault = vault.file_name().to_string_lossy().into_owned();
+                        if hex32(&vault).is_err() { continue; }
+                        let Ok(files) = std::fs::read_dir(scan_data.join("vaults").join(&vault).join("payments")) else { continue };
+                        for file in files.flatten() {
+                            let name = file.file_name().to_string_lossy().into_owned();
+                            let Some(attempt) = name.strip_suffix(".json") else { continue };
+                            if let Ok(p) = read_payment(&scan_data, &scan_pass, &vault, attempt) {
+                                if matches!(p.phase.as_str(), "signing" | "approved") && p.approval_requested && !p.approval_complete {
+                                    pending.push((vault.clone(), attempt.to_owned()));
+                                }
+                            }
+                        }
+                    }
+                    pending
+                }).await;
+                if let Ok(pending) = pending {
+                    for (vault, attempt) in pending {
+                        spawn_signing(st.clone(), data.clone(), pass.clone(), vault, attempt);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
 }
 fn load_vault(data: &Path, pass: &str, vault: &str, configured: &str) -> Result<Vault, String> {
     let dir = member_dir(data, vault)?;
@@ -347,7 +467,10 @@ impl Transport for ReviewedTransport<'_> {
             .map_err(|e| e.to_string())?;
         for incoming in &messages {
             if pczt::Pczt::parse(&incoming.message).is_ok() {
+                if incoming.from != self.vault.peers[&self.payment.proposer] { return Err("candidate from a non-proposer".into()); }
                 review_candidate(&incoming.message, self.payment, self.vault)?;
+            } else if Some(incoming.from.0) != self.payment.coordinator.as_ref().map(|c| c.encryption) {
+                return Err("signing message from a non-coordinator".into());
             }
         }
         Ok(messages)
@@ -452,7 +575,7 @@ fn peer_read(url: &str, vault: &str, attempt: Option<&str>, v: &Vault, slot: u16
 
 fn session_view(p: &Payment) -> Result<Value, String> {
     let id = p.session_id.ok_or("payment session pending")?;
-    Ok(json!({"session_id":id,"intent":public_intent(p),"approval_started":p.approval_started}))
+    Ok(json!({"session_id":id,"intent":public_intent(p),"approval_started":p.approval_started,"signatures_received":p.signed_pczt.is_some() || matches!(p.phase.as_str(), "broadcast" | "confirmed")}))
 }
 
 /// Authenticated peer reads: verify a signed recipient envelope against the sealed
@@ -619,7 +742,7 @@ pub(super) async fn draft(State(st): State<Shared>, Json(body): Json<Value>) -> 
         signers.extend(v.peers.keys().copied().filter(|id| *id != v.slot && st.config.peers.contains_key(id)).take(usize::from(v.threshold - 1)));
         if signers.len() != usize::from(v.threshold) { return Err("not enough configured signer coordinators".into()); }
         let note_selection: Vec<String> = notes.iter().map(|n| hex::encode(n.nullifier(&v.fvk).to_bytes())).collect();
-        let p = Payment { attempt: attempt.clone(), vault: vault.to_owned(), proposer: v.slot, recipient: recipient.to_owned(), amount_zat, memo: memo.to_owned(), fee_zat, change_zat, note_selection, target_height: tip, expiry_height: expiry, signers, phase: "draft".into(), session_id: None, coordinator_secret: None, coordinator: None, review_token: None, approval_requested: false, approval_started: false, txid: None, signed_pczt: None, raw_tx: None, error: None };
+        let p = Payment { attempt: attempt.clone(), vault: vault.to_owned(), proposer: v.slot, recipient: recipient.to_owned(), amount_zat, memo: memo.to_owned(), fee_zat, change_zat, note_selection, target_height: tip, expiry_height: expiry, signers, phase: "draft".into(), session_id: None, coordinator_secret: None, coordinator: None, review_token: None, approval_requested: false, approval_started: false, approval_complete: false, txid: None, signed_pczt: None, raw_tx: None, error: None };
         check_intent(&p, &v)?;
         let nullifiers: Vec<[u8; 32]> = p.note_selection.iter().map(|s| hex32(s)).collect::<Result<_, _>>()?;
         w.reserve_inputs(zcash_client_backend::wallet::LockOwner::new(random), &nullifiers, expiry)?;
@@ -675,6 +798,7 @@ pub(super) async fn session(
 
 pub(super) async fn review(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     with_body(st, body, |st, data, pass, body| {
+        let _guard = st.payment.lock().map_err(|e| e.to_string())?;
         let (vault, attempt) = pair(&body)?;
         let v = load_vault(&data, &pass, &vault, &st.config.network)?;
         let mut p = discover(&st, &data, &pass, &vault, &attempt, &v)?;
@@ -697,10 +821,12 @@ pub(super) async fn approve(State(st): State<Shared>, Json(body): Json<Value>) -
     };
     let work_st = st.clone();
     let reply = blocking(move || {
+        let _guard = work_st.payment.lock().map_err(|e| e.to_string())?;
         let (vault, attempt) = pair(&body)?;
         let mut p = read_payment(&data, &pass, &vault, &attempt)?;
         if p.phase != "signing"
             || p.approval_requested
+            || p.review_token.is_none()
             || p.review_token.as_deref() != body["review_token"].as_str()
         {
             return Err("invalid or repeated payment approval".into());
@@ -709,31 +835,8 @@ pub(super) async fn approve(State(st): State<Shared>, Json(body): Json<Value>) -
         check_intent(&p, &v)?;
         p.approval_requested = true;
         save_payment(&data, &pass, &p)?;
-        let bg_st = work_st.clone();
-        tokio::task::spawn_blocking(move || {
-            let result = sign(&bg_st, &data, &pass, &p, &v);
-            if let Ok(mut local) = read_payment(&data, &pass, &vault, &attempt) {
-                let changed = match result {
-                    Ok(()) if local.phase == "signing" && local.proposer != v.slot => {
-                        local.phase = "approved".into();
-                        true
-                    }
-                    Ok(()) => false,
-                    Err(e) => {
-                        // A transient relay/signing failure must not brick the attempt: clear
-                        // BOTH request flags so approve/review accept a fresh approval. Leaving
-                        // `approval_requested` set made the attempt permanently un-retryable.
-                        local.approval_requested = false;
-                        local.approval_started = false;
-                        local.error = Some(e);
-                        true
-                    }
-                };
-                if changed {
-                    let _ = save_payment(&data, &pass, &local);
-                }
-            }
-        });
+        drop(_guard);
+        spawn_signing(work_st.clone(), data, pass, vault, attempt);
         Ok(json!({"phase":"signing"}))
     })
     .await;
@@ -774,9 +877,13 @@ fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<
             return Err("candidate fee differs from reviewed intent".into());
         }
     }
-    let mut local = read_payment(data, pass, &p.vault, &p.attempt)?;
-    local.approval_started = true;
-    save_payment(data, pass, &local)?;
+    let mut run = signing_run(st, data, pass, p, "signer")?;
+    {
+        let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+        let mut local = read_payment(data, pass, &p.vault, &p.attempt)?;
+        local.approval_started = true;
+        save_payment(data, pass, &local)?;
+    }
     let reviewed = ReviewedTransport {
         inner: &tx,
         payment: p,
@@ -786,12 +893,14 @@ fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<
         VaultNetwork::Regtest => Network::Regtest,
         VaultNetwork::Testnet => Network::Testnet,
     };
+    let nonce_dir = member_dir(data, &p.vault)?.path().join("signer-nonces");
+    let se = st.config.open_secure_element(&nonce_dir, pass)?;
     let mut signer = LocalSigner::with_sealed_share(
         v.slot, v.threshold, v.peers.len() as u16, hex32(&p.vault)?,
-        p.vault.clone(), signer_network, SoftwareSecureElement::generate(),
+        p.vault.clone(), signer_network, se,
         &v.key.serialize().map_err(|e| e.to_string())?,
         v.public.serialize().map_err(|e| e.to_string())?, v.fvk.clone(),
-        member_dir(data, &p.vault)?.path().join("signer-nonces"), Box::new(|_| true),
+        nonce_dir, Box::new(|_| true),
     ).map_err(|e| e.to_string())?;
     if let Some(inputs) = &owned {
         signer.set_candidate_notes(inputs.notes.clone());
@@ -807,13 +916,13 @@ fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<
     });
     let other_signers = p.signers.iter().filter(|id| **id != v.slot)
         .map(|id| v.peers[id].clone()).collect::<Vec<_>>();
-    signer_loop(
+    signer_loop_resumable(
         &reviewed,
         &ch,
         &mut signer, &session, &candidate, &v.public,
         frost::Identifier::try_from(v.slot).map_err(|e| e.to_string())?,
         params.as_ref(), &v.peers[&p.proposer], &other_signers,
-        p.note_selection.len(),
+        p.note_selection.len(), &mut run,
     )
 }
 
@@ -865,10 +974,23 @@ fn frontier(
     Ok((frontier, anchor))
 }
 
+fn save_finalization(st: &Shared, data: &Path, pass: &str, p: &Payment) -> Result<(), String> {
+    let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+    let mut local = read_payment(data, pass, &p.vault, &p.attempt)?;
+    local.phase = p.phase.clone();
+    local.signed_pczt = p.signed_pczt.clone();
+    local.raw_tx = p.raw_tx.clone();
+    local.txid = p.txid.clone();
+    save_payment(data, pass, &local)
+}
+
 pub(super) async fn finish(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     with_body(st, body, |st, data, pass, body| {
         let (vault, attempt) = pair(&body)?;
         let v = load_vault(&data, &pass, &vault, &st.config.network)?;
+        let Some(_runner) = claim_payment(&st, &vault, &attempt, "coordinator")? else {
+            return Err("payment finalization already running".into());
+        };
         let mut p = read_payment(&data, &pass, &vault, &attempt)?;
         if p.proposer != v.slot || p.phase != "signing" {
             return Err("only the proposer can finish a signing payment".into());
@@ -902,10 +1024,12 @@ pub(super) async fn finish(State(st): State<Shared>, Json(body): Json<Value>) ->
                 .zip(&ids)
                 .map(|(slot, id)| (*id, v.peers[slot].clone()))
                 .collect();
-            let signed =
-                coordinate(&tx, &ch, &v.public, &ids, &peer_of, v.threshold, p.note_selection.len(), OsRng)?;
+            let signed = {
+                let mut run = signing_run(&st, &data, &pass, &p, "coordinator")?;
+                coordinate_resumable(&tx, &ch, &v.public, &ids, &peer_of, v.threshold, p.note_selection.len(), OsRng, &mut run)?
+            };
             p.signed_pczt = Some(hex::encode(signed));
-            save_payment(&data, &pass, &p)?;
+            save_finalization(&st, &data, &pass, &p)?;
             let _ = tx.close(ch);
         }
         let (mut w, mut client, rt) = wallet(&data, &pass, &vault, &v, url(&st)?)?;
@@ -945,11 +1069,14 @@ pub(super) async fn finish(State(st): State<Shared>, Json(body): Json<Value>) ->
             w.reserve_inputs(txid.into(), &selected, p.expiry_height)?;
             p.raw_tx = Some(hex::encode(raw));
             p.txid = Some(txid.to_string());
-            save_payment(&data, &pass, &p)?;
+            save_finalization(&st, &data, &pass, &p)?;
         }
         let raw = hex::decode(p.raw_tx.as_deref().ok_or("missing raw transaction")?)
             .map_err(|e| e.to_string())?;
         // shortcut: an ambiguous send error keeps the raw transaction for retry; add mempool reconciliation before reporting duplicate broadcasts as failures.
+        let tip = rt.block_on(client.get_latest_block(ChainSpec {}))
+            .map_err(|e| format!("broadcast expiry height: {e}"))?.into_inner().height;
+        if tip >= u64::from(p.expiry_height) { return Err("payment expired".into()); }
         let sent = rt
             .block_on(client.send_transaction(RawTransaction {
                 data: raw,
@@ -966,7 +1093,7 @@ pub(super) async fn finish(State(st): State<Shared>, Json(body): Json<Value>) ->
         p.phase = "broadcast".into();
         p.signed_pczt = None;
         p.raw_tx = None;
-        save_payment(&data, &pass, &p)?;
+        save_finalization(&st, &data, &pass, &p)?;
         Ok(json!({"phase":"broadcast","txid":p.txid}))
     })
     .await
@@ -1114,6 +1241,45 @@ mod tests {
     use pasta_curves::pallas;
 
     #[test]
+    fn stale_signing_expiry_cannot_overwrite_finalization() {
+        let base = json!({"attempt":hex::encode([1;32]),"vault":hex::encode([2;32]),
+            "proposer":1,"recipient":"test","amount_zat":1,"memo":"","fee_zat":1,
+            "change_zat":0,"note_selection":[],"target_height":1,"expiry_height":2,
+            "signers":[1,2],"phase":"signing","approval_requested":true});
+        for phase in ["signing", "broadcast", "confirmed"] {
+            let mut payment: Payment = serde_json::from_value(base.clone()).unwrap();
+            payment.phase = phase.into();
+            if phase == "signing" { payment.signed_pczt = Some("durable signed transaction".into()); }
+            let before = serde_json::to_value(&payment).unwrap();
+            assert!(!apply_signing_result(&mut payment, 1, false, Err("payment expired".into())));
+            assert_eq!(serde_json::to_value(&payment).unwrap(), before);
+        }
+        let mut payment: Payment = serde_json::from_value(base).unwrap();
+        assert!(apply_signing_result(&mut payment, 1, false, Err("payment expired".into())));
+        assert_eq!(payment.phase, "expired");
+        assert!(payment.approval_requested);
+    }
+
+    #[test]
+    fn payment_runner_claim_is_exclusive_and_released_on_drop() {
+        let st = std::sync::Arc::new(super::super::state::AppState::new(super::super::state::Config {
+            data: PathBuf::new(), port: 3701, network: "regtest".into(), lightwalletd: None,
+            transport: "local".into(), secure_element: "software".into(), operator_bundle: None,
+            operator_key: None, enrollment_issuer: None, development_http: false,
+            token: "test".into(), frostd_url: "http://127.0.0.1:2744".into(), peers: BTreeMap::new(),
+        }));
+        let claims = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8).map(|_| scope.spawn(|| claim_payment(&st, "vault", "attempt", "signer").unwrap())).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(claims.iter().filter(|c| c.is_some()).count(), 1);
+        assert!(claim_payment(&st, "vault", "attempt", "signer").unwrap().is_none());
+        assert!(claim_payment(&st, "vault", "attempt", "coordinator").unwrap().is_some());
+        drop(claims);
+        assert!(claim_payment(&st, "vault", "attempt", "signer").unwrap().is_some());
+    }
+
+    #[test]
     fn signer_reviews_candidate_effects_before_signing() {
         let (shares, public) = frost::keys::generate_with_dealer(
             3,
@@ -1206,6 +1372,7 @@ mod tests {
             review_token: None,
             approval_requested: false,
             approval_started: false,
+            approval_complete: false,
             txid: None,
             signed_pczt: None,
             raw_tx: None,

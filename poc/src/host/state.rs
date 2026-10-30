@@ -103,6 +103,8 @@ pub struct AppState {
     pub config: Config,
     pub session: RwLock<Option<Session>>,
     pub ceremony: std::sync::Mutex<()>,
+    pub payment: std::sync::Mutex<()>,
+    pub active_payments: std::sync::Mutex<BTreeSet<String>>,
     pub active_dkgs: std::sync::Mutex<BTreeSet<String>>,
     /// Device login registry, built lazily from `data/recovery.pub` + `data/devices.json` once
     /// a recovery identity exists. Holds outstanding challenges in-process across requests.
@@ -115,6 +117,8 @@ impl AppState {
             config,
             session: RwLock::new(None),
             ceremony: std::sync::Mutex::new(()),
+            payment: std::sync::Mutex::new(()),
+            active_payments: std::sync::Mutex::new(BTreeSet::new()),
             active_dkgs: std::sync::Mutex::new(BTreeSet::new()),
             device_auth: std::sync::Mutex::new(None),
         }
