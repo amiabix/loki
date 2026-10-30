@@ -6,6 +6,8 @@ export type VaultSummary = {
   policy?: string;
   members: number;
   threshold: number;
+  // False while the vault is still in setup (no DKG key yet, so no address).
+  active?: boolean;
 };
 
 export type StatusResponse = {

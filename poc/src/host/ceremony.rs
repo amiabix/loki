@@ -302,12 +302,16 @@ pub(super) fn vault_summaries(data: &Path, pass: &str) -> Result<Vec<Value>, Str
             continue;
         }
         if let Ok(c) = load(data, pass, &vault) {
+            // Active = the DKG produced a sealed key; otherwise the vault is still in setup and
+            // has no address yet, so the UI routes it back to its ceremony instead of "send".
+            let active = dir(data, &vault).map(|d| d.exists("vault.sealed")).unwrap_or(false);
             out.push(json!({
                 "vault": c.vault,
                 "name": c.name,
                 "members": c.members,
                 "threshold": c.threshold,
                 "policy": format!("{}-of-{}", c.threshold, c.members),
+                "active": active,
             }));
         }
     }

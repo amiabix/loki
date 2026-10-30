@@ -600,14 +600,17 @@ function Home({
           {vaults.map((v) => (
             <button
               key={v.vault}
-              onClick={() => onNavigate({ id: "overview", vault: v })}
+              onClick={() => onNavigate(v.active === false ? { id: "ceremony", vault: v.vault } : { id: "overview", vault: v })}
               className="glass w-full rounded-2xl p-4 text-left hover:border-mint/30 transition"
             >
               <div className="flex items-center justify-between">
                 <span className="font-medium">{v.name}</span>
                 <span className="text-xs text-muted">{v.threshold}/{v.members}</span>
               </div>
-              <span className="font-mono text-xs text-muted">{short(v.vault)}</span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-xs text-muted">{short(v.vault)}</span>
+                {v.active === false && <span className="shrink-0 text-xs text-amber">Finish setup →</span>}
+              </div>
             </button>
           ))}
         </div>
