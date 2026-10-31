@@ -48,6 +48,17 @@ pub struct VaultWallet {
     network: VaultNetwork,
 }
 
+#[derive(Debug, serde::Deserialize)]
+pub struct WalletTransaction {
+    pub txid: String,
+    pub mined_height: Option<u32>,
+    pub recipient: String,
+    pub amount_zat: u64,
+    pub received: bool,
+    pub amount_is_net: bool,
+    pub spent_nullifiers: Vec<String>,
+}
+
 /// What the wallet's input selector chose to fund one payment.
 pub struct Funding {
     pub notes: Vec<Note>,
@@ -478,6 +489,65 @@ impl VaultWallet {
             .map_err(|e| format!("read indexed transaction height: {e}"))
     }
 
+    /// Read the scanner's ledger, including spends with no output back to this vault.
+    pub fn transaction_history(&mut self) -> Result<Vec<WalletTransaction>, String> {
+        let raw: String = self.db.transactionally_with_extension(|_, ext| {
+            ext.query_row(
+                "SELECT json_group_array(json_object(\
+                    'txid', lower(hex(txid)), 'mined_height', mined_height, \
+                    'amount_zat', COALESCE(output_amount, abs(account_balance_delta)), \
+                    'recipient', COALESCE(recipient, ''), \
+                    'received', json(CASE WHEN total_spent = 0 THEN 'true' ELSE 'false' END), \
+                    'amount_is_net', json(CASE WHEN total_spent > 0 AND output_amount IS NULL THEN 'true' ELSE 'false' END), \
+                    'spent_nullifiers', json(spent_nullifiers))) FROM (\
+                 SELECT h.*, \
+                    (SELECT SUM(o.value) FROM v_tx_outputs o WHERE o.txid = h.txid \
+                     AND o.is_change = 0 AND o.value > 0 AND \
+                     (CASE WHEN h.total_spent > 0 THEN o.from_account_uuid ELSE o.to_account_uuid END) = h.account_uuid) AS output_amount, \
+                    (SELECT group_concat(DISTINCT o.to_address) FROM v_tx_outputs o WHERE o.txid = h.txid \
+                     AND o.is_change = 0 AND o.value > 0 AND \
+                     (CASE WHEN h.total_spent > 0 THEN o.from_account_uuid ELSE o.to_account_uuid END) = h.account_uuid) AS recipient, \
+                    (SELECT json_group_array(lower(hex(n.nf))) FROM ironwood_received_note_spends s \
+                     JOIN ironwood_received_notes n ON n.id = s.ironwood_received_note_id \
+                     JOIN transactions t ON t.id_tx = s.transaction_id WHERE t.txid = h.txid) AS spent_nullifiers \
+                 FROM v_transactions h ORDER BY h.mined_height DESC, h.txid)",
+                [], |row| row.get(0),
+            )
+        }).map_err(|e| format!("read wallet history: {e}"))?;
+        let mut rows: Vec<WalletTransaction> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        for row in &mut rows {
+            let bytes = hex::decode(&row.txid).map_err(|e| e.to_string())?;
+            row.txid = TxId::from_bytes(bytes.try_into().map_err(|_| "invalid history txid")?).to_string();
+        }
+        Ok(rows)
+    }
+
+    /// A finite mempool snapshot lets every FVK holder discover broadcasts before mining.
+    pub async fn scan_mempool(&mut self, client: &mut Lightwalletd) -> Result<std::collections::BTreeSet<String>, String> {
+        use zcash_client_backend::{data_api::wallet::decrypt_and_store_transaction, proto::service::{GetMempoolTxRequest, TxFilter}};
+        use zcash_primitives::transaction::Transaction;
+        use zcash_protocol::consensus::BranchId;
+        let height = self.scanned_height()?.ok_or("wallet has no scanned blocks")?;
+        let mut stream = client.get_mempool_tx(GetMempoolTxRequest::default()).await
+            .map_err(|e| format!("mempool snapshot: {e}"))?.into_inner();
+        let mut txids = std::collections::BTreeSet::new();
+        while let Some(compact) = stream.message().await.map_err(|e| format!("mempool stream: {e}"))? {
+            if compact.ironwood_actions.is_empty() { continue; }
+            let raw = match client.get_transaction(TxFilter { hash: compact.txid.clone(), ..Default::default() }).await {
+                Ok(raw) => raw.into_inner(),
+                Err(e) if e.code() == tonic::Code::NotFound => continue,
+                Err(e) => return Err(format!("mempool transaction: {e}")),
+            };
+            let tx = Transaction::read(&raw.data[..], BranchId::for_height(&self.network, BlockHeight::from_u32(height)))
+                .map_err(|e| format!("parse mempool transaction: {e}"))?;
+            if tx.txid().as_ref() != compact.txid.as_slice() { return Err("mempool transaction id mismatch".into()); }
+            decrypt_and_store_transaction(&self.network, &mut self.db, &tx, None)
+                .map_err(|e| format!("scan mempool transaction: {e}"))?;
+            txids.insert(tx.txid().to_string());
+        }
+        Ok(txids)
+    }
+
     pub fn ironwood_balance_zat(&self) -> Result<u64, String> {
         let height = BlockHeight::from_u32(
             self.scanned_height()?
@@ -886,6 +956,12 @@ mod tests {
             Some(BlockHeight::from_u32(height))
         );
         assert_eq!(wallet.ironwood_balance_zat().unwrap(), 50_000);
+        let history = wallet.transaction_history().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].txid, TxId::from_bytes([6; 32]).to_string());
+        assert_eq!(history[0].amount_zat, 50_000);
+        assert!(history[0].received);
+        assert!(history[0].spent_nullifiers.is_empty());
         assert_eq!(
             wallet
                 .ironwood_note_count(BlockHeight::from_u32(height))
@@ -969,6 +1045,14 @@ mod tests {
             ..Default::default()
         };
         wallet.sync_blocks(&before_spend, &[spent]).unwrap();
+        let history = wallet.transaction_history().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].txid, payment_txid.to_string());
+        assert_eq!(history[0].mined_height, Some(height + 2));
+        assert!(!history[0].received);
+        assert_eq!(history[0].amount_zat, 50_000);
+        assert!(history[0].amount_is_net);
+        assert_eq!(history[0].spent_nullifiers, vec![hex::encode(nullifier)]);
         assert_eq!(
             wallet.mined_height(payment_txid).unwrap(),
             Some(BlockHeight::from_u32(height + 2))
@@ -998,6 +1082,8 @@ mod tests {
             .sync_blocks(&before_spend, &[replacement_spend])
             .unwrap();
         assert_eq!(wallet.mined_height(payment_txid).unwrap(), None);
+        assert!(wallet.transaction_history().unwrap().iter()
+            .all(|tx| tx.txid != payment_txid.to_string() || tx.mined_height.is_none()));
         assert_eq!(locked(&wallet), 0);
         assert_eq!(
             wallet

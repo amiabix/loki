@@ -1783,11 +1783,14 @@ function History({
         <GlassCard className="text-center text-sm text-muted py-10">No payments yet.</GlassCard>
       ) : (
         <div className="space-y-3">
-          {payments.map((p) => (
+          {payments.map((p) => {
+            const txid = p.txid ?? txids[p.attempt];
+            return (
             <GlassCard key={p.attempt}>
               <div className="flex items-start justify-between gap-3 mb-2">
                 <div className="min-w-0">
-                  <p className="font-mono text-xs text-muted break-all">{short(p.recipient, 14, 8)}</p>
+                  <p className="text-xs text-muted">{p.amount_is_net ? "Net outflow" : p.direction === "received" ? "Received" : "Payment"}</p>
+                  {p.recipient && <p className="font-mono text-xs text-muted break-all">{short(p.recipient, 14, 8)}</p>}
                   <p className="font-mono text-sm mt-0.5">{zatToTaz(p.amount_zat)} TAZ</p>
                 </div>
                 <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium shrink-0 ${PHASE_PILL[p.phase] ?? "border border-white/15 text-muted"}`}>
@@ -1795,13 +1798,13 @@ function History({
                 </span>
               </div>
               <div className="flex gap-2 mt-3">
-                <button
+                {p.phase === "signing" && !txid && <button
                   onClick={() => onReview(p.attempt)}
                   className="flex-1 rounded-full border border-white/15 py-1.5 text-xs hover:bg-white/10 transition"
                 >
                   Review / approve
-                </button>
-                {p.ready_to_send && !txids[p.attempt] && (
+                </button>}
+                {p.ready_to_send && !txid && (
                   <button
                     onClick={() => finish(p.attempt)}
                     disabled={finishing === p.attempt}
@@ -1810,18 +1813,19 @@ function History({
                     {finishing === p.attempt ? "Broadcasting…" : "Broadcast →"}
                   </button>
                 )}
-                {txids[p.attempt] && (
+                {txid && (
                   <button
-                    onClick={() => { navigator.clipboard?.writeText(txids[p.attempt]).catch(() => {}); }}
-                    title={`Copy full txid: ${txids[p.attempt]}`}
+                    onClick={() => { navigator.clipboard?.writeText(txid).catch(() => {}); }}
+                    title={`Copy full txid: ${txid}`}
                     className="flex-1 truncate py-1.5 text-center text-xs text-mint hover:underline"
                   >
-                    {verified[p.attempt] ? "✓ Confirmed" : "Broadcast"} · {short(txids[p.attempt], 8, 6)} ⧉
+                    {verified[p.attempt] || p.phase === "confirmed" ? "✓ Confirmed" : "Broadcast"} · {short(txid, 8, 6)} ⧉
                   </button>
                 )}
               </div>
             </GlassCard>
-          ))}
+            );
+          })}
         </div>
       )}
       <ErrMsg msg={err} />

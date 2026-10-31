@@ -47,6 +47,9 @@ export type Payment = {
   recipient: string;
   amount_zat: string;
   ready_to_send: boolean;
+  txid?: string | null;
+  direction?: "sent" | "received";
+  amount_is_net?: boolean;
 };
 
 export type PaymentReview = {

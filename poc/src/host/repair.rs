@@ -546,23 +546,23 @@ fn load_helper(
     if roster.fingerprint() != invite.roster()?.fingerprint() {
         return Err("repair invitation differs from original roster".into());
     }
-    let root = MemberDir::open(data, ".");
-    let identity = Identity::from_secret_bytes(&Zeroizing::new(
-        root.read_sealed("identity.sealed", pass)
-            .map_err(|e| e.to_string())?,
-    ))?;
-    let slot = identity.public().id;
-    if !invite.helpers.contains(&slot)
-        || invite.participants()?.get(&slot) != Some(&identity.public())
-    {
-        return Err("this member is not an approved repair helper".into());
-    }
     let raw = Zeroizing::new(
         repair_dir(data, &invite.vault)?
             .read_sealed("vault.sealed", pass)
             .map_err(|e| e.to_string())?,
     );
     let value: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let slot = value["my_frost_id"].as_u64().and_then(|n| u16::try_from(n).ok())
+        .ok_or("invalid helper member slot")?;
+    if !MemberDir::open(data, ".").exists("identity.sealed") {
+        return Err("missing member identity; restore from recovery backup".into());
+    }
+    let identity = super::ceremony::identity(data, pass, slot)?;
+    if !invite.helpers.contains(&slot)
+        || invite.participants()?.get(&slot) != Some(&identity.public())
+    {
+        return Err("this member is not an approved repair helper".into());
+    }
     if value["vault"] != invite.vault
         || value["my_frost_id"] != slot
         || value["threshold"] != invite.threshold

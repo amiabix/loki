@@ -362,6 +362,26 @@ struct WireMsg {
 struct ReceiveOut {
     msgs: Vec<WireMsg>,
 }
+impl ReceiveOut {
+    fn open(self, payment: Option<&PaymentEncryption>) -> Result<Vec<Incoming>, TransportError> {
+        let mut incoming = Vec::new();
+        for m in self.msgs {
+            let key: [u8; 32] = m.sender.0.try_into()
+                .map_err(|_| TransportError::Decode("sender pubkey length".into()))?;
+            // A hosted session admits the whole vault before the approving quorum is known.
+            if payment.is_some_and(|p| p.member(&Peer(key)).is_err()) { continue; }
+            incoming.push(Incoming {
+                from: Peer(key),
+                message: match payment {
+                    Some(payment) => payment.open(&Peer(key), &m.msg)?,
+                    None => m.msg,
+                },
+            });
+        }
+        Ok(incoming)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(transparent)]
 struct HexKey(#[serde(with = "hex_bytes")] Vec<u8>);
@@ -547,23 +567,7 @@ impl Transport for FrostdTransport {
             token,
             json!({ "session_id": channel.session, "as_coordinator": as_coordinator }),
         ))?;
-        out.msgs
-            .into_iter()
-            .map(|m| {
-                let key: [u8; 32] = m
-                    .sender
-                    .0
-                    .try_into()
-                    .map_err(|_| TransportError::Decode("sender pubkey length".into()))?;
-                Ok(Incoming {
-                    from: Peer(key),
-                    message: match &self.payment {
-                        Some(payment) => payment.open(&Peer(key), &m.msg)?,
-                        None => m.msg,
-                    },
-                })
-            })
-            .collect()
+        out.open(self.payment.as_ref())
     }
 
     fn close(&self, channel: FrostdChannel) -> Result<(), TransportError> {
@@ -771,6 +775,14 @@ mod tests {
         let wire = sender.seal(&to, &public).unwrap();
         assert_eq!(wire, public.to_bytes().unwrap());
         assert_eq!(receiver.open(&from, &wire).unwrap(), wire);
+        let outsiders = ReceiveOut { msgs: vec![
+            WireMsg { sender: HexKey(Identity::new(3).public().encryption.to_vec()), msg: vec![0] },
+            WireMsg { sender: HexKey(from.0.to_vec()), msg: wire.clone() },
+        ] }.open(Some(&receiver)).unwrap();
+        assert_eq!(outsiders.len(), 1);
+        assert_eq!(outsiders[0].message, wire);
+        assert!(ReceiveOut { msgs: vec![WireMsg { sender: HexKey(from.0.to_vec()), msg: vec![0] }] }
+            .open(Some(&receiver)).is_err(), "invalid selected-member messages must still fail closed");
     }
 
     #[test]

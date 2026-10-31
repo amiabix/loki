@@ -461,7 +461,10 @@ async fn repair_handlers_require_unlock_consent_and_local_relay_and_original_vau
     let id = frost::Identifier::try_from(1u16).unwrap();
     let key = frost::keys::KeyPackage::try_from(shares[&id].clone()).unwrap();
     let root = MemberDir::create(&data, "").unwrap();
-    root.write_sealed("identity.sealed", &identities[0].to_secret_bytes(), "pass")
+    // This profile first joined another vault at slot 3; this vault uses local slot 1.
+    let mut identity_bytes = Zeroizing::new(identities[0].to_secret_bytes());
+    identity_bytes[..2].copy_from_slice(&3u16.to_be_bytes());
+    root.write_sealed("identity.sealed", &*identity_bytes, "pass")
         .unwrap();
     let dir = MemberDir::create(&data.join("vaults"), &invite.vault).unwrap();
     let fingerprint = hex::encode(invite.roster().unwrap().fingerprint());
@@ -489,7 +492,8 @@ async fn repair_handlers_require_unlock_consent_and_local_relay_and_original_vau
     )
     .unwrap();
     dir.write_sealed("vault.sealed", &bytes, "pass").unwrap();
-    let (_, loaded, metadata) = load_helper(&data, "pass", &invite).unwrap();
+    let (identity, loaded, metadata) = load_helper(&data, "pass", &invite).unwrap();
+    assert_eq!(identity.public(), identities[0].public());
     assert_eq!(loaded.serialize().unwrap(), key.serialize().unwrap());
     assert_eq!(metadata.birth_height, 100);
     assert!(load_helper(&data, "wrong pass", &invite).is_err());
@@ -512,6 +516,9 @@ async fn repair_handlers_require_unlock_consent_and_local_relay_and_original_vau
         .unwrap()
         .contains("never overwrite"));
     assert_eq!(dir.read_sealed("vault.sealed", "pass").unwrap(), bytes);
+    std::fs::remove_file(root.path().join("identity.sealed")).unwrap();
+    assert!(load_helper(&data, "pass", &invite).is_err());
+    assert!(!root.exists("identity.sealed"), "repair must not replace a missing recovery identity");
     std::fs::remove_dir_all(data).unwrap();
 }
 

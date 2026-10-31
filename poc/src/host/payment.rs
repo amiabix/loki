@@ -63,6 +63,8 @@ struct Payment {
     target_height: u32,
     expiry_height: u32,
     signers: Vec<u16>,
+    #[serde(default)]
+    open_approval: bool,
     phase: String,
     session_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -216,10 +218,28 @@ fn spawn_signing(st: Shared, data: PathBuf, pass: Zeroizing<String>, vault: Stri
     tokio::task::spawn_blocking(move || {
         let outcome = (|| -> Result<(), String> {
             let Some(_runner) = claim_payment(&st, &vault, &attempt, "signer")? else { return Ok(()) };
-            let p = read_payment(&data, &pass, &vault, &attempt)?;
+            let mut p = read_payment(&data, &pass, &vault, &attempt)?;
             if !matches!(p.phase.as_str(), "signing" | "approved") || !p.approval_requested || p.approval_complete { return Ok(()); }
             let v = load_vault(&data, &pass, &vault, &st.config.network)?;
             check_intent(&p, &v)?;
+            if p.open_approval && p.proposer != v.slot {
+                let response = peer_request(&st.config, &vault, Some(&attempt), &v, p.proposer, Some(&p))?;
+                let remote: Payment = serde_json::from_value(response["intent"].clone()).map_err(|e| e.to_string())?;
+                check_intent(&remote, &v)?;
+                if approval_intent(&remote) != approval_intent(&p) { return Err("proposer changed approved payment".into()); }
+                p.signers = remote.signers;
+                let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+                let mut local = read_payment(&data, &pass, &vault, &attempt)?;
+                if local.approval_started && local.signers != p.signers { return Err("signing quorum changed".into()); }
+                local.signers = p.signers.clone();
+                if !p.signers.contains(&v.slot) {
+                    local.phase = "not_selected".into();
+                    local.error = Some("payment quorum already filled".into());
+                }
+                save_payment(&data, &pass, &local)?;
+                if !p.signers.contains(&v.slot) { return Ok(()); }
+            }
+            if p.signers.len() != usize::from(v.threshold) { return Ok(()); }
             let received = if p.proposer == v.slot { p.signed_pczt.is_some() } else {
                 peer_read(&st.config, &vault, Some(&attempt), &v, p.proposer)?["signatures_received"] == true
             };
@@ -292,15 +312,10 @@ fn load_vault(data: &Path, pass: &str, vault: &str, configured: &str) -> Result<
         .ok_or("missing threshold")?
         .try_into()
         .map_err(|_| "invalid threshold")?;
-    let identity_raw = Zeroizing::new(
-        MemberDir::open(data, ".")
-            .read_sealed("identity.sealed", pass)
-            .map_err(|e| e.to_string())?,
-    );
-    let identity = Identity::from_secret_bytes(&identity_raw)?;
-    if identity.public().id != slot {
-        return Err("member identity differs from vault".into());
+    if !MemberDir::open(data, ".").exists("identity.sealed") {
+        return Err("missing member identity; restore from recovery backup".into());
     }
+    let identity = super::ceremony::identity(data, pass, slot)?;
     let ak = hex32(required(&v, "group_ak")?)?;
     let secret = Zeroizing::new(hex32(required(&v, "vault_secret")?)?);
     let fvk = zip2005::frost_viewing_key(&ak, &secret)
@@ -521,9 +536,10 @@ fn review_candidate(bytes: &[u8], payment: &Payment, vault: &Vault) -> Result<()
     Ok(())
 }
 fn check_intent(p: &Payment, v: &Vault) -> Result<(), String> {
-    if p.signers.len() != usize::from(v.threshold)
+    if p.signers.len() > usize::from(v.threshold)
+        || (!p.open_approval && p.signers.len() != usize::from(v.threshold))
         || p.signers.first() != Some(&p.proposer)
-        || !p.signers.contains(&v.slot)
+        || (!p.open_approval && !p.signers.contains(&v.slot))
         || p.signers.iter().any(|s| !v.peers.contains_key(s))
         || p.signers
             .iter()
@@ -545,8 +561,25 @@ fn check_intent(p: &Payment, v: &Vault) -> Result<(), String> {
     }
     Ok(())
 }
+// Bind authorization to the reviewed effects and relay session, excluding only the growing quorum.
+fn approval_intent(p: &Payment) -> Value {
+    let mut intent = public_intent(p);
+    intent.as_object_mut().unwrap().remove("signers");
+    intent.as_object_mut().unwrap().remove("phase");
+    intent
+}
+
+fn accept_approval(p: &mut Payment, slot: u16, threshold: u16) -> Result<(), String> {
+    if !p.open_approval { return Err("payment has a fixed signing quorum".into()); }
+    if p.signers.contains(&slot) { return Ok(()); }
+    if p.phase != "signing" || p.session_id.is_none() { return Err("payment is not signing".into()); }
+    // The caller holds the payment lock; retries are idempotent and a full quorum never changes.
+    if p.signers.len() < usize::from(threshold) { p.signers.push(slot); }
+    Ok(())
+}
+
 fn public_intent(p: &Payment) -> Value {
-    json!({"attempt":p.attempt,"vault":p.vault,"proposer":p.proposer,"recipient":p.recipient,"amount_zat":p.amount_zat,"memo":p.memo,"fee_zat":p.fee_zat,"change_zat":p.change_zat,"note_selection":p.note_selection,"target_height":p.target_height,"expiry_height":p.expiry_height,"signers":p.signers,"phase":p.phase,"session_id":p.session_id,"coordinator":p.coordinator})
+    json!({"attempt":p.attempt,"vault":p.vault,"proposer":p.proposer,"recipient":p.recipient,"amount_zat":p.amount_zat,"memo":p.memo,"fee_zat":p.fee_zat,"change_zat":p.change_zat,"note_selection":p.note_selection,"target_height":p.target_height,"expiry_height":p.expiry_height,"signers":p.signers,"open_approval":p.open_approval,"phase":p.phase,"session_id":p.session_id,"coordinator":p.coordinator})
 }
 // Process tokens stay local. Peers prove roster membership with the same signed
 // recipient box as the relay, and receive only encrypted, request-bound responses.
@@ -556,12 +589,15 @@ fn peer_context(vault: &str) -> Result<[u8; 32], String> {
     Ok(hash.finalize().into())
 }
 fn peer_read(config: &super::Config, vault: &str, attempt: Option<&str>, v: &Vault, slot: u16) -> Result<Value, String> {
+    peer_request(config, vault, attempt, v, slot, None)
+}
+fn peer_request(config: &super::Config, vault: &str, attempt: Option<&str>, v: &Vault, slot: u16, approval: Option<&Payment>) -> Result<Value, String> {
     let peer = v.roster.get(&slot).ok_or("peer outside vault roster")?;
     let url = v.base_urls.get(&slot).ok_or("missing member URL in vault roster; legacy vault needs URL migration")?;
     config.validate_peer_url(url)?;
     let context = peer_context(vault)?;
     let request = Uuid::new_v4().to_string();
-    let body = serde_json::to_vec(&json!({"request":request,"attempt":attempt})).map_err(|e| e.to_string())?;
+    let body = serde_json::to_vec(&json!({"request":request,"attempt":attempt,"approve":approval.map(approval_intent)})).map_err(|e| e.to_string())?;
     let wire = v.identity.seal_payment(peer, &context, &body)?;
     let rt = runtime()?;
     let response: Value = rt.block_on(async {
@@ -585,8 +621,8 @@ fn session_view(p: &Payment) -> Result<Value, String> {
     Ok(json!({"session_id":id,"intent":public_intent(p),"approval_started":p.approval_started,"signatures_received":p.signed_pczt.is_some() || matches!(p.phase.as_str(), "broadcast" | "confirmed")}))
 }
 
-/// Authenticated peer reads: verify a signed recipient envelope against the sealed
-/// vault roster before reading any payment. The response is encrypted to that member.
+/// Peer reads and approval admission verify a signed recipient envelope against the sealed
+/// vault roster. The response is encrypted to that member.
 pub(super) async fn peer_session(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     with_body(st, body, |st, data, pass, body| {
         let vault = required(&body, "vault")?;
@@ -601,8 +637,18 @@ pub(super) async fn peer_session(State(st): State<Shared>, Json(body): Json<Valu
         let nonce = required(&request, "request")?;
         Uuid::parse_str(nonce).map_err(|e| e.to_string())?;
         let response = if let Some(attempt) = request["attempt"].as_str() {
-            let p = read_payment(&data, &pass, vault, attempt)?;
-            if !p.signers.contains(&slot) { return Err("sender outside payment quorum".into()); }
+            let _guard = if request["approve"].is_null() { None } else {
+                Some(st.payment.lock().map_err(|e| e.to_string())?)
+            };
+            let mut p = read_payment(&data, &pass, vault, attempt)?;
+            if !request["approve"].is_null() {
+                if p.proposer != v.slot || request["approve"] != approval_intent(&p) {
+                    return Err("approval differs from proposer intent".into());
+                }
+                accept_approval(&mut p, slot, v.threshold)?;
+                save_payment(&data, &pass, &p)?;
+            }
+            if !p.open_approval && !p.signers.contains(&slot) { return Err("sender outside payment quorum".into()); }
             session_view(&p)?
         } else {
             proposed_view(&data, &pass, vault, Some(slot))?
@@ -626,6 +672,9 @@ fn payment_encryption(identity: &Identity, p: &Payment, v: &Vault) -> Result<Pay
 
 fn ready_to_send(st: &Shared, p: &Payment, v: &Vault) -> bool {
     p.phase == "signing"
+        && p.proposer == v.slot
+        && p.signers.len() == usize::from(v.threshold)
+        && p.approval_requested
         && p.signers.iter().all(|slot| {
             if *slot == v.slot {
                 p.approval_started
@@ -671,6 +720,7 @@ fn discover(
         p.review_token = None;
         p.approval_requested = false;
         p.approval_started = false;
+        p.approval_complete = false;
         p.txid = None;
         p.signed_pczt = None;
         p.raw_tx = None;
@@ -756,11 +806,10 @@ pub(super) async fn draft(State(st): State<Shared>, Json(body): Json<Value>) -> 
         if funding.fee_zat != fee_zat || funding.change_zat != change_zat { return Err("wallet funding differs from candidate fee or change".into()); }
         let mut random = [0u8; 32]; OsRng.fill_bytes(&mut random);
         let attempt = hex::encode(random);
-        let mut signers = vec![v.slot];
-        signers.extend(v.peers.keys().copied().filter(|id| *id != v.slot && v.base_urls.contains_key(id)).take(usize::from(v.threshold - 1)));
-        if signers.len() != usize::from(v.threshold) { return Err("not enough signer URLs in vault roster; legacy vault needs URL migration".into()); }
+        let signers = vec![v.slot];
+        if v.base_urls.len() < usize::from(v.threshold) { return Err("not enough signer URLs in vault roster; legacy vault needs URL migration".into()); }
         let note_selection: Vec<String> = notes.iter().map(|n| hex::encode(n.nullifier(&v.fvk).to_bytes())).collect();
-        let p = Payment { attempt: attempt.clone(), vault: vault.to_owned(), proposer: v.slot, recipient: recipient.to_owned(), amount_zat, memo: memo.to_owned(), fee_zat, change_zat, note_selection, target_height: tip, expiry_height: expiry, signers, phase: "draft".into(), session_id: None, coordinator_secret: None, coordinator: None, review_token: None, approval_requested: false, approval_started: false, approval_complete: false, txid: None, signed_pczt: None, raw_tx: None, error: None };
+        let p = Payment { attempt: attempt.clone(), vault: vault.to_owned(), proposer: v.slot, recipient: recipient.to_owned(), amount_zat, memo: memo.to_owned(), fee_zat, change_zat, note_selection, target_height: tip, expiry_height: expiry, signers, open_approval: true, phase: "draft".into(), session_id: None, coordinator_secret: None, coordinator: None, review_token: None, approval_requested: false, approval_started: false, approval_complete: false, txid: None, signed_pczt: None, raw_tx: None, error: None };
         check_intent(&p, &v)?;
         let nullifiers: Vec<[u8; 32]> = p.note_selection.iter().map(|s| hex32(s)).collect::<Result<_, _>>()?;
         w.reserve_inputs(zcash_client_backend::wallet::LockOwner::new(random), &nullifiers, expiry)?;
@@ -771,20 +820,20 @@ pub(super) async fn draft(State(st): State<Shared>, Json(body): Json<Value>) -> 
 
 pub(super) async fn publish(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     with_body(st, body, |st, data, pass, body| {
+        let _guard = st.payment.lock().map_err(|e| e.to_string())?;
         let (vault, attempt) = pair(&body)?;
         let v = load_vault(&data, &pass, &vault, &st.config.network)?;
         let mut p = read_payment(&data, &pass, &vault, &attempt)?;
         if p.proposer != v.slot || p.phase != "draft" {
             return Err("only the proposer can publish a draft".into());
         }
+        // An unpublished legacy draft has no nonce transcript to preserve.
+        p.signers = vec![v.slot];
+        p.open_approval = true;
         check_intent(&p, &v)?;
         let coord = Identity::new(0);
         let mut tx = relay(&coord, &st.config.frostd_url)?;
-        let peers = p
-            .signers
-            .iter()
-            .map(|id| v.peers[id].clone())
-            .collect::<Vec<_>>();
+        let peers = v.peers.values().cloned().collect::<Vec<_>>();
         let ch = tx.open(&peers, 4).map_err(|e| e.to_string())?;
         p.session_id = Some(ch.session_id());
         p.coordinator_secret = Some(hex::encode(&*Zeroizing::new(coord.to_secret_bytes())));
@@ -861,6 +910,9 @@ pub(super) async fn approve(State(st): State<Shared>, Json(body): Json<Value>) -
     reply
 }
 fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<(), String> {
+    if p.signers.len() != usize::from(v.threshold) || !p.signers.contains(&v.slot) {
+        return Err("signing quorum is not ready".into());
+    }
     let mut tx = relay(&v.identity, &st.config.frostd_url)?;
     tx.encrypt_payments(payment_encryption(&v.identity, p, v)?).map_err(|e| e.to_string())?;
     let ch = tx
@@ -1140,6 +1192,24 @@ pub(super) async fn verify(State(st): State<Shared>, Json(body): Json<Value>) ->
     .await
 }
 
+fn history_view(history: &[crate::wallet_store::WalletTransaction], local: Vec<(Payment, bool)>) -> Value {
+    let mut out: Vec<Value> = history.iter().map(|tx| json!({
+        "attempt":tx.txid,"phase":if tx.mined_height.is_some() { "confirmed" } else { "broadcast" },
+        "recipient":tx.recipient,"amount_zat":tx.amount_zat.to_string(),"ready_to_send":false,
+        "txid":tx.txid,"signers":[],"direction":if tx.received { "received" } else { "sent" },
+        "amount_is_net":tx.amount_is_net
+    })).collect();
+    for (p, ready) in local {
+        if history.iter().any(|tx| p.txid.as_ref() == Some(&tx.txid)
+            || p.note_selection.iter().any(|nf| tx.spent_nullifiers.contains(nf))) {
+            continue;
+        }
+        if matches!(p.phase.as_str(), "broadcast" | "confirmed") { continue; }
+        out.push(json!({"attempt":p.attempt,"phase":p.phase,"recipient":p.recipient,"amount_zat":p.amount_zat.to_string(),"ready_to_send":ready,"txid":p.txid,"signers":p.signers}));
+    }
+    json!({"payments":out})
+}
+
 pub(super) async fn payments(
     State(st): State<Shared>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -1154,8 +1224,12 @@ pub(super) async fn payments(
     };
     blocking(move || {
         let v = load_vault(&data, &pass, &vault, &st.config.network)?;
+        let (mut w, mut client, rt) = wallet(&data, &pass, &vault, &v, url(&st)?)?;
+        let mempool = rt.block_on(w.scan_mempool(&mut client))?;
+        let history: Vec<_> = w.transaction_history()?.into_iter()
+            .filter(|tx| tx.mined_height.is_some() || mempool.contains(&tx.txid)).collect();
         let dir = payment_dir(&data, &vault)?;
-        let mut out = Vec::new();
+        let mut local = Vec::new();
         for entry in std::fs::read_dir(dir.path()).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -1163,9 +1237,9 @@ pub(super) async fn payments(
             if hex32(attempt).is_err() { continue; }
             let p = read_payment(&data, &pass, &vault, attempt)?;
             let ready = ready_to_send(&st, &p, &v);
-            out.push(json!({"attempt":p.attempt,"phase":p.phase,"recipient":p.recipient,"amount_zat":p.amount_zat.to_string(),"ready_to_send":ready,"txid":p.txid,"signers":p.signers}));
+            local.push((p, ready));
         }
-        Ok(json!({"payments":out}))
+        Ok(history_view(&history, local))
     }).await
 }
 
@@ -1177,8 +1251,8 @@ fn proposed_view(data: &Path, pass: &str, vault: &str, member: Option<u16>) -> R
         let Some(attempt) = name.strip_suffix(".json") else { continue };
         if hex32(attempt).is_err() { continue; }
         let p = read_payment(data, pass, vault, attempt)?;
-        if p.phase == "signing" && member.is_none_or(|id| p.signers.contains(&id)) {
-            out.push(json!({"attempt":p.attempt,"proposer":p.proposer,"amount_zat":p.amount_zat.to_string(),"recipient":p.recipient,"signers":p.signers}));
+        if p.phase == "signing" && member.is_none_or(|id| p.open_approval || p.signers.contains(&id)) {
+            out.push(json!({"attempt":p.attempt,"proposer":p.proposer,"amount_zat":p.amount_zat.to_string(),"recipient":p.recipient,"signers":p.signers,"open_approval":p.open_approval}));
         }
     }
     Ok(json!({"proposed":out}))
@@ -1196,7 +1270,7 @@ pub(super) async fn proposed(
 
 /// GET /api/pending?vault=X — payments awaiting THIS member's approval, discovered from peers.
 /// Fans out to each vault peer's encrypted payment endpoint, keeps the signing-phase payments where
-/// this member is a required signer and has not already approved, and returns their public
+/// this member can still approve, and returns their public
 /// intent so the UI can show an Approve button. Outbound only to validated URLs in this vault's roster.
 pub(super) async fn pending(
     State(st): State<Shared>,
@@ -1230,7 +1304,10 @@ pub(super) async fn pending(
                             .collect()
                     })
                     .unwrap_or_default();
-                if !signers.contains(&v.slot) || !seen.insert(attempt.to_owned()) {
+                if item["proposer"].as_u64() != Some(u64::from(slot))
+                    || (item["open_approval"] != true && !signers.contains(&v.slot))
+                    || (signers.len() >= usize::from(v.threshold) && !signers.contains(&v.slot))
+                    || !seen.insert(attempt.to_owned()) {
                     continue;
                 }
                 // Skip anything this member has already approved locally.
@@ -1258,6 +1335,124 @@ mod tests {
     };
     use pasta_curves::pallas;
 
+    fn payment_fixture() -> Payment {
+        serde_json::from_value(json!({"attempt":hex::encode([1;32]),"vault":hex::encode([2;32]),
+            "proposer":1,"recipient":"test","amount_zat":1,"memo":"","fee_zat":1,
+            "change_zat":0,"note_selection":[hex::encode([3;32])],"target_height":1,"expiry_height":2,
+            "signers":[1],"open_approval":true,"phase":"signing","session_id":Uuid::new_v4()})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn peer_approvals_are_authenticated_serialized_and_bound_to_review() {
+        let data = std::env::temp_dir().join(format!("loki-payment-approvals-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&data).unwrap();
+        let root = MemberDir::create(&data, ".").unwrap();
+        let identities = [Identity::new(1), Identity::new(2), Identity::new(3)];
+        let mut secret = Zeroizing::new(identities[0].to_secret_bytes());
+        secret[..2].copy_from_slice(&3u16.to_be_bytes());
+        root.write_sealed("identity.sealed", &*secret, "pass").unwrap();
+        let (shares, public) = frost::keys::generate_with_dealer(3, 2, frost::keys::IdentifierList::Default, &mut OsRng).unwrap();
+        let key = frost::keys::KeyPackage::try_from(shares[&frost::Identifier::try_from(1u16).unwrap()].clone()).unwrap();
+        let p = payment_fixture();
+        let dir = MemberDir::create(&data.join("vaults"), &p.vault).unwrap();
+        let sealed = super::super::ceremony::vault_sealed_bytes(
+            &p.vault, 1, 2, 3, "", &key, &public, &[42;32], 2, VaultNetwork::Regtest,
+        ).unwrap();
+        dir.write_sealed("vault.sealed", &sealed, "pass").unwrap();
+        let slots: BTreeMap<_, _> = identities.iter().map(|id| {
+            let id = id.public();
+            (id.id, json!({"identity":{"id":id.id,"signing":hex::encode(id.signing),"encryption":hex::encode(id.encryption)}}))
+        }).collect();
+        dir.write_sealed("ceremony.sealed", &serde_json::to_vec(&json!({
+            "vault":p.vault,"my_slot":1,"threshold":2,"slots":slots
+        })).unwrap(), "pass").unwrap();
+        save_payment(&data, "pass", &p).unwrap();
+        let st = test_state();
+        *st.session.write().await = Some(super::super::state::Session {
+            data: data.clone(), passphrase: Zeroizing::new("pass".into()),
+        });
+        let context = peer_context(&p.vault).unwrap();
+        let request = |id: &Identity, intent: Value| {
+            let body = serde_json::to_vec(&json!({"request":Uuid::new_v4().to_string(),"attempt":p.attempt,"approve":intent})).unwrap();
+            json!({"vault":p.vault,"sender":id.public().id,
+                "body":hex::encode(id.seal_payment(&identities[0].public(), &context, &body).unwrap())})
+        };
+        let mut changed = approval_intent(&p);
+        changed["amount_zat"] = json!(99);
+        assert_eq!(peer_session(State(st.clone()), Json(request(&identities[1], changed))).await.0, StatusCode::BAD_REQUEST);
+        let mut forged = request(&identities[1], approval_intent(&p));
+        forged["sender"] = json!(3);
+        assert_eq!(peer_session(State(st.clone()), Json(forged)).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(read_payment(&data, "pass", &p.vault, &p.attempt).unwrap().signers, vec![1]);
+        let second = request(&identities[1], approval_intent(&p));
+        let third = request(&identities[2], approval_intent(&p));
+        let (a, b) = tokio::join!(peer_session(State(st.clone()), Json(second.clone())), peer_session(State(st.clone()), Json(third)));
+        assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK));
+        let selected = read_payment(&data, "pass", &p.vault, &p.attempt).unwrap().signers;
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0], 1);
+        assert!([2, 3].contains(&selected[1]));
+        assert_eq!(peer_session(State(st.clone()), Json(second)).await.0, StatusCode::OK);
+        assert_eq!(read_payment(&data, "pass", &p.vault, &p.attempt).unwrap().signers, selected);
+        std::fs::remove_file(root.path().join("identity.sealed")).unwrap();
+        assert!(load_vault(&data, "pass", &p.vault, "regtest").is_err());
+        assert!(!root.exists("identity.sealed"));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn first_approvers_fill_an_immutable_quorum() {
+        let mut p = payment_fixture();
+        let reviewed = approval_intent(&p);
+        accept_approval(&mut p, 3, 3).unwrap();
+        assert_eq!(p.signers, vec![1, 3]);
+        accept_approval(&mut p, 3, 3).unwrap();
+        assert_eq!(p.signers, vec![1, 3]);
+        accept_approval(&mut p, 4, 3).unwrap();
+        accept_approval(&mut p, 2, 3).unwrap();
+        assert_eq!(p.signers, vec![1, 3, 4]);
+        assert_eq!(approval_intent(&p), reviewed);
+        p.amount_zat += 1;
+        assert_ne!(approval_intent(&p), reviewed);
+        p.open_approval = false;
+        assert!(accept_approval(&mut p, 2, 3).is_err());
+    }
+
+    #[test]
+    fn chain_history_is_identical_for_proposer_signer_and_nonparticipant() {
+        let mut p = payment_fixture();
+        let txid = hex::encode([9; 32]);
+        let mut history = vec![crate::wallet_store::WalletTransaction {
+            txid: txid.clone(), mined_height: Some(7), recipient: String::new(),
+            amount_zat: 2, received: false, amount_is_net: true,
+            spent_nullifiers: p.note_selection.clone(),
+        }];
+        let canonical = history_view(&history, vec![]);
+        assert_eq!(canonical["payments"][0]["phase"], "confirmed");
+        assert_eq!(canonical["payments"][0]["amount_zat"], "2");
+        assert_eq!(history_view(&history, vec![(p.clone(), true)]), canonical);
+        p.phase = "broadcast".into();
+        p.txid = Some(txid);
+        assert_eq!(history_view(&history, vec![(p.clone(), false)]), canonical);
+        history[0].mined_height = None;
+        assert_eq!(history_view(&history, vec![(p, false)]), history_view(&history, vec![]));
+        assert_eq!(history_view(&history, vec![])["payments"][0]["phase"], "broadcast");
+        let mut draft = payment_fixture();
+        draft.note_selection = vec![hex::encode([8;32])];
+        draft.phase = "draft".into();
+        assert_eq!(history_view(&history, vec![(draft, false)])["payments"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn proposed_payment_is_visible_to_every_vault_member() {
+        let data = std::env::temp_dir().join(format!("loki-payment-discovery-{}", Uuid::new_v4()));
+        let p = payment_fixture();
+        save_payment(&data, "pass", &p).unwrap();
+        let proposed = proposed_view(&data, "pass", &p.vault, Some(3)).unwrap();
+        assert_eq!(proposed["proposed"][0]["attempt"], p.attempt);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
     #[test]
     fn stale_signing_expiry_cannot_overwrite_finalization() {
         let base = json!({"attempt":hex::encode([1;32]),"vault":hex::encode([2;32]),
@@ -1278,15 +1473,19 @@ mod tests {
         assert!(payment.approval_requested);
     }
 
-    #[test]
-    fn payment_runner_claim_is_exclusive_and_released_on_drop() {
-        let st = std::sync::Arc::new(super::super::state::AppState::new(super::super::state::Config {
+    fn test_state() -> Shared {
+        std::sync::Arc::new(super::super::state::AppState::new(super::super::state::Config {
             bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: PathBuf::new(), port: 3701, network: "regtest".into(), lightwalletd: None,
             transport: "local".into(), secure_element: "software".into(), operator_bundle: None,
             operator_key: None, enrollment_issuer: None, development_http: false,
             token: "test".into(), frostd_url: "http://127.0.0.1:2744".into(), peers: BTreeMap::new(),
-        }));
+        }))
+    }
+
+    #[test]
+    fn payment_runner_claim_is_exclusive_and_released_on_drop() {
+        let st = test_state();
         let claims = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8).map(|_| scope.spawn(|| claim_payment(&st, "vault", "attempt", "signer").unwrap())).collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
@@ -1359,7 +1558,7 @@ mod tests {
             .unwrap();
         assert_candidate_wire_is_private(&pczt, &fvk);
         let identity = Identity::new(1);
-        let v = Vault {
+        let mut v = Vault {
             network: VaultNetwork::Regtest,
             fvk,
             key,
@@ -1385,6 +1584,7 @@ mod tests {
             target_height: 700,
             expiry_height: 1_152,
             signers: vec![1, 2],
+            open_approval: false,
             phase: "signing".into(),
             session_id: None,
             coordinator_secret: None,
@@ -1399,6 +1599,17 @@ mod tests {
             error: None,
         };
         review_candidate(&pczt, &p, &v).unwrap();
+        v.peers = (1..=3).map(|id| (id, Peer([id as u8; 32]))).collect();
+        p.open_approval = true;
+        p.signers = vec![1];
+        v.slot = 3;
+        check_intent(&p, &v).unwrap();
+        assert!(sign(&test_state(), Path::new(""), "", &p, &v).is_err());
+        v.slot = 1;
+        assert!(!ready_to_send(&test_state(), &p, &v));
+        p.signers = vec![1, 1];
+        assert!(check_intent(&p, &v).is_err());
+        p.signers = vec![1, 3];
         p.amount_zat += 1;
         assert!(review_candidate(&pczt, &p, &v).is_err());
     }

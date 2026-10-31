@@ -90,17 +90,22 @@ const address = addresses[0].address;
 console.log(`PASS: fresh signers ${group.map((m) => m.id).join(", ")} formed 2-of-3 vault ${vault}`);
 await request("fund", { address }, group[0].cookie);
 await until("funding scan", async () => BigInt((await api(2, "balance", { vault })).balance_zat) > 100_000_000n);
-// Have a joiner propose and the creator co-sign, covering both directions of peer routing.
+// Slot 3 approves slot 2's proposal; the old fixed quorum required slot 1 instead.
 const draft = await api(2, "payment-draft", { vault, recipient: address, amount_zat: "1000000", memo: "on demand registration" });
 const payment = { vault, attempt: draft.attempt };
 await api(2, "payment-publish", payment);
-const pending = await api(1, `pending?vault=${vault}`);
-assert(JSON.stringify(pending).includes(draft.attempt), "creator did not discover the joiner's payment");
-for (const slot of [2, 1]) {
+for (const slot of [1, 3]) {
+  const pending = await api(slot, `pending?vault=${vault}`);
+  assert(JSON.stringify(pending).includes(draft.attempt), `slot ${slot} did not discover the payment`);
+}
+for (const slot of [2, 3]) {
   const review = await api(slot, "payment-review", payment);
   assert.equal(review.recipient, address);
   assert.equal(review.amount_zat, "1000000");
   await api(slot, "payment-approve", { ...payment, review_token: review.review_token });
+  if (slot === 2) {
+    await assert.rejects(api(2, "payment-finish", payment), /signer approvals are not ready/);
+  }
 }
 await until("threshold approvals", async () => {
   const result = await api(2, `payments?vault=${vault}`);
@@ -111,5 +116,25 @@ assert.match(finished.txid, /^[0-9a-f]{64}$/);
 const verified = await api(2, "payment-verify", { ...payment, txid: finished.txid });
 assert(["broadcast", "confirmed"].includes(verified.phase));
 console.log(`PASS: draft -> publish -> approve threshold -> finish -> broadcast -> verify (${verified.phase})`);
+// Regtest mines on demand: confirm the broadcast so every member's chain history reaches "confirmed".
+const rpc = process.env.RPC_URL ?? "http://127.0.0.1:18232";
+await fetch(rpc, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Authorization: "Basic " + Buffer.from("unused:unused").toString("base64") },
+  body: JSON.stringify({ jsonrpc: "1.0", id: 1, method: "generate", params: [12] }),
+});
+await until("shared vault ledger", async () => {
+  const histories = await Promise.all([1, 2, 3].map((slot) => api(slot, `payments?vault=${vault}`)));
+  const entries = histories.map((h) => h.payments.find((p) => p.txid === finished.txid));
+  if (entries.some((p) => !p || p.phase !== "confirmed")) return false;
+  assert.deepEqual(entries[0], entries[1]);
+  assert.deepEqual(entries[1], entries[2]);
+  for (const h of histories) {
+    assert.equal(h.payments.filter((p) => p.txid === finished.txid).length, 1);
+    assert(!h.payments.some((p) => p.attempt === draft.attempt), "stale local attempt duplicated chain history");
+  }
+  return true;
+});
+console.log("PASS: unselected member sees identical confirmed history; local attempts are deduplicated");
 console.log(`txid: ${finished.txid}`);
 console.log("Signers and registry preserved for follow-up; this test spends only regtest funds.");

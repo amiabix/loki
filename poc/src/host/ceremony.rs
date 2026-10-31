@@ -205,7 +205,7 @@ impl WireIdentity {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Slot {
     identity: Option<WireIdentity>,
     #[serde(default)]
@@ -213,7 +213,7 @@ struct Slot {
     pending_token: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Ceremony {
     vault: String,
     name: String,
@@ -321,16 +321,18 @@ pub(super) fn vault_summaries(data: &Path, pass: &str) -> Result<Vec<Value>, Str
     Ok(out)
 }
 
-fn identity(data: &Path, pass: &str, slot: u16) -> Result<Identity, String> {
+pub(super) fn identity(data: &Path, pass: &str, slot: u16) -> Result<Identity, String> {
+    if !(1..=crate::member_state::MAX_MEMBERS).contains(&slot) {
+        return Err("invalid member slot".into());
+    }
     let d = MemberDir::create(data, ".").map_err(|e| e.to_string())?;
     match d.read_sealed("identity.sealed", pass) {
         Ok(raw) => {
-            let raw = Zeroizing::new(raw);
-            let id = Identity::from_secret_bytes(&raw)?;
-            if id.public().id != slot {
-                return Err("this coordinator already has a different member slot".into());
-            }
-            Ok(id)
+            let mut raw = Zeroizing::new(raw);
+            if raw.len() != 66 { return Err("invalid DKG identity length".into()); }
+            // Keys belong to the profile; the FROST slot belongs to each vault.
+            raw[..2].copy_from_slice(&slot.to_be_bytes());
+            Identity::from_secret_bytes(&raw)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let id = Identity::new(slot);
@@ -550,14 +552,6 @@ pub(super) async fn join(State(st): State<Shared>, Json(body): Json<Value>) -> R
         let _guard = st.ceremony.lock().map_err(|e| e.to_string())?;
         let me = identity(&data, &pass, invite.slot)?;
         let wire = WireIdentity::from_public(me.public());
-        peer_request(
-            &st.config, "POST",
-            &format!("{}/api/enroll", invite.creator_base_url),
-            Some(json!({
-                "vault":invite.vault,"slot":invite.slot,"token":invite.token,"identity":wire,
-                "base_url":st.config.base_url()
-            })),
-        )?;
         let mut slots = BTreeMap::new();
         slots.insert(
             invite.slot,
@@ -585,10 +579,14 @@ pub(super) async fn join(State(st): State<Shared>, Json(body): Json<Value>) -> R
             dkg_started: false,
             error: None,
         };
-        if dir(&data, &c.vault)?.exists("ceremony.sealed") {
+        let exists = dir(&data, &c.vault)?.exists("ceremony.sealed");
+        if exists {
             let old = load(&data, &pass, &c.vault)?;
             if old.my_slot != c.my_slot
                 || old.creator_base_url != c.creator_base_url
+                || old.members != c.members
+                || old.threshold != c.threshold
+                || old.name != c.name
                 || old
                     .slots
                     .get(&c.my_slot)
@@ -601,7 +599,16 @@ pub(super) async fn join(State(st): State<Shared>, Json(body): Json<Value>) -> R
             {
                 return Err("existing ceremony does not match invite".into());
             }
-        } else {
+        }
+        peer_request(
+            &st.config, "POST",
+            &format!("{}/api/enroll", c.creator_base_url),
+            Some(json!({
+                "vault":c.vault,"slot":c.my_slot,"token":invite.token,
+                "identity":c.slots[&c.my_slot].identity,"base_url":st.config.base_url()
+            })),
+        )?;
+        if !exists {
             save(&data, &pass, &c)?;
         }
         Ok(json!({"vault":invite.vault}))
@@ -623,9 +630,10 @@ pub(super) async fn enroll(State(st): State<Shared>, Json(body): Json<Value>) ->
     if let Err(e) = st.config.validate_peer_url(&base_url) {
         return err(StatusCode::BAD_REQUEST, e);
     }
-    if let Err(e) = wire.public(slot) {
-        return err(StatusCode::BAD_REQUEST, e);
-    }
+    let public = match wire.public(slot) {
+        Ok(p) => p,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
     let (data, pass) = match unlocked(&st).await {
         Ok(x) => x,
         Err(e) => return e,
@@ -635,6 +643,15 @@ pub(super) async fn enroll(State(st): State<Shared>, Json(body): Json<Value>) ->
         let mut c = load(&data, &pass, &vault)?;
         if c.my_slot != 1 {
             return Err("only creator can enroll".into());
+        }
+        for (&other, occupied) in &c.slots {
+            if other != slot {
+                if let Some(identity) = &occupied.identity {
+                    if identity.public(other)?.encryption == public.encryption {
+                        return Err("duplicate relay address".into());
+                    }
+                }
+            }
         }
         let target = c.slots.get_mut(&slot).ok_or("unknown slot")?;
         let expected = target.pending_token.as_ref().ok_or("missing slot token")?;
@@ -731,6 +748,9 @@ fn apply_roster(config: &super::Config, c: &mut Ceremony, remote: &Value) -> Res
     let fingerprint = remote["fingerprint"]
         .as_str()
         .ok_or("missing roster fingerprint")?;
+    if c.fingerprint.as_deref().is_some_and(|old| old != fingerprint) {
+        return Err("creator roster changed its fingerprint".into());
+    }
     let roster: BTreeMap<u16, WireIdentity> =
         serde_json::from_value(remote["roster"].clone()).map_err(|e| e.to_string())?;
     let own = c
@@ -752,7 +772,8 @@ fn apply_roster(config: &super::Config, c: &mut Ceremony, remote: &Value) -> Res
             return Err("creator roster changed a member URL".into());
         }
     }
-    c.slots = roster
+    let mut updated = c.clone();
+    updated.slots = roster
         .into_iter()
         .map(|(slot, wire)| {
             (
@@ -769,18 +790,19 @@ fn apply_roster(config: &super::Config, c: &mut Ceremony, remote: &Value) -> Res
             )
         })
         .collect();
-    let actual = hex::encode(roster_of(c)?.fingerprint());
+    let actual = hex::encode(roster_of(&updated)?.fingerprint());
     if actual != fingerprint {
         return Err("roster fingerprint mismatch".into());
     }
-    c.fingerprint = Some(actual);
+    updated.fingerprint = Some(actual);
     // Merge the creator's aggregated agreement so a joiner's Compare-roster shows everyone, not
     // just itself. Grow-only: we never drop this member's own agreement on a stale fetch.
     if let Some(agreed) = remote["agreed"].as_array() {
         for slot in agreed.iter().filter_map(|v| v.as_u64()).filter_map(|n| u16::try_from(n).ok()) {
-            c.agreed.insert(slot);
+            updated.agreed.insert(slot);
         }
     }
+    *c = updated;
     Ok(())
 }
 
@@ -1352,6 +1374,79 @@ mod tests {
         (st, c)
     }
 
+    #[test]
+    fn member_identity_uses_vault_local_slots_without_replacing_keys() {
+        let (st, _) = dkg_fixture(false);
+        let first = identity(&st.config.data, "pass", 1).unwrap().public();
+        let third = identity(&st.config.data, "pass", 3).unwrap().public();
+        assert_eq!((first.id, third.id), (1, 3));
+        assert_eq!(first.signing, third.signing);
+        assert_eq!(first.encryption, third.encryption);
+        assert_eq!(identity(&st.config.data, "pass", 1).unwrap().public(), first);
+        let raw = MemberDir::open(&st.config.data, ".").read_sealed("identity.sealed", "pass").unwrap();
+        assert_eq!(Identity::from_secret_bytes(&raw).unwrap().public(), first);
+        assert!(identity(&st.config.data, "pass", 0).is_err());
+        assert!(identity(&st.config.data, "pass", crate::member_state::MAX_MEMBERS + 1).is_err());
+        std::fs::remove_dir_all(&st.config.data).unwrap();
+    }
+
+    #[test]
+    fn roster_refresh_rejects_changed_keys_and_preserves_state_on_error() {
+        let (st, mut c) = dkg_fixture(false);
+        c.my_slot = 2;
+        c.creator_base_url = "http://127.0.0.1:3001".into();
+        c.agreed.clear();
+        for slot in 1..=3 {
+            c.slots.insert(slot, Slot {
+                identity: Some(WireIdentity::from_public(Identity::new(slot).public())),
+                base_url: Some(format!("http://127.0.0.1:{}", 3000 + slot)),
+                pending_token: None,
+            });
+        }
+        let mut remote = json!({
+            "fingerprint": hex::encode(roster_of(&c).unwrap().fingerprint()),
+            "roster": c.slots.iter().map(|(&slot, s)| (slot, &s.identity)).collect::<BTreeMap<_, _>>(),
+            "base_urls": c.slots.iter().map(|(&slot, s)| (slot, &s.base_url)).collect::<BTreeMap<_, _>>(),
+            "agreed": [1, 2],
+        });
+        c.slots.retain(|slot, _| *slot == 2);
+        let before = serde_json::to_value(&c).unwrap();
+        let mut bad = remote.clone();
+        bad["fingerprint"] = json!(hex::encode([0; 32]));
+        assert!(apply_roster(&st.config, &mut c, &bad).is_err());
+        assert_eq!(serde_json::to_value(&c).unwrap(), before, "rejected roster must not change state");
+        apply_roster(&st.config, &mut c, &remote).unwrap();
+        let before = serde_json::to_value(&c).unwrap();
+        c.slots.get_mut(&3).unwrap().identity = Some(WireIdentity::from_public(Identity::new(3).public()));
+        remote["roster"]["3"] = json!(c.slots[&3].identity);
+        remote["fingerprint"] = json!(hex::encode(roster_of(&c).unwrap().fingerprint()));
+        c = serde_json::from_value(before.clone()).unwrap();
+        assert!(apply_roster(&st.config, &mut c, &remote).is_err(), "accepted roster keys must stay pinned");
+        assert_eq!(serde_json::to_value(&c).unwrap(), before);
+        std::fs::remove_dir_all(&st.config.data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn conflicting_join_is_rejected_before_remote_enrollment() {
+        let (st, mut c) = dkg_fixture(false);
+        c.my_slot = 2;
+        c.creator_base_url = "http://127.0.0.1:65534".into();
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1; 32]);
+        let wire = WireIdentity::from_public(identity(&st.config.data, "pass", 2).unwrap().public());
+        c.slots.insert(2, Slot { identity: Some(wire), base_url: Some(st.config.base_url()), pending_token: Some(token.clone()) });
+        save(&st.config.data, "pass", &c).unwrap();
+        *st.session.write().await = Some(Session { passphrase: Zeroizing::new("pass".into()), data: st.config.data.clone() });
+        let invite = Invite {
+            vault: c.vault.clone(), slot: 2, creator_base_url: c.creator_base_url.clone(), token,
+            members: 4, threshold: 2, name: c.name.clone(),
+        };
+        let code = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&invite).unwrap());
+        let reply = join(State(st.clone()), Json(json!({"invite":code}))).await;
+        assert_eq!(reply.1 .0["error"], "existing ceremony does not match invite");
+        assert_eq!(serde_json::to_value(load(&st.config.data, "pass", &c.vault).unwrap()).unwrap(), serde_json::to_value(c).unwrap());
+        std::fs::remove_dir_all(&st.config.data).unwrap();
+    }
+
     #[tokio::test]
     async fn creator_invites_use_own_advertised_url_or_loopback_default() {
         for advertised in [None, Some("http://100.109.83.103:7003")] {
@@ -1792,6 +1887,16 @@ mod tests {
             );
             let invite: Invite = serde_json::from_slice(&decoded).unwrap();
             let wire = WireIdentity::from_public(Identity::new(slot).public());
+            if slot == 2 {
+                let mut duplicate = load(&data, "test passphrase", &vault).unwrap().slots[&1].identity.clone().unwrap();
+                duplicate.id = slot;
+                let refused = enroll(State(st.clone()), Json(json!({
+                    "vault":vault,"slot":slot,"token":invite.token,"identity":duplicate,
+                    "base_url":format!("http://127.0.0.1:{}", 42000 + slot * 7)
+                }))).await;
+                assert_eq!(refused.0, StatusCode::BAD_REQUEST, "duplicate member must not occupy an invite slot");
+                assert!(load(&data, "test passphrase", &vault).unwrap().slots[&slot].identity.is_none());
+            }
             let refused = enroll(
                 State(st.clone()),
                 Json(json!({"vault":vault,"slot":slot,"token":"wrong","identity":wire,
@@ -1808,6 +1913,26 @@ mod tests {
             )
             .await;
             assert_eq!(reply.0, StatusCode::OK);
+            let replay = enroll(State(st.clone()), Json(json!({
+                "vault":vault,"slot":slot,"token":invite.token,"identity":wire,
+                "base_url":format!("http://127.0.0.1:{}", 42000 + slot * 7)
+            }))).await;
+            assert_eq!(replay.0, StatusCode::OK, "an identical retry is idempotent");
+            for replacement in [WireIdentity::from_public(Identity::new(slot).public()),
+                WireIdentity { id: slot + 1, ..wire.clone() }] {
+                let refused = enroll(State(st.clone()), Json(json!({
+                    "vault":vault,"slot":slot,"token":invite.token,"identity":replacement,
+                    "base_url":format!("http://127.0.0.1:{}", 42000 + slot * 7)
+                }))).await;
+                assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+            }
+            let other = if slot == 2 { 3 } else { 2 };
+            let refused = enroll(State(st.clone()), Json(json!({
+                "vault":vault,"slot":other,"token":invite.token,
+                "identity":WireIdentity::from_public(Identity::new(other).public()),
+                "base_url":format!("http://127.0.0.1:{}", 42000 + other * 7)
+            }))).await;
+            assert_eq!(refused.0, StatusCode::BAD_REQUEST, "an invite token is bound to its slot");
             // Even a valid invite cannot replace a recorded URL or enroll an internal service.
             for base in ["http://127.0.0.1:43000", "http://169.254.169.254"] {
                 let refused = enroll(State(st.clone()), Json(json!({
