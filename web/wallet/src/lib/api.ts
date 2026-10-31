@@ -47,9 +47,9 @@ async function post(path: string, body: unknown, fallback: string): Promise<Resp
   return res;
 }
 
-/** Claim an open slot by creating a profile with your name. Passphrase leaves the page only here. */
-export async function signup(member: number, name: string, passphrase: string): Promise<{ member?: number; recovery_words?: string[] | null }> {
-  const res = await post("/api/signup", { member, name, passphrase }, "could not create signer");
+/** Register a new hosted signer. Passphrase leaves the page only here. */
+export async function signup(name: string, passphrase: string): Promise<{ member: number; recovery_words?: string[] | null }> {
+  const res = await post("/api/signup", { name, passphrase }, "could not create signer");
   return res.json();
 }
 

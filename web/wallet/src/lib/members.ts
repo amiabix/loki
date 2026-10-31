@@ -1,17 +1,126 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { spawn } from "node:child_process";
+import { accessSync, constants, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
-export type Member = { id: number; port: number; token: string };
+export type Member = { id: number; port: number; token: string; pid?: number };
 
-/**
- * The access map written by the deploy launcher: one entry per member_app process with its
- * local port and `X-Loki-Token`. Server-only — the token never reaches the browser; the proxy
- * injects it after a session is established. Read fresh each call so restarting the stack
- * (new ports/tokens) is picked up without a rebuild.
- */
+function registryPath(): string {
+  return process.env.LOKI_REGISTRY ?? join(process.cwd(), ".access.json");
+}
+
+/** Read the append-on-registration registry fresh; tokens stay on the server. */
 function accessList(): Member[] {
-  const file = join(process.cwd(), ".access.json");
-  return JSON.parse(readFileSync(file, "utf8")).access as Member[];
+  try {
+    return JSON.parse(readFileSync(registryPath(), "utf8")).access as Member[];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+/** Serialize allocation and atomic registry updates across Next.js workers. */
+async function registrationLock(file: string): Promise<() => void> {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const lock = `${file}.lock`;
+  const deadline = Date.now() + 120_000;
+  while (true) {
+    try {
+      writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+      return () => rmSync(lock);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      // shortcut: a crashed web process leaves this lock; remove it only after stopping all web workers.
+      if (Date.now() >= deadline) throw new Error("signer registration is busy");
+      await delay(50);
+    }
+  }
+}
+
+async function freePort(start: number): Promise<number> {
+  for (let port = start; port <= 65535; port++) {
+    const available = await new Promise<boolean>((resolve, reject) => {
+      const server = createServer();
+      server.once("error", (error: NodeJS.ErrnoException) => {
+        if (error.code === "EADDRINUSE") resolve(false);
+        else reject(error);
+      });
+      server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)));
+    });
+    if (available) return port;
+  }
+  throw new Error("no free signer port");
+}
+
+/** Create one signer and profile, then publish its registry entry before issuing a session. */
+export async function registerMember(name: string, passphrase: string): Promise<{ member: Member; recovery_words: string[] | null }> {
+  const file = registryPath();
+  const unlock = await registrationLock(file);
+  try {
+    const binary = process.env.LOKI_MEMBER_APP_BIN ?? resolve(process.cwd(), "../../poc/target/debug/loki_member_app");
+    accessSync(binary, constants.X_OK);
+    const list = accessList();
+    const root = process.env.LOKI_DATA ?? join(process.cwd(), ".signers");
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    let id = list.reduce((max, member) => Math.max(max, member.id), 0) + 1;
+    while (existsSync(join(root, String(id)))) id++;
+    const dir = join(root, String(id));
+    const port = await freePort(list.reduce((max, member) => Math.max(max, member.port), 3600) + 1);
+    mkdirSync(dir, { mode: 0o700 });
+    const log = join(dir, "member.log");
+    const fd = openSync(log, "wx", 0o600);
+    const child = spawn(binary, [
+      "--data", dir, "--port", String(port), "--advertise-url", `http://127.0.0.1:${port}`,
+      "--network", "regtest",
+      "--lightwalletd-url", process.env.LIGHTWALLETD_URL ?? "http://127.0.0.1:9067",
+      "--frostd-url", process.env.FROSTD_URL ?? "http://127.0.0.1:2744",
+    ], { detached: true, stdio: ["ignore", fd, fd] });
+    closeSync(fd);
+    let launchError: Error | undefined;
+    child.on("error", (error) => { launchError = error; });
+    try {
+      let token: string | undefined;
+      const deadline = Date.now() + 15_000;
+      while (!token) {
+        if (launchError) throw launchError;
+        if (child.exitCode !== null || child.signalCode !== null || Date.now() >= deadline) {
+          throw new Error("signer did not start");
+        }
+        token = readFileSync(log, "utf8").match(new RegExp(`^Signer: http://127\\.0\\.0\\.1:${port}/#([A-Za-z0-9_-]+)$`, "m"))?.[1];
+        if (!token) await delay(50);
+      }
+      const response = await fetch(`http://127.0.0.1:${port}/api/profile-create`, {
+        method: "POST",
+        headers: { "X-Loki-Token": token, "Content-Type": "application/json" },
+        body: JSON.stringify({ name, passphrase }),
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) throw new Error("could not create signer profile");
+      const profile = await response.json();
+      const member = { id, port, token, pid: child.pid };
+      const temp = `${file}.${process.pid}.tmp`;
+      try {
+        writeFileSync(temp, JSON.stringify({ access: [...list, member] }), { mode: 0o600, flag: "wx" });
+        renameSync(temp, file);
+      } finally {
+        rmSync(temp, { force: true });
+      }
+      child.unref();
+      return { member, recovery_words: profile.recovery_words ?? null };
+    } catch (error) {
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          child.once("exit", () => resolve());
+          child.kill("SIGKILL");
+        });
+      }
+      rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
+  } finally {
+    unlock();
+  }
 }
 
 /** Resolve a member id to its port+token, or null if unknown. */

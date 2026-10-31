@@ -23,10 +23,40 @@ pub struct Config {
     /// Printed in the signer link and required on every `/api/*` request.
     pub token: String,
     pub frostd_url: String,
+    /// Operator URL allowlist for remote peers; vault slots never resolve through this map.
     pub peers: BTreeMap<u16, String>,
 }
 
 impl Config {
+    pub(super) fn base_url(&self) -> String {
+        self.advertise_url.clone().unwrap_or_else(|| format!("http://127.0.0.1:{}", self.port))
+            .trim_end_matches('/').to_owned()
+    }
+
+    pub(super) fn validate_peer_url(&self, base: &str) -> Result<(), String> {
+        let url = reqwest::Url::parse(base).map_err(|_| "invalid member base URL")?;
+        let origin = url.origin().ascii_serialization();
+        let explicit_default = if url.port().is_none() {
+            format!("{origin}:{}", if url.scheme() == "https" { 443 } else { 80 })
+        } else {
+            origin.clone()
+        };
+        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty()
+            || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
+            || url.path() != "/" || (origin != base && explicit_default != base) {
+            return Err("member URL must be a plain HTTP(S) origin".into());
+        }
+        // Only the co-located regtest demo admits new loopback origins without operator setup.
+        let local = self.network == "regtest"
+            && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+            && url.port().is_some_and(|p| p >= 1024);
+        if local || self.peers.values().any(|allowed| allowed == &origin || allowed == &explicit_default) {
+            Ok(())
+        } else {
+            Err("member URL is not an allowed peer".into())
+        }
+    }
+
     pub fn validate_secure_element(&self) -> Result<(), String> {
         match self.secure_element.as_str() {
             "software" => Ok(()),
@@ -143,6 +173,28 @@ mod tests {
             development_http: false, token: "test".into(),
             frostd_url: "http://127.0.0.1:2744".into(), peers: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn peer_urls_allow_regtest_loopback_and_operator_origins_only() {
+        let mut c = config("software");
+        for url in ["http://127.0.0.1:42783", "http://[::1]:42784"] {
+            assert!(c.validate_peer_url(url).is_ok(), "{url}");
+        }
+        for url in ["http://169.254.169.254", "http://10.0.0.1:4000", "http://example.com",
+            "http://localhost:4000", "http://127.0.0.1:80", "http://127.0.0.1:4000/path",
+            "http://127.0.0.1:4000?url=evil", "http://127.0.0.1:4000#evil",
+            "http://user@127.0.0.1:4000", "file:///etc/passwd", "http://127.1:4000"] {
+            assert!(c.validate_peer_url(url).is_err(), "{url}");
+        }
+        c.network = "testnet".into();
+        assert!(c.validate_peer_url("http://127.0.0.1:42783").is_err());
+        c.peers.insert(9, "https://signer.example".into());
+        assert!(c.validate_peer_url("https://signer.example").is_ok());
+        assert!(c.validate_peer_url("https://signer.example:443").is_ok());
+        c.peers.insert(9, "https://signer.example:443".into());
+        assert!(c.validate_peer_url("https://signer.example").is_ok());
+        assert!(c.validate_peer_url("https://signer.example:444").is_err());
     }
 
     #[test]

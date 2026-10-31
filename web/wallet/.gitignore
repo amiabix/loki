@@ -37,6 +37,9 @@ yarn-error.log*
 .members.json
 .session-secret
 .access.json
+.access.json.lock
+.access.json.*.tmp
+/.signers/
 
 # vercel
 .vercel

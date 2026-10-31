@@ -208,6 +208,8 @@ impl WireIdentity {
 #[derive(Default, Serialize, Deserialize)]
 struct Slot {
     identity: Option<WireIdentity>,
+    #[serde(default)]
+    base_url: Option<String>,
     pending_token: Option<String>,
 }
 
@@ -401,11 +403,14 @@ fn invitations(c: &Ceremony) -> Result<Vec<Value>, String> {
         .collect()
 }
 
-fn peer_request(method: &str, url: &str, body: Option<Value>) -> Result<Value, String> {
+fn peer_request(config: &super::Config, method: &str, url: &str, body: Option<Value>) -> Result<Value, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
+    config.validate_peer_url(&parsed.origin().ascii_serialization())?;
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     runtime.block_on(async {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| e.to_string())?;
         let req = if method == "POST" {
@@ -467,6 +472,7 @@ pub(super) async fn create(State(st): State<Shared>, Json(body): Json<Value>) ->
             1,
             Slot {
                 identity: Some(WireIdentity::from_public(me.public())),
+                base_url: Some(st.config.base_url()),
                 pending_token: None,
             },
         );
@@ -477,6 +483,7 @@ pub(super) async fn create(State(st): State<Shared>, Json(body): Json<Value>) ->
                 slot,
                 Slot {
                     identity: None,
+                    base_url: None,
                     pending_token: Some(
                         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token),
                     ),
@@ -489,11 +496,7 @@ pub(super) async fn create(State(st): State<Shared>, Json(body): Json<Value>) ->
             members,
             threshold,
             my_slot: 1,
-            // The creator must advertise its OWN address so joiners reach the app that
-            // holds this vault's ceremony — not a fixed peer. (peers[1] is always signer 1,
-            // so the old lookup broke every vault created by any other signer.)
-            creator_base_url: st.config.advertise_url.clone()
-                .unwrap_or_else(|| format!("http://127.0.0.1:{}", st.config.port)),
+            creator_base_url: st.config.base_url(),
             frostd_url: st.config.frostd_url.clone(),
             slots,
             fingerprint: None,
@@ -536,19 +539,8 @@ pub(super) async fn join(State(st): State<Shared>, Json(body): Json<Value>) -> R
     {
         return err(StatusCode::BAD_REQUEST, "invalid invite");
     }
-    // SSRF guard: the server will POST to `creator_base_url` (enroll/agreed/roster/session).
-    // The only legitimate creator is one of this member's own configured peers, so reject any
-    // other host — a crafted invite cannot point us at loopback/metadata/internal services.
-    if !st
-        .config
-        .peers
-        .values()
-        .any(|url| url == &invite.creator_base_url)
-    {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "invite creator is not a configured peer",
-        );
+    if let Err(e) = st.config.validate_peer_url(&invite.creator_base_url) {
+        return err(StatusCode::BAD_REQUEST, e);
     }
     let (data, pass) = match unlocked(&st).await {
         Ok(x) => x,
@@ -559,10 +551,11 @@ pub(super) async fn join(State(st): State<Shared>, Json(body): Json<Value>) -> R
         let me = identity(&data, &pass, invite.slot)?;
         let wire = WireIdentity::from_public(me.public());
         peer_request(
-            "POST",
+            &st.config, "POST",
             &format!("{}/api/enroll", invite.creator_base_url),
             Some(json!({
-                "vault":invite.vault,"slot":invite.slot,"token":invite.token,"identity":wire
+                "vault":invite.vault,"slot":invite.slot,"token":invite.token,"identity":wire,
+                "base_url":st.config.base_url()
             })),
         )?;
         let mut slots = BTreeMap::new();
@@ -570,6 +563,7 @@ pub(super) async fn join(State(st): State<Shared>, Json(body): Json<Value>) -> R
             invite.slot,
             Slot {
                 identity: Some(wire),
+                base_url: Some(st.config.base_url()),
                 pending_token: Some(invite.token.clone()),
             },
         );
@@ -625,6 +619,10 @@ pub(super) async fn enroll(State(st): State<Shared>, Json(body): Json<Value>) ->
         (Some(v), Some(s), Some(t), Ok(w)) => (v.into(), s, t.into(), w),
         _ => return err(StatusCode::BAD_REQUEST, "invalid enrollment"),
     };
+    let base_url = body["base_url"].as_str().unwrap_or("").to_owned();
+    if let Err(e) = st.config.validate_peer_url(&base_url) {
+        return err(StatusCode::BAD_REQUEST, e);
+    }
     if let Err(e) = wire.public(slot) {
         return err(StatusCode::BAD_REQUEST, e);
     }
@@ -644,11 +642,12 @@ pub(super) async fn enroll(State(st): State<Shared>, Json(body): Json<Value>) ->
             return Err("invalid invite token".into());
         }
         if let Some(existing) = &target.identity {
-            if existing != &wire {
+            if existing != &wire || target.base_url.as_deref() != Some(&base_url) {
                 return Err("slot already enrolled".into());
             }
         } else {
             target.identity = Some(wire);
+            target.base_url = Some(base_url);
         }
         if c.slots.values().all(|s| s.identity.is_some()) {
             c.fingerprint = Some(hex::encode(roster_of(&c)?.fingerprint()));
@@ -699,12 +698,14 @@ pub(super) async fn roster(
         // The creator is the only node that aggregates every member's agreement, so it also
         // reports the agreed set — joiners merge it to show the full Compare-roster state.
         let agreed: Vec<u16> = c.agreed.iter().copied().collect();
+        let base_urls: BTreeMap<_, _> = c.slots.iter()
+            .map(|(&slot, s)| (slot, s.base_url.clone())).collect();
         let roster: BTreeMap<_, _> = c
             .slots
             .into_iter()
             .map(|(slot, s)| (slot, s.identity))
             .collect();
-        Ok(json!({"fingerprint":fingerprint,"roster":roster,"agreed":agreed}))
+        Ok(json!({"fingerprint":fingerprint,"roster":roster,"base_urls":base_urls,"agreed":agreed}))
     })
     .await;
     if reply.1 .0["error"] == "roster pending" {
@@ -714,15 +715,19 @@ pub(super) async fn roster(
     }
 }
 
-fn refresh_roster(c: &mut Ceremony) -> Result<(), String> {
+fn refresh_roster(config: &super::Config, c: &mut Ceremony) -> Result<(), String> {
     if c.my_slot == 1 {
         return Ok(());
     }
     let remote = peer_request(
-        "GET",
+        config, "GET",
         &format!("{}/api/roster?vault={}", c.creator_base_url, c.vault),
         None,
     )?;
+    apply_roster(config, c, &remote)
+}
+
+fn apply_roster(config: &super::Config, c: &mut Ceremony, remote: &Value) -> Result<(), String> {
     let fingerprint = remote["fingerprint"]
         .as_str()
         .ok_or("missing roster fingerprint")?;
@@ -736,6 +741,17 @@ fn refresh_roster(c: &mut Ceremony) -> Result<(), String> {
     if roster.get(&c.my_slot) != Some(own) {
         return Err("creator roster changed this member's identity".into());
     }
+    let base_urls: BTreeMap<u16, String> = serde_json::from_value(remote["base_urls"].clone())
+        .map_err(|_| "missing roster member URLs")?;
+    if base_urls.keys().ne(roster.keys()) || base_urls.get(&1) != Some(&c.creator_base_url) {
+        return Err("roster member URLs differ from invite".into());
+    }
+    for (&slot, base) in &base_urls {
+        if slot != c.my_slot { config.validate_peer_url(base)?; }
+        if c.slots.get(&slot).and_then(|s| s.base_url.as_ref()).is_some_and(|old| old != base) {
+            return Err("creator roster changed a member URL".into());
+        }
+    }
     c.slots = roster
         .into_iter()
         .map(|(slot, wire)| {
@@ -743,6 +759,7 @@ fn refresh_roster(c: &mut Ceremony) -> Result<(), String> {
                 slot,
                 Slot {
                     identity: Some(wire),
+                    base_url: base_urls.get(&slot).cloned(),
                     pending_token: if slot == c.my_slot {
                         c.slots.get(&slot).and_then(|s| s.pending_token.clone())
                     } else {
@@ -784,7 +801,7 @@ pub(super) async fn status(st: Shared, vault: String) -> Reply {
         // until the creator's roster is ready; stops once agreement is over.)
         let active = dir(&data, &vault)?.exists("vault.sealed");
         if c.my_slot != 1 && !active && !c.dkg_started {
-            if refresh_roster(&mut c).is_ok() {
+            if refresh_roster(&st.config, &mut c).is_ok() {
                 save(&data, &pass, &c)?;
             }
         }
@@ -926,7 +943,7 @@ pub(super) async fn agree(State(st): State<Shared>, Json(body): Json<Value>) -> 
         if c.dkg_started {
             return Err("DKG interrupted or already running; create a fresh vault if interrupted".into());
         }
-        refresh_roster(&mut c)?;
+        refresh_roster(&work_st.config, &mut c)?;
         if c.fingerprint.as_deref() != Some(&fingerprint) {
             return Err("roster fingerprint mismatch".into());
         }
@@ -937,7 +954,7 @@ pub(super) async fn agree(State(st): State<Shared>, Json(body): Json<Value>) -> 
                 .and_then(|s| s.pending_token.as_ref())
                 .ok_or("missing invite token")?;
             peer_request(
-                "POST",
+                &work_st.config, "POST",
                 &format!("{}/api/agreed", c.creator_base_url),
                 Some(json!({
                     "vault":c.vault,"slot":c.my_slot,"token":token
@@ -1218,7 +1235,7 @@ fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result
             let mut found = None;
             while Instant::now() < deadline {
                 if let Ok(response) = peer_request(
-                    "GET", &format!("{}/api/session?vault={}", c.creator_base_url, c.vault), None,
+                    &st.config, "GET", &format!("{}/api/session?vault={}", c.creator_base_url, c.vault), None,
                 ) {
                     if let (Some(id), Some(peer)) = (
                         response["session_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()),
@@ -1596,6 +1613,7 @@ mod tests {
                 slot,
                 Slot {
                     identity: Some(WireIdentity::from_public(Identity::new(slot).public())),
+                    base_url: None,
                     pending_token: None,
                 },
             );
@@ -1632,7 +1650,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let vault = hex::encode([8u8; 32]);
         let slots = (1..=3)
-            .map(|slot| (slot, Slot { identity: None, pending_token: Some("token".into()) }))
+            .map(|slot| (slot, Slot { identity: None, base_url: None, pending_token: Some("token".into()) }))
             .collect();
         let ceremony = Ceremony {
             vault: vault.clone(), name: "test".into(), members: 3, threshold: 2,
@@ -1708,18 +1726,18 @@ mod tests {
         };
         let evil = join(
             State(st.clone()),
-            Json(json!({"invite": code("http://169.254.169.254/")})),
+            Json(json!({"invite": code("http://169.254.169.254")})),
         )
         .await;
         assert_eq!(evil.0, StatusCode::BAD_REQUEST);
-        assert_eq!(evil.1 .0["error"], "invite creator is not a configured peer");
+        assert_eq!(evil.1 .0["error"], "member URL is not an allowed peer");
         // A configured peer gets past the SSRF guard (then fails later for other reasons).
         let ok = join(
             State(st),
             Json(json!({"invite": code("http://127.0.0.1:3601")})),
         )
         .await;
-        assert_ne!(ok.1 .0["error"], "invite creator is not a configured peer");
+        assert_ne!(ok.1 .0["error"], "member URL is not an allowed peer");
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -1776,7 +1794,8 @@ mod tests {
             let wire = WireIdentity::from_public(Identity::new(slot).public());
             let refused = enroll(
                 State(st.clone()),
-                Json(json!({"vault":vault,"slot":slot,"token":"wrong","identity":wire})),
+                Json(json!({"vault":vault,"slot":slot,"token":"wrong","identity":wire,
+                    "base_url":format!("http://127.0.0.1:{}", 42000 + slot * 7)})),
             )
             .await;
             assert_eq!(refused.0, StatusCode::BAD_REQUEST);
@@ -1784,17 +1803,49 @@ mod tests {
                 State(st.clone()),
                 Json(json!({
                     "vault":vault,"slot":slot,"token":invite.token,
-                    "identity":wire
+                    "identity":wire,"base_url":format!("http://127.0.0.1:{}", 42000 + slot * 7)
                 })),
             )
             .await;
             assert_eq!(reply.0, StatusCode::OK);
+            // Even a valid invite cannot replace a recorded URL or enroll an internal service.
+            for base in ["http://127.0.0.1:43000", "http://169.254.169.254"] {
+                let refused = enroll(State(st.clone()), Json(json!({
+                    "vault":vault,"slot":slot,"token":invite.token,"identity":wire,"base_url":base
+                }))).await;
+                assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+            }
         }
         let status = status(st.clone(), vault.clone()).await;
         assert_eq!(status.1 .0["phase"], "compare_roster");
-        let response = roster(State(st), Query(BTreeMap::from([("vault".into(), vault)]))).await;
+        let response = roster(State(st.clone()), Query(BTreeMap::from([("vault".into(), vault.clone())]))).await;
         assert_eq!(response.0, StatusCode::OK);
         assert_eq!(response.1 .0["fingerprint"], status.1 .0["fingerprint"]);
+        assert_eq!(response.1 .0["base_urls"], json!({
+            "1":"http://127.0.0.1:3001", "2":"http://127.0.0.1:42014", "3":"http://127.0.0.1:42021"
+        }));
+        let mut joiner = load(&data, "test passphrase", &vault).unwrap();
+        joiner.my_slot = 2;
+        joiner.slots.retain(|&slot, _| slot == 2);
+        for (slot, base) in [("1", "http://127.0.0.1:43000"), ("2", "http://127.0.0.1:43000"),
+            ("3", "http://169.254.169.254")] {
+            let mut bad = response.1 .0.clone();
+            bad["base_urls"][slot] = json!(base);
+            assert!(apply_roster(&st.config, &mut joiner, &bad).is_err());
+        }
+        apply_roster(&st.config, &mut joiner, &response.1 .0).unwrap();
+        let remote_only = crate::host::config_from_args(&[
+            "--data", "unused", "--port", "42014", "--network", "testnet",
+            "--peer", "1=http://127.0.0.1:3001", "--peer", "3=http://127.0.0.1:42021",
+        ].map(str::to_owned)).unwrap();
+        apply_roster(&remote_only, &mut joiner, &response.1 .0).unwrap();
+        save(&data, "test passphrase", &joiner).unwrap();
+        let restored = load(&data, "test passphrase", &vault).unwrap();
+        assert_eq!(restored.slots[&1].base_url.as_deref(), Some("http://127.0.0.1:3001"));
+        assert_eq!(restored.slots[&3].base_url.as_deref(), Some("http://127.0.0.1:42021"));
+        let mut changed = response.1 .0.clone();
+        changed["base_urls"]["3"] = json!("http://127.0.0.1:43000");
+        assert!(apply_roster(&st.config, &mut joiner, &changed).is_err());
         eprintln!("PASS: emitted invite codes contain no vault_secret");
         std::fs::remove_dir_all(data).unwrap();
     }

@@ -97,6 +97,7 @@ struct Vault {
     slot: u16,
     peers: BTreeMap<u16, Peer>,
     roster: BTreeMap<u16, PublicIdentity>,
+    base_urls: BTreeMap<u16, String>,
     birth_height: u32,
 }
 
@@ -220,8 +221,7 @@ fn spawn_signing(st: Shared, data: PathBuf, pass: Zeroizing<String>, vault: Stri
             let v = load_vault(&data, &pass, &vault, &st.config.network)?;
             check_intent(&p, &v)?;
             let received = if p.proposer == v.slot { p.signed_pczt.is_some() } else {
-                let url = st.config.peers.get(&p.proposer).ok_or("missing proposer peer")?;
-                peer_read(url, &vault, Some(&attempt), &v, p.proposer)?["signatures_received"] == true
+                peer_read(&st.config, &vault, Some(&attempt), &v, p.proposer)?["signatures_received"] == true
             };
             let result = if received { Ok(()) } else { sign(&st, &data, &pass, &p, &v) };
             let _guard = st.payment.lock().map_err(|e| e.to_string())?;
@@ -340,12 +340,16 @@ fn load_vault(data: &Path, pass: &str, vault: &str, configured: &str) -> Result<
     }
     let mut peers = BTreeMap::new();
     let mut roster = BTreeMap::new();
+    let mut base_urls = BTreeMap::new();
     for n in 1..=v["members"].as_u64().ok_or("missing members")? {
         let slot: u16 = n.try_into().map_err(|_| "invalid member id")?;
         let encryption = required(&c["slots"][slot.to_string()]["identity"], "encryption")?;
         let signing = required(&c["slots"][slot.to_string()]["identity"], "signing")?;
         roster.insert(slot, PublicIdentity { id: slot, signing: hex32(signing)?, encryption: hex32(encryption)? });
         peers.insert(slot, Peer(hex32(encryption)?));
+        if let Some(base) = c["slots"][slot.to_string()]["base_url"].as_str() {
+            base_urls.insert(slot, base.to_owned());
+        }
     }
     if roster.get(&slot) != Some(&identity.public()) {
         return Err("member relay identity mismatch".into());
@@ -368,6 +372,7 @@ fn load_vault(data: &Path, pass: &str, vault: &str, configured: &str) -> Result<
         slot,
         peers,
         roster,
+        base_urls,
         birth_height,
     })
 }
@@ -550,8 +555,10 @@ fn peer_context(vault: &str) -> Result<[u8; 32], String> {
     hash.update(&hex32(vault)?);
     Ok(hash.finalize().into())
 }
-fn peer_read(url: &str, vault: &str, attempt: Option<&str>, v: &Vault, slot: u16) -> Result<Value, String> {
+fn peer_read(config: &super::Config, vault: &str, attempt: Option<&str>, v: &Vault, slot: u16) -> Result<Value, String> {
     let peer = v.roster.get(&slot).ok_or("peer outside vault roster")?;
+    let url = v.base_urls.get(&slot).ok_or("missing member URL in vault roster; legacy vault needs URL migration")?;
+    config.validate_peer_url(url)?;
     let context = peer_context(vault)?;
     let request = Uuid::new_v4().to_string();
     let body = serde_json::to_vec(&json!({"request":request,"attempt":attempt})).map_err(|e| e.to_string())?;
@@ -559,7 +566,7 @@ fn peer_read(url: &str, vault: &str, attempt: Option<&str>, v: &Vault, slot: u16
     let rt = runtime()?;
     let response: Value = rt.block_on(async {
         let response = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?
+            .timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?
             .post(format!("{url}/api/payment-peer"))
             .json(&json!({"vault":vault,"sender":v.slot,"body":hex::encode(wire)}))
             .send().await.map_err(|e| e.to_string())?;
@@ -623,10 +630,7 @@ fn ready_to_send(st: &Shared, p: &Payment, v: &Vault) -> bool {
             if *slot == v.slot {
                 p.approval_started
             } else {
-                st.config
-                    .peers
-                    .get(slot)
-                    .and_then(|url| peer_read(url, &p.vault, Some(&p.attempt), v, *slot).ok())
+                peer_read(&st.config, &p.vault, Some(&p.attempt), v, *slot).ok()
                     .and_then(|r| r["approval_started"].as_bool())
                     .unwrap_or(false)
             }
@@ -643,11 +647,11 @@ fn discover(
     if let Ok(p) = read_payment(data, pass, vault, attempt) {
         return Ok(p);
     }
-    for (&slot, url) in &st.config.peers {
+    for &slot in v.roster.keys() {
         if slot == v.slot {
             continue;
         }
-        let Ok(response) = peer_read(url, vault, Some(attempt), v, slot) else {
+        let Ok(response) = peer_read(&st.config, vault, Some(attempt), v, slot) else {
             continue;
         };
         let mut p: Payment =
@@ -753,8 +757,8 @@ pub(super) async fn draft(State(st): State<Shared>, Json(body): Json<Value>) -> 
         let mut random = [0u8; 32]; OsRng.fill_bytes(&mut random);
         let attempt = hex::encode(random);
         let mut signers = vec![v.slot];
-        signers.extend(v.peers.keys().copied().filter(|id| *id != v.slot && st.config.peers.contains_key(id)).take(usize::from(v.threshold - 1)));
-        if signers.len() != usize::from(v.threshold) { return Err("not enough configured signer coordinators".into()); }
+        signers.extend(v.peers.keys().copied().filter(|id| *id != v.slot && v.base_urls.contains_key(id)).take(usize::from(v.threshold - 1)));
+        if signers.len() != usize::from(v.threshold) { return Err("not enough signer URLs in vault roster; legacy vault needs URL migration".into()); }
         let note_selection: Vec<String> = notes.iter().map(|n| hex::encode(n.nullifier(&v.fvk).to_bytes())).collect();
         let p = Payment { attempt: attempt.clone(), vault: vault.to_owned(), proposer: v.slot, recipient: recipient.to_owned(), amount_zat, memo: memo.to_owned(), fee_zat, change_zat, note_selection, target_height: tip, expiry_height: expiry, signers, phase: "draft".into(), session_id: None, coordinator_secret: None, coordinator: None, review_token: None, approval_requested: false, approval_started: false, approval_complete: false, txid: None, signed_pczt: None, raw_tx: None, error: None };
         check_intent(&p, &v)?;
@@ -1191,9 +1195,9 @@ pub(super) async fn proposed(
 }
 
 /// GET /api/pending?vault=X — payments awaiting THIS member's approval, discovered from peers.
-/// Fans out to each configured peer's `/api/proposed`, keeps the signing-phase payments where
+/// Fans out to each vault peer's encrypted payment endpoint, keeps the signing-phase payments where
 /// this member is a required signer and has not already approved, and returns their public
-/// intent so the UI can show an Approve button. Outbound only to configured peers (no SSRF).
+/// intent so the UI can show an Approve button. Outbound only to validated URLs in this vault's roster.
 pub(super) async fn pending(
     State(st): State<Shared>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -1210,11 +1214,11 @@ pub(super) async fn pending(
         let v = load_vault(&data, &pass, &vault, &st.config.network)?;
         let mut out = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
-        for (&slot, url) in &st.config.peers {
+        for &slot in v.base_urls.keys() {
             if slot == v.slot {
                 continue;
             }
-            let Ok(resp) = peer_read(url, &vault, None, &v, slot) else { continue };
+            let Ok(resp) = peer_read(&st.config, &vault, None, &v, slot) else { continue };
             let Some(list) = resp["proposed"].as_array() else { continue };
             for item in list {
                 let Some(attempt) = item["attempt"].as_str() else { continue };
@@ -1365,6 +1369,7 @@ mod tests {
             slot: 1,
             peers: BTreeMap::new(),
             roster: BTreeMap::new(),
+            base_urls: BTreeMap::new(),
             birth_height: 2,
         };
         let mut p = Payment {

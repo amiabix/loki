@@ -7,7 +7,6 @@ import { OceanBackground } from "@/components/OceanBackground";
 import {
   api,
   fund,
-  listSlots,
   login,
   logout,
   pendingApprovals,
@@ -16,7 +15,6 @@ import {
   recoveryStatus,
   signup,
   type PendingApproval,
-  type Slot,
 } from "@/lib/api";
 import * as passkey from "@/lib/passkey";
 import { useCeremonyStatus, usePayments, useStatus } from "@/lib/hooks";
@@ -374,9 +372,7 @@ function Splash({ sub }: { sub: string }) {
 }
 
 function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
-  const [slots, setSlots] = useState<Slot[]>([]);
   const [me, setMe] = useState<{ slot: number; name: string } | null>(null); // this browser's identity
-  const [checked, setChecked] = useState(false);
   const [name, setName] = useState("");
   const [passphrase, setPassphrase] = useState("");
   const [busy, setBusy] = useState(false);
@@ -404,25 +400,12 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
       const raw = localStorage.getItem("loki_me");
       if (raw) setMe(JSON.parse(raw));
     } catch {}
-    listSlots().then(setSlots).catch(() => {}).finally(() => setChecked(true));
   }, []);
 
-  // A remembered identity whose slot is now unclaimed means the account is gone (the server was
-  // reset, or this slot was never really claimed) — forget it so the user starts fresh instead of
-  // looping on "invalid login" against a profile that no longer exists.
-  useEffect(() => {
-    if (checked && me && slots.find((s) => s.id === me.slot)?.available) {
-      try { localStorage.removeItem("loki_me"); } catch {}
-      setMe(null);
-    }
-  }, [checked, me, slots]);
-
   const claiming = !me;
-  // Returning: your own signer. New: the next free one, assigned behind the scenes.
-  const member = me ? me.slot : slots.find((s) => s.available)?.id ?? null;
+  const member = me?.slot ?? null;
   const hasKey = bio && member !== null && !claiming && passkey.hasPasskey(member);
   const touchId = hasKey && !usePass;
-  const noOpen = claiming && checked && slots.length > 0 && member === null;
 
   const remember = (slot: number, nm: string) => {
     try { localStorage.setItem("loki_me", JSON.stringify({ slot, name: nm })); } catch {}
@@ -448,26 +431,20 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
     finally { setBusy(false); }
   };
 
-  const ready = member !== null && !!passphrase && (!claiming || !!name.trim());
+  const ready = (claiming || member !== null) && !!passphrase && (!claiming || !!name.trim());
   const submit = done(async () => {
-    if (member === null) throw new Error("no signer is free right now — try again shortly");
     let words: string[] | null | undefined;
+    let registeredMember = member;
     if (claiming) {
-      let claimed = member;
-      try {
-        const res = await signup(member, name, passphrase);
-        words = res.recovery_words;
-        claimed = res.member ?? member; // the server may have assigned a different free slot
-      } catch (e) {
-        listSlots().then(setSlots).catch(() => {}); // refresh availability and try again
-        throw e;
-      }
-      remember(claimed, name);
-    } else {
+      const res = await signup(name, passphrase);
+      words = res.recovery_words;
+      registeredMember = res.member;
+      remember(res.member, name);
+    } else if (member !== null) {
       await login(member, passphrase);
     }
-    if (bio && enableBio && !hasKey) {
-      await passkey.enable(member, passphrase, claiming ? name : me?.name).catch(() => {});
+    if (bio && enableBio && !hasKey && registeredMember !== null) {
+      await passkey.enable(registeredMember, passphrase, claiming ? name : me?.name).catch(() => {});
     }
     return words;
   });
@@ -567,10 +544,6 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
                 setup; you&apos;ll then onboard here and see the <span className="text-mint">🔒 Secure Enclave</span> badge.
               </p>
             </div>
-          ) : noOpen ? (
-            <p className="rounded-2xl border border-amber/30 bg-amber/10 px-4 py-3 text-sm text-amber">
-              Every signer is in use right now — check back shortly.
-            </p>
           ) : touchId ? (
             <Btn onClick={bioSignIn} disabled={busy}>
               {busy ? "Confirm with Face ID…" : "Unlock with Face ID"}
