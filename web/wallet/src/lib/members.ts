@@ -73,6 +73,7 @@ export async function registerMember(name: string, passphrase: string): Promise<
     const child = spawn(binary, [
       "--data", dir, "--port", String(port), "--advertise-url", `http://127.0.0.1:${port}`,
       "--network", process.env.LOKI_NETWORK ?? "regtest",
+      ...(process.env.LOKI_LOOPBACK_PEERS ? ["--allow-loopback-peers"] : []),
       "--lightwalletd-url", process.env.LIGHTWALLETD_URL ?? "http://127.0.0.1:9067",
       "--frostd-url", process.env.FROSTD_URL ?? "http://127.0.0.1:2744",
     ], { detached: true, stdio: ["ignore", fd, fd] });

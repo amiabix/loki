@@ -25,6 +25,9 @@ pub struct Config {
     pub frostd_url: String,
     /// Operator URL allowlist for remote peers; vault slots never resolve through this map.
     pub peers: BTreeMap<u16, String>,
+    /// Operator opt-in: admit new loopback peer origins outside regtest, for a co-located
+    /// demo where every signer runs on this host. Off by default so real deployments stay locked.
+    pub loopback_peers: bool,
 }
 
 impl Config {
@@ -46,8 +49,8 @@ impl Config {
             || url.path() != "/" || (origin != base && explicit_default != base) {
             return Err("member URL must be a plain HTTP(S) origin".into());
         }
-        // Only the co-located regtest demo admits new loopback origins without operator setup.
-        let local = self.network == "regtest"
+        // The co-located regtest demo, or an explicit operator opt-in, admits new loopback origins.
+        let local = (self.network == "regtest" || self.loopback_peers)
             && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
             && url.port().is_some_and(|p| p >= 1024);
         if local || self.peers.values().any(|allowed| allowed == &origin || allowed == &explicit_default) {
@@ -172,6 +175,7 @@ mod tests {
             operator_bundle: None, operator_key: None, enrollment_issuer: None,
             development_http: false, token: "test".into(),
             frostd_url: "http://127.0.0.1:2744".into(), peers: BTreeMap::new(),
+            loopback_peers: false,
         }
     }
 
@@ -189,6 +193,10 @@ mod tests {
         }
         c.network = "testnet".into();
         assert!(c.validate_peer_url("http://127.0.0.1:42783").is_err());
+        c.loopback_peers = true;
+        assert!(c.validate_peer_url("http://127.0.0.1:42783").is_ok());
+        assert!(c.validate_peer_url("http://127.0.0.1:80").is_err());
+        c.loopback_peers = false;
         c.peers.insert(9, "https://signer.example".into());
         assert!(c.validate_peer_url("https://signer.example").is_ok());
         assert!(c.validate_peer_url("https://signer.example:443").is_ok());

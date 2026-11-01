@@ -1480,6 +1480,7 @@ mod tests {
             transport: "local".into(), secure_element: "software".into(), operator_bundle: None,
             operator_key: None, enrollment_issuer: None, development_http: false,
             token: "test".into(), frostd_url: "http://127.0.0.1:2744".into(), peers: BTreeMap::new(),
+            loopback_peers: false,
         }))
     }
 

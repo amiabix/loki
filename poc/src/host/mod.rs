@@ -61,6 +61,7 @@ pub fn config_from_args(args: &[String]) -> Result<Config, String> {
         token,
         frostd_url: value("--frostd-url").unwrap_or_else(|| "http://127.0.0.1:2744".into()),
         peers,
+        loopback_peers: flag("--allow-loopback-peers"),
     })
 }
 

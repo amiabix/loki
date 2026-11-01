@@ -1369,7 +1369,7 @@ mod tests {
             lightwalletd: None, transport: "local".into(), secure_element: "software".into(),
             operator_bundle: None, operator_key: None, enrollment_issuer: None,
             development_http: false, token: "test".into(), frostd_url: String::new(),
-            peers: BTreeMap::new(),
+            peers: BTreeMap::new(), loopback_peers: false,
         }));
         (st, c)
     }
@@ -1761,7 +1761,7 @@ mod tests {
             lightwalletd: None, transport: "local".into(), secure_element: "software".into(), operator_bundle: None,
             operator_key: None, enrollment_issuer: None, development_http: false,
             token: "test".into(), frostd_url: "http://127.0.0.1:2744".into(),
-            peers: BTreeMap::new(),
+            peers: BTreeMap::new(), loopback_peers: false,
         }));
         *st.session.write().await = Some(Session {
             passphrase: Zeroizing::new("pass".into()), data: data.clone(),
@@ -1799,7 +1799,7 @@ mod tests {
             development_http: false,
             token: "test".into(),
             frostd_url: "http://127.0.0.1:2744".into(),
-            peers,
+            peers, loopback_peers: false,
         }));
         *st.session.write().await = Some(Session {
             passphrase: Zeroizing::new("pass".into()),
@@ -1854,7 +1854,7 @@ mod tests {
             development_http: false,
             token: "test".into(),
             frostd_url: "http://127.0.0.1:2744".into(),
-            peers: BTreeMap::new(),
+            peers: BTreeMap::new(), loopback_peers: false,
         }));
         *st.session.write().await = Some(Session {
             passphrase: Zeroizing::new("test passphrase".into()),

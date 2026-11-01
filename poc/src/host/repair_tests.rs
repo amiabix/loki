@@ -405,7 +405,7 @@ async fn repair_handlers_require_unlock_consent_and_local_relay_and_original_vau
         development_http: false,
         token: "test".into(),
         frostd_url: "http://configured-relay".into(),
-        peers: BTreeMap::new(),
+        peers: BTreeMap::new(), loopback_peers: false,
     }));
     assert_eq!(
         repair_begin(State(st.clone()), Json(json!({}))).await.0,
