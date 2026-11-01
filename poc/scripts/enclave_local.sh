@@ -40,50 +40,34 @@ else
   echo "  $NETWORK: lightwalletd = $LWD (public, no tunnel); frostd over Tailscale"
 fi
 
-echo "[2/4] two Enclave signers (shares sealed in the Secure Enclave)"
+echo "[2/3] signer registry (each signup spawns an Enclave signer on demand)"
 pkill -f "LokiSigner serve" 2>/dev/null || true
-sleep 1
-PEERS="--peer 1=http://127.0.0.1:3601 --peer 2=http://127.0.0.1:3602"
-for i in 1 2; do
-  nohup "$APP" serve --data "$DATA/$i" --port $((3600+i)) --network "$NETWORK" \
-    --lightwalletd-url "$LWD" --frostd-url "$FROSTD" \
-    $PEERS >"$LOG/signer$i.log" 2>&1 & disown
-done
-sleep 8
-declare -a TOK
-for i in 1 2; do
-  TOK[$i]=$(sed -n 's|.*/#||p' "$LOG/signer$i.log" | head -1)
-  [[ -n "${TOK[$i]}" ]] || { echo "signer $i did not print a token:"; tail -4 "$LOG/signer$i.log"; exit 1; }
-done
-
-echo "[3/4] access map"
-cat > "$WEB/.access.json" <<JSON
-{
-  "access": [
-    { "id": 1, "port": 3601, "token": "${TOK[1]}" },
-    { "id": 2, "port": 3602, "token": "${TOK[2]}" }
-  ]
-}
-JSON
-
-echo "[4/4] web wallet (localhost:3001)"
-cd "$WEB"
-[[ -d node_modules/next ]] || npm install --no-audit --no-fund --silent
 pkill -f "next dev -p 3001" 2>/dev/null || true
 pkill -f "next-server" 2>/dev/null || true
 sleep 1
-nohup npx next dev -p 3001 >"$LOG/web.log" 2>&1 & disown
+REG="$DATA/registry.json"
+[[ -e "$REG" ]] || { printf '{"access":[]}' > "$REG"; chmod 600 "$REG"; }
+
+echo "[3/3] web wallet (localhost:3001)"
+cd "$WEB"
+[[ -d node_modules/next ]] || npm install --no-audit --no-fund --silent
+# Signup spawns the signed Enclave app ($APP serve --secure-element apple) on $NETWORK, so every
+# member's FROST share is sealed in this Mac's Secure Enclave. Loopback peers are allowed off-regtest.
+LOKI_MEMBER_APP_BIN="$APP" LOKI_SIGNER_SERVE=1 LOKI_SECURE_ELEMENT=apple \
+  LOKI_NETWORK="$NETWORK" LOKI_LOOPBACK_PEERS=1 LOKI_DATA="$DATA" LOKI_REGISTRY="$REG" \
+  LIGHTWALLETD_URL="$LWD" FROSTD_URL="$FROSTD" \
+  nohup npx next dev -p 3001 >"$LOG/web.log" 2>&1 & disown
 sleep 10
 curl -s -m6 -o /dev/null -w "  web http %{http_code}\n" http://127.0.0.1:3001/ || true
 
 cat <<EOF
 
-=== LOCAL ENCLAVE WALLET UP ===
+=== LOCAL ENCLAVE WALLET ($NETWORK) UP ===
 Open:  http://localhost:3001
 
-  Tab 1 (normal window): create account -> pick "My device (Secure Enclave)" -> create vault
-  Tab 2 (private window): create account on the Enclave -> join with tab 1's invite
-Both shares are sealed in THIS Mac's Secure Enclave; unlock + signing prompt Face ID.
-Funding (regtest): ask the operator, or use the vault screen's Request test funds.
+  Tab 1 (normal window): create account -> create vault
+  Tab 2 (private window): create account -> join with tab 1's invite
+Every signup's FROST share is sealed in THIS Mac's Secure Enclave; unlock + signing prompt Face ID.
+Network: $NETWORK (vault addresses are $([[ $NETWORK == regtest ]] && echo uregtest1 || echo utest1)...). Fund the address from an external $NETWORK source.
 Logs: $LOG
 EOF
