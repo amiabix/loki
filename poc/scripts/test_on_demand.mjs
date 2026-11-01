@@ -111,7 +111,12 @@ await until("threshold approvals", async () => {
   const result = await api(2, `payments?vault=${vault}`);
   return result.payments.some((p) => p.attempt === draft.attempt && p.ready_to_send);
 });
-const finished = await api(2, "payment-finish", payment);
+let finished = await api(2, "payment-finish", payment);
+await until("background payment broadcast", async () => {
+  finished = await api(2, `payment-session?vault=${vault}&attempt=${draft.attempt}`);
+  assert.notEqual(finished.phase, "expired", finished.error);
+  return ["broadcast", "confirmed"].includes(finished.phase);
+});
 assert.match(finished.txid, /^[0-9a-f]{64}$/);
 const verified = await api(2, "payment-verify", { ...payment, txid: finished.txid });
 assert(["broadcast", "confirmed"].includes(verified.phase));

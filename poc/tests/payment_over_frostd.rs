@@ -6,7 +6,7 @@ use std::{
 
 use loki_poc::candidate::{quote_fee, CandidateInputs};
 use loki_poc::network::VaultNetwork;
-use loki_poc::payment_transport::{coordinate_resumable, signer_loop_resumable, Progress, SigningRun};
+use loki_poc::payment_transport::{coordinate_resumable, signer_loop_resumable, Progress, SigningRun, DRIVE_YIELDED};
 use loki_poc::setup_transport::Identity;
 use loki_poc::signer::{
     local::LocalSigner, secure_element::SoftwareSecureElement, CandidateRef, Network,
@@ -35,6 +35,7 @@ impl Transport for MemoryTransport {
     type Error = String;
     type Channel = Uuid;
 
+    fn set_deadline(&self, _: Option<std::time::Instant>) -> bool { true }
     fn open(&mut self, _peers: &[Peer], _message_count: u8) -> Result<Uuid, String> {
         Ok(Uuid::new_v4())
     }
@@ -217,13 +218,13 @@ fn payment_resumes_round_one_and_burned_shares_after_restart() {
 }
 
 #[derive(Default, Clone, Copy)]
-struct Faults { restart: bool, drop_package: bool, lose_shares: bool }
+struct Faults { restart: bool, drop_package: bool, lose_shares: bool, sliced: bool }
 
 fn payment_with_delivery_faults(faults: Faults) {
     let inboxes = Arc::new(Mutex::new(BTreeMap::new()));
     let coordinator = Identity::new(0);
     let coordinator_peer = Peer(coordinator.public().encryption);
-    roundtrip_delayed(coordinator, VaultNetwork::Regtest, 2,
+    roundtrip_delayed(coordinator, if faults.sliced { VaultNetwork::Testnet } else { VaultNetwork::Regtest }, 2,
         |identity| MemoryTransport { payment: None, me: Peer(identity.public().encryption),
             coordinator: coordinator_peer.clone(), inboxes: inboxes.clone() },
         |channel| *channel, std::time::Duration::ZERO, faults);
@@ -239,12 +240,21 @@ fn payment_recovers_shares_lost_by_destructive_receive() {
     payment_with_delivery_faults(Faults { lose_shares: true, ..Faults::default() });
 }
 
+#[test]
+fn testnet_payment_converges_across_bounded_coordinator_and_signer_drives() {
+    payment_with_delivery_faults(Faults { sliced: true, ..Faults::default() });
+}
+
 #[derive(Clone, Copy)]
-enum Interrupt { None, Commitment, Package, Share, DropPackage, LoseShares }
-struct Interrupted<T> { inner: T, at: Interrupt, fired: std::cell::Cell<bool> }
+enum Interrupt { None, Commitment, Package, Share, DropPackage, LoseShares, SlowReceive }
+struct Interrupted<T> { inner: T, at: Interrupt, fired: std::cell::Cell<bool>, deadline: std::cell::Cell<Option<std::time::Instant>> }
 impl<T: Transport> Transport for Interrupted<T> where T::Error: std::fmt::Display {
     type Error = String;
     type Channel = T::Channel;
+    fn set_deadline(&self, deadline: Option<std::time::Instant>) -> bool {
+        self.deadline.set(deadline);
+        self.inner.set_deadline(deadline)
+    }
     fn open(&mut self, peers: &[Peer], n: u8) -> Result<T::Channel, String> { self.inner.open(peers, n).map_err(|e| e.to_string()) }
     fn join(&mut self, session: Uuid) -> Result<T::Channel, String> { self.inner.join(session).map_err(|e| e.to_string()) }
     fn send(&self, channel: &T::Channel, to: &[Peer], message: &Outbound) -> Result<(), String> {
@@ -257,6 +267,14 @@ impl<T: Transport> Transport for Interrupted<T> where T::Error: std::fmt::Displa
         self.inner.send(channel, to, message).map_err(|e| e.to_string())
     }
     fn recv(&self, channel: &T::Channel, coordinator: bool) -> Result<Vec<Incoming>, String> {
+        if matches!(self.at, Interrupt::SlowReceive) && !self.fired.replace(true) {
+            let delay = std::time::Duration::from_millis(250);
+            thread::sleep(self.deadline.get().map_or(delay, |deadline|
+                deadline.saturating_duration_since(std::time::Instant::now()).min(delay)));
+            if self.deadline.get().is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                return Err("injected receive timeout".into());
+            }
+        }
         let messages = self.inner.recv(channel, coordinator).map_err(|e| e.to_string())?;
         // This fixture has two 32-byte shares: count:u16 + 2 * (len:u32 + share).
         if matches!(self.at, Interrupt::LoseShares) && messages.iter().any(|m| m.message.len() == 74)
@@ -349,10 +367,11 @@ fn roundtrip_delayed<T: EncryptedTransport + Send>(
     inputs.change =
         Zatoshis::from_u64(notes_wanted as u64 * NOTE_VALUE - amount - u64::from(fee)).unwrap();
 
-    let ids: Vec<_> = (1u16..=2)
+    let slots = if faults.sliced { [2u16, 3] } else { [1u16, 2] };
+    let ids: Vec<_> = slots.into_iter()
         .map(|id| frost::Identifier::try_from(id).unwrap())
         .collect();
-    let identities: Vec<_> = (1u16..=2).map(Identity::new).collect();
+    let identities: Vec<_> = slots.into_iter().map(Identity::new).collect();
     let peer_of: BTreeMap<_, _> = ids
         .iter()
         .copied()
@@ -382,7 +401,7 @@ fn roundtrip_delayed<T: EncryptedTransport + Send>(
     };
 
     let coord_dir = loki_poc::state::MemberDir::create(&std::env::temp_dir(), &format!("loki-coord-{}", Uuid::new_v4())).unwrap();
-    let tx = Interrupted { inner: tx, at: if restart { Interrupt::Package } else if faults.drop_package { Interrupt::DropPackage } else if faults.lose_shares { Interrupt::LoseShares } else { Interrupt::None }, fired: std::cell::Cell::new(false) };
+    let tx = Interrupted { inner: tx, at: if restart { Interrupt::Package } else if faults.drop_package { Interrupt::DropPackage } else if faults.lose_shares { Interrupt::LoseShares } else if faults.sliced { Interrupt::SlowReceive } else { Interrupt::None }, fired: std::cell::Cell::new(false), deadline: std::cell::Cell::new(None) };
     thread::scope(|scope| {
         let handles: Vec<_> = identities
             .into_iter()
@@ -405,9 +424,9 @@ fn roundtrip_delayed<T: EncryptedTransport + Send>(
                     let nonce_dir = std::env::temp_dir().join(format!("loki-payment-{}-{}", std::process::id(), rand_core::RngCore::next_u64(&mut rand_core::OsRng)));
                     let saved = loki_poc::state::MemberDir::create(&nonce_dir, "exchange").unwrap();
                     let member_tx = Interrupted { inner: member_tx,
-                        at: if !restart { Interrupt::None } else if proposer_inputs.is_some() { Interrupt::Commitment } else { Interrupt::Share },
-                        fired: std::cell::Cell::new(false) };
-                    for attempt in 0..if faults.lose_shares { 100 } else { 2 } {
+                        at: if faults.sliced { Interrupt::SlowReceive } else if !restart { Interrupt::None } else if proposer_inputs.is_some() { Interrupt::Commitment } else { Interrupt::Share },
+                        fired: std::cell::Cell::new(false), deadline: std::cell::Cell::new(None) };
+                    for attempt in 0..if faults.lose_shares || faults.sliced { 100 } else { 2 } {
                         let mut signer = LocalSigner::with_sealed_share(
                             identity.public().id, 2, 3, [1; 32], "payment test".into(), signer_network,
                             SoftwareSecureElement::persistent(&nonce_dir, "test pass").unwrap(), &key.serialize().unwrap(),
@@ -416,10 +435,12 @@ fn roundtrip_delayed<T: EncryptedTransport + Send>(
                         signer.set_candidate_notes(notes.clone());
                         let signer_session = signer.connect("payment test", signer_network, b"test").unwrap().session;
                         let mut run = resumed_run(&saved);
+                        if faults.sliced { run = run.with_drive_limit(std::time::Duration::from_millis(200)); }
                         let result = signer_loop_resumable(
                             &member_tx, &channel, &mut signer, &signer_session, &candidate, &signer_public, id,
                             proposer_inputs, &proposer_peer, &other_signers, notes_wanted, &mut run,
                         );
+                        if faults.sliced && result.as_ref().is_err_and(|e| e == DRIVE_YIELDED) { continue; }
                         if restart && attempt == 0 {
                             assert!(result.unwrap_err().contains("injected process interruption"));
                         } else {
@@ -434,12 +455,24 @@ fn roundtrip_delayed<T: EncryptedTransport + Send>(
             })
             .collect();
         let mut run = resumed_run(&coord_dir);
+        if faults.sliced { run = run.with_drive_limit(std::time::Duration::from_millis(200)); }
         let mut signed = coordinate_resumable(&tx, &channel, &public, &ids, &peer_of, 2, notes_wanted, rand_core::OsRng, &mut run);
         if restart || faults.lose_shares {
             assert!(signed.unwrap_err().contains("injected"));
             drop(run);
             run = resumed_run(&coord_dir);
             signed = coordinate_resumable(&tx, &channel, &public, &ids, &peer_of, 2, notes_wanted, rand_core::OsRng, &mut run);
+        }
+        if faults.sliced {
+            let mut yields = 0;
+            while signed.as_ref().is_err_and(|e| e == DRIVE_YIELDED) {
+                yields += 1;
+                assert!(yields < 100, "coordinator made no progress across resumes");
+                drop(run);
+                run = resumed_run(&coord_dir).with_drive_limit(std::time::Duration::from_millis(200));
+                signed = coordinate_resumable(&tx, &channel, &public, &ids, &peer_of, 2, notes_wanted, rand_core::OsRng, &mut run);
+            }
+            assert!(yields > 0, "slow receive never released the coordinator drive");
         }
         let signed = signed.unwrap();
         received.store(true, std::sync::atomic::Ordering::SeqCst);

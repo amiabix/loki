@@ -22,6 +22,7 @@ fn lane_cand(cand: &CandidateRef, lane: usize) -> CandidateRef {
 
 /// Absolute lifetime of a payment exchange, also bounded by the host's chain-expiry check.
 pub const SIGNING_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+pub const DRIVE_YIELDED: &str = "payment signing drive yielded";
 
 /// Private payment transcript, sealed by the host. Nonce secrets remain in NonceStore.
 /// Replaying this transcript preserves the original commitment, candidate and randomizers.
@@ -56,6 +57,7 @@ pub struct SigningRun<'a> {
     checked: Instant,
     sent: Vec<(Vec<Peer>, Outbound)>,
     redelivered: Instant,
+    yield_at: Option<Instant>,
 }
 
 impl<'a> SigningRun<'a> {
@@ -70,24 +72,49 @@ impl<'a> SigningRun<'a> {
         save(&progress)?;
         let mut run = Self { progress, save: Box::new(save), check_expiry: Box::new(check_expiry),
             deadline: Instant::now() + remaining, checked: Instant::now(),
-            sent: Vec::new(), redelivered: Instant::now() };
+            sent: Vec::new(), redelivered: Instant::now(), yield_at: None };
         run.check_now()?;
         Ok(run)
     }
 
+    /// Bound one host drive without shortening the persisted signing lifetime.
+    pub fn with_drive_limit(mut self, limit: Duration) -> Self {
+        self.yield_at = Some(Instant::now() + limit);
+        self
+    }
+
     fn checkpoint(&mut self) -> Result<(), String> { (self.save)(&self.progress) }
 
-    fn check_now(&mut self) -> Result<(), String> {
+    fn check_time(&self) -> Result<(), String> {
         if Instant::now() >= self.deadline { return Err("signing window expired".into()); }
+        if self.yield_at.is_some_and(|deadline| Instant::now() >= deadline) { return Err(DRIVE_YIELDED.into()); }
+        Ok(())
+    }
+
+    fn prepare_io<T: Transport>(&self, transport: &T) -> Result<(), String> {
+        self.check_time()?;
+        if !transport.set_deadline(self.yield_at.map(|deadline| deadline.min(self.deadline))) {
+            return Err("transport does not support bounded payment drives".into());
+        }
+        Ok(())
+    }
+
+    fn io_error(&self, operation: &str, error: impl std::fmt::Display) -> String {
+        self.check_time().err().unwrap_or_else(|| format!("relay {operation}: {error}"))
+    }
+
+    fn check_now(&mut self) -> Result<(), String> {
+        self.check_time()?;
         (self.check_expiry)()?;
         self.checked = Instant::now();
-        Ok(())
+        self.check_time()
     }
 
     fn send<T: Transport>(&mut self, transport: &T, channel: &T::Channel, to: &[Peer], message: Outbound)
         -> Result<(), String> where T::Error: std::fmt::Display
     {
-        transport.send(channel, to, &message).map_err(|e| format!("relay send: {e}"))?;
+        self.prepare_io(transport)?;
+        transport.send(channel, to, &message).map_err(|e| self.io_error("send", e))?;
         self.sent.push((to.to_vec(), message));
         Ok(())
     }
@@ -96,6 +123,7 @@ impl<'a> SigningRun<'a> {
         -> Result<Vec<Incoming>, String> where T::Error: std::fmt::Display
     {
         loop {
+            self.check_time()?;
             if Instant::now() >= self.deadline || self.checked.elapsed() >= Duration::from_secs(5) {
                 self.check_now()?;
             }
@@ -108,12 +136,14 @@ impl<'a> SigningRun<'a> {
             // Exact duplicates are ignored across phases, never counted toward the quorum.
             if self.redelivered.elapsed() >= Duration::from_secs(5) {
                 for (to, message) in &self.sent {
-                    transport.send(channel, to, message).map_err(|e| format!("relay resend: {e}"))?;
+                    self.prepare_io(transport)?;
+                    transport.send(channel, to, message).map_err(|e| self.io_error("resend", e))?;
                 }
                 self.redelivered = Instant::now();
             }
             let mut changed = false;
-            for incoming in transport.recv(channel, coordinator).map_err(|e| format!("relay recv: {e}"))? {
+            self.prepare_io(transport)?;
+            for incoming in transport.recv(channel, coordinator).map_err(|e| self.io_error("recv", e))? {
                 let record = (incoming.from.0, incoming.message);
                 if !self.progress.received.contains(&record) {
                     if self.progress.received.len() >= 1024 { return Err("too many payment messages".into()); }
@@ -122,7 +152,9 @@ impl<'a> SigningRun<'a> {
                 }
             }
             if changed { self.checkpoint()?; }
-            std::thread::sleep(Duration::from_millis(25));
+            let pause = self.yield_at.map_or(Duration::from_millis(25), |deadline|
+                deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(25)));
+            std::thread::sleep(pause);
         }
     }
 }
@@ -177,6 +209,7 @@ where
     run.check_now()?;
     // Persist each public commitment before sending; NonceStore already sealed its nonce.
     for i in run.progress.commitments.len()..lanes {
+        run.check_time()?;
         let commitment = signer.sign_commit(session, &lane_cand(candidate_ref, i))
             .map_err(|e| format!("sign_commit lane {i}: {e}"))?;
         run.progress.commitments.push(commitment.serialize().map_err(|e| e.to_string())?);
@@ -479,6 +512,68 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct EmptyTransport;
+    impl Transport for EmptyTransport {
+        type Error = String;
+        type Channel = ();
+        fn open(&mut self, _: &[Peer], _: u8) -> Result<(), String> { Ok(()) }
+        fn join(&mut self, _: uuid::Uuid) -> Result<(), String> { Ok(()) }
+        fn send(&self, _: &(), _: &[Peer], _: &Outbound) -> Result<(), String> { Ok(()) }
+        fn recv(&self, _: &(), _: bool) -> Result<Vec<Incoming>, String> { Ok(vec![]) }
+        fn close(&self, _: ()) -> Result<(), String> { Ok(()) }
+    }
+
+    #[test]
+    fn waiting_drive_yields_and_resumes_the_same_transcript() {
+        let mut saved = Vec::new();
+        let mut run = SigningRun::new(Progress::default(), Duration::from_millis(100),
+            |p| { saved = serde_json::to_vec(p).unwrap(); Ok(()) }, || Ok(())).unwrap()
+            .with_drive_limit(Duration::ZERO);
+        assert_eq!(run.recv(&EmptyTransport, &(), true, 2, &[MessageKind::Commitments]).unwrap_err(), DRIVE_YIELDED);
+        drop(run);
+        let progress: Progress = serde_json::from_slice(&saved).unwrap();
+        let started = progress.started_ms;
+        let mut resumed = SigningRun::new(progress, SIGNING_WINDOW, |_| Ok(()), || Ok(())).unwrap();
+        assert_eq!(resumed.progress.started_ms, started);
+        let (shares, _) = frost::keys::generate_with_dealer(3, 2, frost::keys::IdentifierList::Default, &mut rand_core::OsRng).unwrap();
+        for (slot, share) in shares.values().take(2).enumerate() {
+            let key = frost::keys::KeyPackage::try_from(share.clone()).unwrap();
+            let (_, commitment) = frost::round1::commit(key.signing_share(), &mut rand_core::OsRng);
+            resumed.progress.received.push(([slot as u8; 32], Outbound::Commitments(vec![commitment]).to_bytes().unwrap()));
+        }
+        assert_eq!(resumed.recv(&EmptyTransport, &(), true, 2, &[MessageKind::Commitments]).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn drive_deadline_interrupts_a_stalled_receive() {
+        struct StalledTransport(std::cell::Cell<Option<Instant>>);
+        impl Transport for StalledTransport {
+            type Error = crate::transport::TransportError;
+            type Channel = ();
+            fn set_deadline(&self, deadline: Option<Instant>) -> bool { self.0.set(deadline); true }
+            fn open(&mut self, _: &[Peer], _: u8) -> Result<(), Self::Error> { Ok(()) }
+            fn join(&mut self, _: uuid::Uuid) -> Result<(), Self::Error> { Ok(()) }
+            fn send(&self, _: &(), _: &[Peer], _: &Outbound) -> Result<(), Self::Error> { Ok(()) }
+            fn recv(&self, _: &(), _: bool) -> Result<Vec<Incoming>, Self::Error> {
+                // The same wrapper encloses frostd's HTTP request and response body read.
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    crate::transport::before_deadline(self.0.get(), async {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        Ok(vec![])
+                    }).await
+                })
+            }
+            fn close(&self, _: ()) -> Result<(), Self::Error> { Ok(()) }
+        }
+        let transport = StalledTransport(std::cell::Cell::new(None));
+        let mut run = SigningRun::new(Progress::default(), SIGNING_WINDOW, |_| Ok(()), || Ok(())).unwrap()
+            .with_drive_limit(Duration::from_millis(100));
+        let started = Instant::now();
+        let result = run.recv(&transport, &(), true, 2, &[MessageKind::Commitments]);
+        assert_eq!(result.unwrap_err(), DRIVE_YIELDED);
+        assert!(started.elapsed() < Duration::from_secs(1), "receive ignored drive deadline");
+    }
 
     #[test]
     fn signing_cap_is_absolute_across_resume() {

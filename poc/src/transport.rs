@@ -29,7 +29,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reddsa_frost::frost::redpallas as frost;
 use reqwest::Client;
@@ -261,6 +261,10 @@ pub trait Transport {
     type Error;
     type Channel;
 
+    /// Bound every blocking send/receive to this absolute deadline. Unsupported transports
+    /// refuse bounded drives instead of silently leaving a host runner blocked.
+    fn set_deadline(&self, deadline: Option<Instant>) -> bool { deadline.is_none() }
+
     /// Open an authenticated channel for a signing/DKG session. `peers` is the full
     /// roster (coordinator + participants) by frostd pubkey; `message_count` is the
     /// number of logical messages the coordinator will send per participant (frostd
@@ -322,6 +326,19 @@ impl std::fmt::Display for TransportError {
 }
 impl std::error::Error for TransportError {}
 
+pub(crate) async fn before_deadline<T>(
+    deadline: Option<Instant>, operation: impl std::future::Future<Output = Result<T, TransportError>>,
+) -> Result<T, TransportError> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(TransportError::Http("payment drive deadline elapsed".into()));
+    }
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline.into(), operation).await
+            .map_err(|_| TransportError::Http("payment drive deadline elapsed".into()))?,
+        None => operation.await,
+    }
+}
+
 /// `frostd` client for one member's app or the coordinator. Owns its own tokio runtime
 /// (same block-on pattern as `setup_relay`) and a logged-in bearer token. Its address is
 /// the public half of its [`FrostdLoginKey`], whose secret only XEdDSA-signs the login
@@ -334,6 +351,7 @@ pub struct FrostdTransport {
     login: FrostdLoginKey,
     token: Option<Uuid>,
     payment: Option<PaymentEncryption>,
+    deadline: std::cell::Cell<Option<Instant>>,
 }
 
 // Wire types mirrored from `frost_client::api` (frostd speaks these). Kept local so poc
@@ -422,6 +440,7 @@ impl FrostdTransport {
             login,
             token: None,
             payment: None,
+            deadline: std::cell::Cell::new(None),
         };
         t.login()?;
         Ok(t)
@@ -440,6 +459,7 @@ impl FrostdTransport {
         self.runtime.block_on(Self::post::<serde_json::Value>(
             &self.client, format!("{}/send", self.base_url), self.token,
             json!({ "session_id": channel.session, "recipients": recipients, "msg": hex::encode(message) }),
+            self.deadline.get(),
         ))?;
         Ok(())
     }
@@ -449,26 +469,29 @@ impl FrostdTransport {
         url: String,
         token: Option<Uuid>,
         body: serde_json::Value,
+        deadline: Option<Instant>,
     ) -> Result<O, TransportError> {
-        let mut req = client.post(&url).json(&body);
-        if let Some(t) = token {
-            req = req.bearer_auth(t.to_string());
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| TransportError::Http(e.to_string()))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(TransportError::Server(format!("{status}: {text}")));
-        }
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| TransportError::Http(e.to_string()))?;
-        let text = if text.is_empty() { "null".into() } else { text };
-        serde_json::from_str(&text).map_err(|e| TransportError::Decode(e.to_string()))
+        before_deadline(deadline, async {
+            let mut req = client.post(&url).json(&body);
+            if let Some(t) = token {
+                req = req.bearer_auth(t.to_string());
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| TransportError::Http(e.to_string()))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(TransportError::Server(format!("{status}: {text}")));
+            }
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| TransportError::Http(e.to_string()))?;
+            let text = if text.is_empty() { "null".into() } else { text };
+            serde_json::from_str(&text).map_err(|e| TransportError::Decode(e.to_string()))
+        }).await
     }
 
     /// `challenge` → XEdDSA-sign it with the X25519 secret → `login`, caching the token.
@@ -480,7 +503,7 @@ impl FrostdTransport {
         let me = self.me.0;
         let token = self.runtime.block_on(async move {
             let ch: ChallengeOut =
-                Self::post(&client, format!("{base}/challenge"), None, json!({})).await?;
+                Self::post(&client, format!("{base}/challenge"), None, json!({}), None).await?;
             let signing = xeddsa::xed25519::PrivateKey::from(&*secret);
             // xeddsa 1.1.0's `CryptoRng` is the rand 0.10 trait shape; `rand_zp::rng()`
             // (the OS-seeded ThreadRng, a `CryptoRng`) satisfies it. poc aliases rand 0.10
@@ -496,6 +519,7 @@ impl FrostdTransport {
                     "pubkey": hex::encode(me),
                     "signature": hex::encode(sig),
                 }),
+                None,
             )
             .await?;
             Ok::<_, TransportError>(out.access_token)
@@ -509,6 +533,11 @@ impl Transport for FrostdTransport {
     type Error = TransportError;
     type Channel = FrostdChannel;
 
+    fn set_deadline(&self, deadline: Option<Instant>) -> bool {
+        self.deadline.set(deadline);
+        true
+    }
+
     fn open(&mut self, peers: &[Peer], message_count: u8) -> Result<FrostdChannel, TransportError> {
         let base = self.base_url.clone();
         let client = self.client.clone();
@@ -519,6 +548,7 @@ impl Transport for FrostdTransport {
             format!("{base}/create_new_session"),
             token,
             json!({ "pubkeys": pubkeys, "message_count": message_count }),
+            None,
         ))?;
         Ok(FrostdChannel {
             session: out.session_id,
@@ -566,6 +596,7 @@ impl Transport for FrostdTransport {
             format!("{base}/receive"),
             token,
             json!({ "session_id": channel.session, "as_coordinator": as_coordinator }),
+            self.deadline.get(),
         ))?;
         out.open(self.payment.as_ref())
     }
@@ -579,6 +610,7 @@ impl Transport for FrostdTransport {
             format!("{base}/close_session"),
             token,
             json!({ "session_id": channel.session }),
+            self.deadline.get(),
         ))?;
         Ok(())
     }

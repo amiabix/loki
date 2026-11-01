@@ -113,7 +113,13 @@ for _ in {1..40}; do
 done
 [[ "$ready" == true ]] || fail 'signers did not start'
 finished="$(api 1 POST /api/payment-finish "$(jq -nc --arg vault "$vault" --arg attempt "$attempt" '{vault:$vault,attempt:$attempt}')")" || fail finish
-txid="$(jq -er '.txid' <<<"$finished")" || fail txid
+for _ in {1..240}; do
+  jq -e '.phase == "broadcast" or .phase == "confirmed"' <<<"$finished" >/dev/null && break
+  jq -e '.phase == "expired"' <<<"$finished" >/dev/null && fail "payment expired: $finished"
+  sleep 5
+  finished="$(api 1 GET "/api/payment-session?vault=$vault&attempt=$attempt")" || fail 'finish status'
+done
+txid="$(jq -er '.txid' <<<"$finished")" || fail "background broadcast incomplete: $finished"
 echo "broadcast txid: $txid"
 verified="$(api 1 POST /api/payment-verify "$(jq -nc --arg vault "$vault" --arg attempt "$attempt" --arg txid "$txid" '{vault:$vault,attempt:$attempt,txid:$txid}')")" || fail verify
 jq -e '.phase == "broadcast" or .phase == "confirmed"' <<<"$verified" >/dev/null || fail "verify result: $verified"

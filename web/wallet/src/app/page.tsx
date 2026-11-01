@@ -1735,10 +1735,13 @@ function History({
   const finish = async (attempt: string) => {
     setFinishing(attempt); setErr(null);
     try {
-      const res = await api<{ phase: string; txid: string }>("payment-finish", { vault: vault.vault, attempt });
-      setTxids((p) => ({ ...p, [attempt]: res.txid }));
-      // start polling verify
-      setVerifying(attempt);
+      const res = await api<{ phase: string; txid: string | null }>("payment-finish", { vault: vault.vault, attempt });
+      const txid = res.txid;
+      if (txid) {
+        setTxids((p) => ({ ...p, [attempt]: txid }));
+        setVerifying(attempt);
+      }
+      // The existing history poll observes background signing, broadcast and confirmation.
     } catch (e) { setErr((e as Error).message); }
     finally { setFinishing(null); }
   };
@@ -1797,6 +1800,7 @@ function History({
                   {verified[p.attempt] ? "confirmed" : p.phase}
                 </span>
               </div>
+              {p.error && <p className="mt-2 text-xs text-amber">{p.error}</p>}
               <div className="flex gap-2 mt-3">
                 {p.phase === "signing" && !txid && <button
                   onClick={() => onReview(p.attempt)}
@@ -1807,10 +1811,10 @@ function History({
                 {p.ready_to_send && !txid && (
                   <button
                     onClick={() => finish(p.attempt)}
-                    disabled={finishing === p.attempt}
+                    disabled={finishing === p.attempt || p.finish_requested}
                     className="flex-1 rounded-full bg-mint/20 border border-mint/40 text-mint py-1.5 text-xs hover:bg-mint/30 transition disabled:opacity-40"
                   >
-                    {finishing === p.attempt ? "Broadcasting…" : "Broadcast →"}
+                    {finishing === p.attempt || p.finish_requested ? "Sending…" : "Broadcast →"}
                   </button>
                 )}
                 {txid && (
