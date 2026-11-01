@@ -15,31 +15,38 @@ umask 077
 POC="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$POC/signer-app/out/LokiSigner.app/Contents/MacOS/LokiSigner"
 WEB="$POC/../web/wallet"
-DATA="$HOME/loki-enclave-local"
+NETWORK="${NETWORK:-regtest}"
+DATA="$HOME/loki-enclave-$NETWORK"
 LOG="$DATA/logs"
 OMARCHY="${OMARCHY:-omarchy}"      # ssh host: its lightwalletd (:9067) and frostd (:2744)
 OMARCHY_IP="${OMARCHY_IP:-100.83.113.38}"
 FROSTD="http://$OMARCHY_IP:2744"   # omarchy's frostd, reachable over Tailscale
+# regtest syncs omarchy's tunnelled lightwalletd; testnet uses the public one directly.
+if [[ "$NETWORK" == regtest ]]; then LWD="${LWD:-http://127.0.0.1:9067}"; else LWD="${LWD:-https://testnet.zec.rocks:443}"; fi
 
 [[ -x "$APP" ]] || { echo "build the signer app first: bash $POC/signer-app/build.sh" >&2; exit 1; }
 mkdir -p "$LOG"
 
-echo "[1/4] chain tunnel + relay reachability"
-pkill -f "ssh -N -L 9067" 2>/dev/null || true
-sleep 1
-# 9067 lightwalletd (balance sync) + 32805 faucet + 18232 node RPC (the UI fund button + manual funding)
-nohup ssh -N -L 9067:127.0.0.1:9067 -L 32805:127.0.0.1:32805 -L 18232:127.0.0.1:18232 "$OMARCHY" >"$LOG/tunnel.log" 2>&1 & disown
-sleep 4
+echo "[1/4] relay reachability + (regtest) chain tunnel"
 nc -z -G3 "$OMARCHY_IP" 2744 || { echo "omarchy frostd unreachable at $FROSTD"; exit 1; }
-nc -z -G3 127.0.0.1 9067 || echo "  warning: lightwalletd tunnel down — ceremony still works, funding won't"
+if [[ "$NETWORK" == regtest ]]; then
+  pkill -f "ssh -N -L 9067" 2>/dev/null || true
+  sleep 1
+  # 9067 lightwalletd (balance sync) + 32805 faucet + 18232 node RPC (the UI fund button + manual funding)
+  nohup ssh -N -L 9067:127.0.0.1:9067 -L 32805:127.0.0.1:32805 -L 18232:127.0.0.1:18232 "$OMARCHY" >"$LOG/tunnel.log" 2>&1 & disown
+  sleep 4
+  nc -z -G3 127.0.0.1 9067 || echo "  warning: lightwalletd tunnel down — ceremony still works, funding won't"
+else
+  echo "  $NETWORK: lightwalletd = $LWD (public, no tunnel); frostd over Tailscale"
+fi
 
 echo "[2/4] two Enclave signers (shares sealed in the Secure Enclave)"
 pkill -f "LokiSigner serve" 2>/dev/null || true
 sleep 1
 PEERS="--peer 1=http://127.0.0.1:3601 --peer 2=http://127.0.0.1:3602"
 for i in 1 2; do
-  nohup "$APP" serve --data "$DATA/$i" --port $((3600+i)) --network regtest \
-    --lightwalletd-url http://127.0.0.1:9067 --frostd-url "$FROSTD" \
+  nohup "$APP" serve --data "$DATA/$i" --port $((3600+i)) --network "$NETWORK" \
+    --lightwalletd-url "$LWD" --frostd-url "$FROSTD" \
     $PEERS >"$LOG/signer$i.log" 2>&1 & disown
 done
 sleep 8
