@@ -154,6 +154,25 @@ fn save_payment(data: &Path, pass: &str, p: &Payment) -> Result<(), String> {
     save_record(&payment_dir(data, &p.vault)?, &format!("{}.json", p.attempt), pass, p)
 }
 
+#[derive(Default)]
+pub(super) struct ExpiryTip {
+    checked: Option<Instant>,
+    height: Option<u64>,
+}
+
+impl ExpiryTip {
+    fn check(&mut self, expiry: u32, fetch: impl FnOnce() -> Result<u64, String>) -> Result<(), String> {
+        if self.height.is_some_and(|height| height >= u64::from(expiry)) { return Err("payment expired".into()); }
+        if self.checked.is_none_or(|checked| checked.elapsed() >= Duration::from_secs(60)) {
+            // Throttle failed probes too, so the next drive can exchange signatures during an outage.
+            self.checked = Some(Instant::now());
+            self.height = Some(fetch().map_err(|_| DRIVE_YIELDED.to_owned())?);
+        }
+        if self.height.is_some_and(|height| height >= u64::from(expiry)) { return Err("payment expired".into()); }
+        Ok(())
+    }
+}
+
 // A separate sealed transcript for each role, bound to this exact relay session and intent.
 fn signing_run<'a>(st: &'a Shared, data: &'a Path, pass: &'a str, p: &'a Payment, role: &'a str)
     -> Result<SigningRun<'a>, String>
@@ -170,10 +189,8 @@ fn signing_run<'a>(st: &'a Shared, data: &'a Path, pass: &'a str, p: &'a Payment
     } else { Progress::default() };
     let deadline = Instant::now() + Duration::from_secs(30);
     let rt = runtime()?;
-    let channel = rt.block_on(lightwalletd_endpoint(url(st)?)?
-        .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(10)).connect())
-        .map_err(|e| format!("expiry connection: {e}"))?;
-    let mut client = Lightwalletd::new(channel);
+    let endpoint = lightwalletd_endpoint(url(st)?)?
+        .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(10));
     SigningRun::new(progress, SIGNING_WINDOW,
         move |progress| save_record(&dir, &file, pass, &(&binding, progress)),
         move || {
@@ -182,12 +199,18 @@ fn signing_run<'a>(st: &'a Shared, data: &'a Path, pass: &'a str, p: &'a Payment
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() { return Err(DRIVE_YIELDED.into()); }
-            let height = rt.block_on(async {
-                tokio::time::timeout(remaining, client.get_latest_block(ChainSpec {})).await
-            }).map_err(|_| DRIVE_YIELDED.to_owned())?
-                .map_err(|e| format!("payment expiry height: {e}"))?.into_inner().height;
-            if height >= u64::from(p.expiry_height) { return Err("payment expired".into()); }
-            Ok(())
+            let mut tip = match st.payment_tip.try_lock() {
+                Ok(tip) => tip,
+                Err(std::sync::TryLockError::WouldBlock) => return Err(DRIVE_YIELDED.into()),
+                Err(error) => return Err(error.to_string()),
+            };
+            tip.check(p.expiry_height, || rt.block_on(async {
+                tokio::time::timeout(remaining.min(Duration::from_secs(10)), async {
+                    let channel = endpoint.connect().await.map_err(|e| e.to_string())?;
+                    Lightwalletd::new(channel).get_latest_block(ChainSpec {}).await
+                        .map(|reply| reply.into_inner().height).map_err(|e| e.to_string())
+                }).await.map_err(|e| e.to_string())?
+            }))
         }).map(|run| run.with_drive_limit(deadline.saturating_duration_since(Instant::now())))
 }
 
@@ -1662,6 +1685,50 @@ mod tests {
             token: "test".into(), frostd_url: "http://127.0.0.1:2744".into(), peers: BTreeMap::new(),
             loopback_peers: false,
         }))
+    }
+
+    #[test]
+    fn timed_out_payment_expiry_probe_yields_and_resumes() {
+        // Accept TCP connections without answering the HTTP/2 handshake.
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let data = std::env::temp_dir().join(format!("loki-payment-expiry-{}", Uuid::new_v4()));
+        let mut st = test_state();
+        std::sync::Arc::get_mut(&mut st).unwrap().config.lightwalletd =
+            Some(format!("http://{}", stalled.local_addr().unwrap()));
+        *st.session.blocking_write() = Some(super::super::state::Session {
+            data: data.clone(), passphrase: Zeroizing::new("pass".into()),
+        });
+        let mut p = payment_fixture();
+        p.approval_requested = true;
+        p.approval_started = true;
+        let before = serde_json::to_value(&p).unwrap();
+        let result = signing_run(&st, &data, "pass", &p, "signer").map(|_| ());
+        assert_eq!(result, Err(DRIVE_YIELDED.into()));
+        assert!(apply_signing_result(&mut p, 1, false, result));
+        assert_eq!(serde_json::to_value(&p).unwrap(), before);
+        let dir = payment_dir(&data, &p.vault).unwrap();
+        let file = format!("{}.signer.sealed", p.attempt);
+        let saved = dir.read_sealed(&file, "pass").unwrap();
+        for role in ["signer", "coordinator"] {
+            assert!(signing_run(&st, &data, "pass", &p, role).is_ok(), "retry probed again");
+        }
+        assert_eq!(dir.read_sealed(&file, "pass").unwrap(), saved);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn payment_expiry_tip_is_cached_and_refreshes_at_the_expiry_boundary() {
+        let mut tip = ExpiryTip::default();
+        assert!(tip.check(100, || Ok(99)).is_ok());
+        assert!(tip.check(100, || panic!("fresh tip fetched again")).is_ok());
+        assert_eq!(tip.check(99, || panic!("cached expiry ignored")), Err("payment expired".into()));
+        tip.checked = Some(Instant::now() - Duration::from_secs(60));
+        assert_eq!(tip.check(100, || Err(tonic::Status::deadline_exceeded("Timeout expired").to_string())),
+            Err(DRIVE_YIELDED.into()));
+        assert!(tip.check(100, || panic!("failed probe retried without cooldown")).is_ok());
+        assert_eq!(tip.check(99, || panic!("last good tip lost")), Err("payment expired".into()));
+        tip.checked = Some(Instant::now() - Duration::from_secs(60));
+        assert_eq!(tip.check(100, || Ok(100)), Err("payment expired".into()));
     }
 
     #[test]
