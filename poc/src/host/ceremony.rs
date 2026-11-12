@@ -1393,6 +1393,7 @@ mod tests {
         };
         save(&data, "pass", &c).unwrap();
         let st = std::sync::Arc::new(AppState::new(Config {
+            registration: None,
             bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data, port: 3001, network: "regtest".into(),
             lightwalletd: None, transport: "local".into(), secure_element: "software".into(),
@@ -1849,6 +1850,7 @@ mod tests {
         };
         save(&data, "pass", &ceremony).unwrap();
         let st = std::sync::Arc::new(AppState::new(Config {
+            registration: None,
             bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: data.clone(), port: 3001, network: "regtest".into(),
             lightwalletd: None, transport: "local".into(), secure_element: "software".into(), operator_bundle: None, nonce_witnesses: None,
@@ -1879,6 +1881,7 @@ mod tests {
         let mut peers = BTreeMap::new();
         peers.insert(1u16, "http://127.0.0.1:3601".to_string());
         let st = std::sync::Arc::new(AppState::new(Config {
+            registration: None,
             bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: data.clone(),
             port: 3602,
@@ -1934,6 +1937,7 @@ mod tests {
         let data = std::env::temp_dir().join(format!("loki-ceremony-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&data).unwrap();
         let st = std::sync::Arc::new(AppState::new(Config {
+            registration: None,
             bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: data.clone(),
             port: 3001,

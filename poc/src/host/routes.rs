@@ -43,6 +43,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/unlock", post(unlock))
         .route("/api/lock", post(lock))
         .route("/api/status", get(status))
+        .route("/api/registration", get(registration))
         .route("/api/create", post(ceremony::create))
         .route("/api/join", post(ceremony::join))
         .route("/api/enroll", post(ceremony::enroll))
@@ -73,7 +74,46 @@ pub fn router(state: Shared) -> Router {
         .route("/api/device-login", post(device::login))
         .route("/api/device-revoke", post(device::revoke))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
+        .layer(middleware::from_fn_with_state(state.clone(), browser_origin))
         .with_state(state)
+}
+
+/// Only the explicitly paired browser origin can read this device's API. The process
+/// capability is still required; CORS never authorizes a member action on its own.
+async fn browser_origin(State(st): State<Shared>, req: Request, next: Next) -> Response {
+    let origin = req.headers().get("origin").cloned();
+    if let Some(origin) = &origin {
+        let allowed = st.config.registration.as_ref().map(|c| c.coordinator.as_str());
+        if allowed.is_none() || origin.to_str().ok() != allowed {
+            return err(StatusCode::FORBIDDEN, "browser origin is not paired").into_response();
+        }
+    }
+    let mut response = if req.method() == axum::http::Method::OPTIONS {
+        let method = req.headers().get("access-control-request-method").and_then(|v| v.to_str().ok());
+        let headers = req.headers().get("access-control-request-headers").and_then(|v| v.to_str().ok()).unwrap_or("");
+        if origin.is_none() || !matches!(method, Some("GET" | "POST"))
+            || headers.split(',').any(|h| !matches!(h.trim().to_ascii_lowercase().as_str(), "" | "content-type" | "x-loki-token")) {
+            return err(StatusCode::FORBIDDEN, "unsupported browser request").into_response();
+        }
+        StatusCode::NO_CONTENT.into_response()
+    } else { next.run(req).await };
+    if let Some(origin) = origin {
+        let headers = response.headers_mut();
+        headers.insert("access-control-allow-origin", origin);
+        headers.insert("access-control-allow-methods", "GET, POST".parse().unwrap());
+        headers.insert("access-control-allow-headers", "content-type, x-loki-token".parse().unwrap());
+        headers.insert("access-control-allow-private-network", "true".parse().unwrap());
+        headers.insert("vary", "Origin".parse().unwrap());
+    }
+    response.headers_mut().insert("cache-control", "no-store".parse().unwrap());
+    response
+}
+
+async fn registration(State(st): State<Shared>) -> Reply {
+    match st.registration.read().await.as_ref() {
+        Some(member) => ok(json!(member)),
+        None => err(StatusCode::CONFLICT, "device has not self-registered"),
+    }
 }
 
 /// Local member endpoints require the process token. Peer protocol handlers
@@ -203,6 +243,7 @@ mod tests {
 
     fn state(data: &Path) -> Shared {
         std::sync::Arc::new(AppState::new(Config {
+            registration: None,
             bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: data.to_path_buf(), port: 3001, network: "regtest".into(),
             lightwalletd: None, transport: "local".into(), secure_element: "software".into(),
@@ -210,6 +251,35 @@ mod tests {
             development_http: false, token: "test".into(),
             frostd_url: "http://127.0.0.1:2744".into(), peers: BTreeMap::new(), loopback_peers: false,
         }))
+    }
+
+    #[tokio::test]
+    async fn direct_device_requests_require_pairing_and_exact_browser_origin() {
+        use tonic::codegen::Service;
+        let mut st = state(Path::new("/unused"));
+        std::sync::Arc::get_mut(&mut st).unwrap().config.registration = Some(super::super::RegistrationConfig {
+            coordinator: "http://localhost:3001".into(), slot: None,
+            passphrase_file: Path::new("/unused").into(), name: "Member".into(),
+        });
+        let mut app = router(st);
+        for (origin, capability, expected) in [
+            ("http://localhost:3001", Some("test"), StatusCode::OK),
+            ("http://localhost:3001", None, StatusCode::UNAUTHORIZED),
+            ("http://evil.example", Some("test"), StatusCode::FORBIDDEN),
+        ] {
+            let mut request = Request::builder().uri("/api/status").header("origin", origin);
+            if let Some(value) = capability { request = request.header("x-loki-token", value); }
+            let response = app.call(request.body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), expected);
+            if origin == "http://localhost:3001" {
+                assert_eq!(response.headers()["access-control-allow-origin"], origin);
+            }
+        }
+        let request = Request::builder().method("OPTIONS").uri("/api/status")
+            .header("origin", "http://localhost:3001").header("access-control-request-method", "GET")
+            .header("access-control-request-headers", "x-loki-token")
+            .body(axum::body::Body::empty()).unwrap();
+        assert_eq!(app.call(request).await.unwrap().status(), StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]

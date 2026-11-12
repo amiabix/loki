@@ -1,5 +1,3 @@
-import { memberForSession, sessionId } from "@/lib/session";
-
 // Loopback regtest services on the deploy host. Overridable via env for other setups.
 const THS = process.env.THS_URL ?? "http://127.0.0.1:32805";
 const RPC = process.env.RPC_URL ?? "http://127.0.0.1:18232";
@@ -7,12 +5,13 @@ const RPC_AUTH = "Basic " + Buffer.from("unused:unused").toString("base64");
 
 /**
  * POST { address } → send regtest test funds to a vault address from the local THS faucet, then
- * mine a few blocks so the note confirms. Only a signed-in tester can call it; the faucet/RPC are
- * loopback-only on the deploy host and never exposed to the browser. Regtest only.
+ * mine a few blocks so the note confirms. Opt-in local development only; accepts public addresses and no member credentials.
  */
 export async function POST(req: Request) {
-  if (memberForSession(sessionId(req.headers.get("cookie"))) === null) {
-    return Response.json({ error: "not signed in" }, { status: 401 });
+  const origin = new URL(req.url);
+  if (process.env.LOKI_DEV_FAUCET !== "1" || !["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname)
+    || req.headers.get("origin") !== origin.origin) {
+    return Response.json({ error: "local development faucet is disabled" }, { status: 403 });
   }
   let address: unknown;
   try {

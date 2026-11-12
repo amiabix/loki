@@ -1,10 +1,12 @@
-//! The per-member HTTP coordinator. Account + hosted-vault ceremony + multi-party payment
-//! for the web UI, driving the audited library in-process (see `loki_poc::host`).
+//! The member-owned HTTP device. Local profile + vault ceremony + multi-party payment,
+//! driving the audited library in-process (see `loki_poc::host`). Never launched by the web.
 //!
 //!   loki_member_app --data <dir> --port <n> [--network testnet] [--lightwalletd-url <url>]
 //!       [--frostd-url <url>] [--peer <slot=baseurl>]...
 //!       [--bind <IP>] [--advertise-url <url>]
 //!       [--secure-element <software|apple>]
+//!       [--coordinator-url <origin> --local-passphrase-file <path>
+//!        --registration-slot <public-slot> --profile-name <name>]
 //!       [--transport hosted --operator-bundle <cbor> --operator-key <hex>
 //!        --enrollment-issuer <path> --development-http]
 

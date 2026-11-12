@@ -1,14 +1,9 @@
 #!/usr/bin/env bash
-# Local Enclave wallet on this Mac: 2 native signers whose FROST shares live in the Secure
-# Enclave (Face ID), behind the web wallet — the browser only ever talks to localhost, so no
-# mixed-content and no NAT. The relay (omarchy's frostd) and the regtest chain + funds
-# (omarchy's lightwalletd, tunnelled) are shared with the hosted demo — frostd sessions are
-# keyed by participant pubkey, so there's nothing to isolate.
-#
-#   bash poc/scripts/enclave_local.sh         # start/restart the stack
-#   open http://localhost:3001
-#
-# Data (sealed shares) persists in ~/loki-enclave-local across restarts. Delete it for a clean slate.
+# S4a co-located development stack. The web publishes a public roster; N separately
+# launched member processes own local unlock files, device keys and browser pairing links.
+# Same-machine demo only: the OS account still controls all processes (not independent users).
+# bash poc/scripts/enclave_local.sh [member-count, default 2]
+# Fresh member state lives under ~/loki-enclave-<network>/members; old hosted data is untouched.
 set -euo pipefail
 umask 077
 
@@ -47,36 +42,47 @@ else
   echo "  $NETWORK: lightwalletd = $LWD (public, no tunnel); frostd over Tailscale"
 fi
 
-echo "[3/4] signer registry (restore existing signers; signup spawns new ones)"
-pkill -f "LokiSigner serve" 2>/dev/null || true
-pkill -f "next dev -p 3001" 2>/dev/null || true
-pkill -f "next-server" 2>/dev/null || true
-sleep 1
-REG="$DATA/registry.json"
-[[ -e "$REG" ]] || { printf '{"access":[]}' > "$REG"; chmod 600 "$REG"; }
-
+echo "[3/4] keyless web wallet (localhost:3001)"
+MEMBERS="${1:-2}"
+[[ "$MEMBERS" =~ ^[1-9][0-9]*$ && "$MEMBERS" -le 16 ]] || { echo 'member count must be 1..16' >&2; exit 1; }
+[[ -w /dev/tty ]] || { echo 'run in a terminal so recovery words and pairing links stay out of logs' >&2; exit 1; }
+REG="$DATA/public-roster.json"
+[[ -e "$REG" ]] || printf '{"access":[]}\n' > "$REG"
 cd "$WEB"
-[[ -d node_modules/next ]] || npm install --no-audit --no-fund --silent
-# Signup and restart spawn the signed Enclave app ($APP serve --secure-element apple) on $NETWORK, so every
-# member's FROST share is sealed in this Mac's Secure Enclave. Loopback peers are allowed off-regtest.
-export LOKI_MEMBER_APP_BIN="$APP" LOKI_SIGNER_SERVE=1 LOKI_SECURE_ELEMENT=apple
-export LOKI_NETWORK="$NETWORK" LOKI_LOOPBACK_PEERS=1 LOKI_DATA="$DATA" LOKI_REGISTRY="$REG"
-export LIGHTWALLETD_URL="$LWD" FROSTD_URL="$FROSTD"
-node --experimental-strip-types scripts/respawn-signers.mjs
+[[ -d node_modules/next ]] || { echo 'install the existing wallet dependencies first' >&2; exit 1; }
+# No signer binary, data root, unlock credential or capability is configured in Next.
+if ! nc -z -G1 127.0.0.1 3001; then
+  LOKI_REGISTRY="$REG" LOKI_DEV_FAUCET=1 nohup npx next dev --hostname localhost -p 3001 >"$LOG/web.log" 2>&1 &
+  echo "$!" > "$LOG/web.pid"
+fi
+for ((i=0; i<60; i++)); do
+  if curl -fsS --max-time 2 http://localhost:3001/api/members >/dev/null; then break; fi
+  sleep 1
+done
+curl -fsS --max-time 5 http://localhost:3001/api/members >/dev/null
 
-echo "[4/4] web wallet (localhost:3001)"
-nohup npx next dev -p 3001 >"$LOG/web.log" 2>&1 & disown
-sleep 10
-curl -s -m6 -o /dev/null -w "  web http %{http_code}\n" http://127.0.0.1:3001/ || true
-
+echo "[4/4] $MEMBERS member-owned signer processes"
+for ((slot=1; slot<=MEMBERS; slot++)); do
+  if nc -z -G1 127.0.0.1 "$((3600 + slot))"; then
+    echo "Member port $((3600 + slot)) is already in use; leaving that process alone."
+    continue
+  fi
+  # stdout goes only to the member terminal: recovery words must not land in coordinator logs.
+  (
+    trap '' HUP
+    export NETWORK FROSTD_URL="$FROSTD" LWD LOKI_MEMBER_APP_BIN="$APP"
+    export LOKI_MEMBER_DATA="$DATA/members" LOKI_COORDINATOR=http://localhost:3001
+    exec bash "$POC/scripts/member_local.sh" "$slot"
+  ) >/dev/tty 2>"$LOG/member-$slot.log" &
+  echo "$!" > "$LOG/member-$slot.pid"
+done
 cat <<EOF
 
-=== LOCAL ENCLAVE WALLET ($NETWORK) UP ===
-Open:  http://localhost:3001
-
-  Tab 1 (normal window): create account -> create vault
-  Tab 2 (private window): create account -> join with tab 1's invite
-Every signup's FROST share is sealed in THIS Mac's Secure Enclave; unlock + signing prompt Face ID.
-Network: $NETWORK (vault addresses are $([[ $NETWORK == regtest ]] && echo uregtest1 || echo utest1)...). Fund the address from an external $NETWORK source.
-Logs: $LOG
+Open http://localhost:3001 in one tab per member. Wait for each member's local pairing link
+(and Enclave consent prompt), save its recovery words privately, then paste its link into its tab.
+Create a vault in one tab; join using the invite in the other. DKG, approvals and signing
+run on the member processes, talking to frostd directly. Never paste a link into a URL bar.
+After logout: stop that member process and rerun member_local.sh with the same data/config.
+Existing hosted registry/data was not migrated or deleted. Public roster: $REG
+Member errors: $LOG/member-<slot>.log; web log: $LOG/web.log
 EOF

@@ -1,9 +1,16 @@
 import { connection } from "next/server";
-import { slots } from "@/lib/members";
+import { readRegistrationBody, registerMember, slots } from "@/lib/members";
 
-/** GET → the signer slots and whether each is still unclaimed. Public: no port/token/name. */
 export async function GET() {
-  // Queries the member apps per request — opt out of build-time prerendering.
   await connection();
-  return Response.json({ slots: await slots() });
+  return Response.json({ slots: slots() }, { headers: { "Cache-Control": "no-store" } });
+}
+
+export async function POST(req: Request) {
+  try {
+    const body = await readRegistrationBody(req);
+    return Response.json({ member: await registerMember(body, new URL(req.url).origin) });
+  } catch (error) {
+    return Response.json({ error: (error as Error).message }, { status: 400 });
+  }
 }

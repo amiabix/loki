@@ -73,13 +73,7 @@ impl DeviceRegistry {
         if !self.outstanding.remove(challenge) {
             return Err("unknown or already-used login challenge".into());
         }
-        let vk =
-            VerifyingKey::from_sec1_bytes(device_pub).map_err(|e| format!("bad device key: {e}"))?;
-        let sig = Signature::from_der(signature)
-            .or_else(|_| Signature::from_slice(signature))
-            .map_err(|e| format!("bad signature encoding: {e}"))?;
-        vk.verify(challenge, &sig)
-            .map_err(|_| "login signature does not verify".to_string())
+        verify_device_signature(device_pub, challenge, signature)
     }
 
     /// Revoke a compromised device. Its future logins fail; re-keying the vault to retire its
@@ -89,6 +83,16 @@ impl DeviceRegistry {
             *active = false;
         }
     }
+}
+
+/// Shared P-256 verifier for login nonces and domain-separated registration transcripts.
+/// Apple signs messages with ECDSA/SHA-256; accept its DER and the fixed-width encoding.
+pub fn verify_device_signature(device_pub: &[u8], message: &[u8], signature: &[u8]) -> Result<(), String> {
+    let vk = VerifyingKey::from_sec1_bytes(device_pub).map_err(|e| format!("bad device key: {e}"))?;
+    let sig = Signature::from_der(signature)
+        .or_else(|_| Signature::from_slice(signature))
+        .map_err(|e| format!("bad signature encoding: {e}"))?;
+    vk.verify(message, &sig).map_err(|_| "device signature does not verify".to_string())
 }
 
 #[cfg(test)]
@@ -112,6 +116,16 @@ mod tests {
     fn sign(sk: &SigningKey, challenge: &[u8; 32]) -> Vec<u8> {
         let sig: Signature = sk.sign(challenge);
         sig.to_der().as_bytes().to_vec()
+    }
+
+    #[test]
+    fn device_signature_binds_the_registration_transcript() {
+        let (sk, public) = device();
+        let message = b"loki-member-registration-v1\ncoordinator\n1\nidentity\nrelay\nendpoint";
+        let sig: Signature = sk.sign(message);
+        assert!(verify_device_signature(&public, message, sig.to_der().as_bytes()).is_ok());
+        assert!(verify_device_signature(&public, b"changed endpoint", sig.to_der().as_bytes()).is_err());
+        assert!(verify_device_signature(&device().1, message, sig.to_der().as_bytes()).is_err());
     }
 
     #[test]

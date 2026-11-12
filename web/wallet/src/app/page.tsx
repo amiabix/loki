@@ -7,17 +7,16 @@ import {
   api,
   ApiError,
   fund,
-  login,
+  pairDevice,
+  forgetPairing,
   logout,
   pendingApprovals,
   recoveryRestore,
   recoverySetup,
   recoveryStatus,
-  signup,
   type PendingApproval,
 } from "@/lib/api";
 import { invitePreview, paymentLabel, rememberedVaultSlot, rememberVaultSlot } from "@/lib/wallet-ui";
-import * as passkey from "@/lib/passkey";
 import { toggleTheme, useIsDark } from "@/lib/theme";
 import { useCeremonyStatus, usePayments, useStatus } from "@/lib/hooks";
 import type {
@@ -70,7 +69,7 @@ type View =
 // ─── root ─────────────────────────────────────────────────────────────────────
 
 export default function App() {
-  // null = still checking the session cookie; false = show login; true = signed in.
+  // null = still checking the device session; false = show login; true = signed in.
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [view, setView] = useState<View>({ id: "home" });
@@ -108,7 +107,7 @@ export default function App() {
 
   // Same desync can bite mid-use (the host restarts after sign-in): a later status comes back
   // "locked", or an action 401s with "profile is locked"/"not signed in". Bounce to Login
-  // rather than surface a cryptic error — re-entering the passphrase unlocks the host again.
+  // rather than surface a cryptic error — unlocking locally reconnects the device.
   useEffect(() => {
     const lockedPhase = status?.phase === "locked" || status?.phase === "new_profile";
     if (authed === true && lockedPhase) {
@@ -130,10 +129,8 @@ export default function App() {
   }, []);
 
   const signOut = async () => {
-    await logout();
-    // Keep the remembered identity so logging back in shows "Welcome back" + passphrase,
-    // instead of stranding a returning member as a brand-new signup. A shared/other person
-    // uses "Not {name}? Start over" on the login screen to drop it.
+    const locked = await logout();
+    setSessionError(locked ? null : "Pairing cleared. The device could not be locked remotely; lock or stop it locally.");
     setView({ id: "home" });
     setAuthed(false);
   };
@@ -144,9 +141,10 @@ export default function App() {
       <p className="mt-3 text-sm text-muted">We couldn’t check your session. Your account may still be signed in.</p>
       <ErrMsg msg={sessionError} />
       <Btn className="mt-4" onClick={checkSession}>Retry connection</Btn>
+      <button className="mt-3 min-h-11 text-sm text-mint" onClick={() => { forgetPairing(); setSessionError(null); setAuthed(false); }}>Forget pairing and connect a device</button>
     </GlassCard>
   ) : <Splash sub="Connecting…" />}</FullScreen>;
-  if (!authed) return <Login onLoggedIn={() => { setAuthed(true); refreshStatus(); }} />;
+  if (!authed) return <Login notice={sessionError} onLoggedIn={() => { setAuthed(true); refreshStatus(); }} />;
 
   const network = status?.network ?? "testnet";
   const profile = status?.profile;
@@ -482,258 +480,36 @@ function Splash({ sub }: { sub: string }) {
   );
 }
 
-function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
-  const [me, setMe] = useState<{ slot: number; name: string } | null>(null); // this browser's identity
-  const [name, setName] = useState("");
-  const [passphrase, setPassphrase] = useState("");
+function Login({ onLoggedIn, notice }: { onLoggedIn: () => void; notice: string | null }) {
+  const [link, setLink] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const [bio, setBio] = useState(false);
-  const [enableBio, setEnableBio] = useState(true);
-  const [usePass, setUsePass] = useState(false);
-  const [recoveryWords, setRecoveryWords] = useState<string[] | null>(null);
-  const [copiedWords, setCopiedWords] = useState(false);
-  const [copyError, setCopyError] = useState<string | null>(null);
-  const [returning, setReturning] = useState(false);
-  const [accountId, setAccountId] = useState("");
-  // Device setup is informational; hosted signup still uses the existing server signer.
-  const [signerChoice, setSignerChoice] = useState<"hosted" | "device">("hosted");
-  const copyWords = async () => {
-    try {
-      setCopyError(null);
-      await navigator.clipboard.writeText(recoveryWords?.join(" ") ?? "");
-      setCopiedWords(true);
-      setTimeout(() => setCopiedWords(false), 1500);
-    } catch {
-      setCopyError("Copy failed. Select the words above to copy manually, or write them down in order.");
-    }
-  };
-
-  useEffect(() => {
-    setBio(passkey.supported());
-    try {
-      const raw = localStorage.getItem("loki_me");
-      if (raw) setMe(JSON.parse(raw));
-    } catch {}
-  }, []);
-
-  const claiming = !me && !returning;
-  const enteredId = Number(accountId);
-  const member = me?.slot ?? (returning && Number.isSafeInteger(enteredId) && enteredId > 0 ? enteredId : null);
-  const hasKey = bio && member !== null && !claiming && passkey.hasPasskey(member);
-  const touchId = hasKey && !usePass;
-
-  const remember = (slot: number, nm: string) => {
-    try { localStorage.setItem("loki_me", JSON.stringify({ slot, name: nm })); } catch {}
-    setMe({ slot, name: nm });
-  };
-  const forget = () => {
-    try { localStorage.removeItem("loki_me"); } catch {}
-    setMe(null); setUsePass(false); setPassphrase(""); setName(""); setReturning(false); setErr(null);
-  };
-
-  const done = (fn: () => Promise<string[] | null | undefined | void>) => async () => {
+  const connect = async () => {
     setBusy(true); setErr(null);
     try {
-      const words = await fn();
-      if (words?.length) {
-        setRecoveryWords(words);
-        setPassphrase("");
-      } else {
-        onLoggedIn();
-      }
-    }
-    catch (e) { setErr((e as Error).message); }
+      const member = await pairDevice(link);
+      sessionStorage.setItem("loki_me", JSON.stringify({ slot: member.slot }));
+      setLink("");
+      onLoggedIn();
+    } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
   };
-
-  const ready = (claiming || member !== null) && !!passphrase && (!claiming || !!name.trim());
-  const submit = done(async () => {
-    let words: string[] | null | undefined;
-    let registeredMember = member;
-    if (claiming) {
-      const res = await signup(name, passphrase);
-      words = res.recovery_words;
-      registeredMember = res.member;
-      remember(res.member, name);
-    } else if (member !== null) {
-      await login(member, passphrase);
-      if (!me) remember(member, `Account ${member}`);
-    }
-    if (bio && enableBio && !hasKey && registeredMember !== null) {
-      await passkey.enable(registeredMember, passphrase, claiming ? name : me?.name).catch(() => {});
-    }
-    return words;
-  });
-  const bioSignIn = done(async () => {
-    if (member === null) throw new Error("signer unavailable");
-    await login(member, await passkey.unlock(member));
-    if (!me) remember(member, `Account ${member}`);
-  });
-
-  if (recoveryWords) {
-    return (
-      <FullScreen calm>
-        <div className="panel max-h-[calc(100dvh-3rem)] w-full max-w-lg overflow-y-auto px-6 py-8 text-center">
-          <h1 className="text-2xl font-semibold">Save your recovery phrase</h1>
-          <p className="mt-3 text-sm text-muted">
-            Write these 24 words down in order and keep them somewhere private. They restore
-            your vault shares from stored backups after signing in. Phrase-only account recovery
-            is not available here. They are shown only once — save them and never share them.
-          </p>
-          <p className="mt-3 text-sm">Account number: <strong className="select-all font-mono">{me?.slot}</strong>. Save this with your login details for another browser.</p>
-          <div className="mb-3 mt-6 rounded-xl border border-[var(--border)] bg-white/60 p-3">
-            <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-left font-mono text-xs sm:grid-cols-3">
-              {recoveryWords.map((word, i) => (
-                <span key={i}><span className="text-muted">{i + 1}.</span> {word}</span>
-              ))}
-            </div>
-            <p className="mt-3 text-left text-xs text-amber">Clipboard apps, browser extensions, or synced devices may read copied words. Writing them down offline is safer.</p>
-            <button
-              onClick={copyWords}
-              className="btn-glass mt-3 w-full rounded-full px-3 py-2 text-sm"
-            >
-              {copiedWords ? "✓ Copied to clipboard" : "Copy phrase"}
-            </button>
-          </div>
-          <ErrMsg msg={copyError} />
-          <Btn onClick={() => { setRecoveryWords(null); onLoggedIn(); }}>
-            I&apos;ve written them down
-          </Btn>
-        </div>
-      </FullScreen>
-    );
-  }
-
-  return (
-    <FullScreen calm={returning}>
-      <div className="panel w-full max-w-md px-6 py-8 text-center [overflow-wrap:anywhere] sm:px-10 sm:py-10">
-        <div className="mb-8">
-          <div className="font-display text-5xl font-semibold tracking-tight">Loki</div>
-          <p className="eyebrow mt-2.5">
-            Shielded multisig
-          </p>
-        </div>
-
-        <h1 className="mb-3 text-xl font-semibold text-foreground/90">
-          {claiming ? (
-            "Create your account"
-          ) : returning && !me ? "Recover account access" : (
-            <>
-              Welcome back, <span className="text-mint">{me?.name}</span>
-            </>
-          )}
-        </h1>
-        {claiming && (
-          <div className="mb-5 grid grid-cols-2 gap-2 text-left">
-            <button
-              type="button"
-              aria-pressed={signerChoice === "hosted"}
-              onClick={() => setSignerChoice("hosted")}
-              className={`glass rounded-2xl p-3 text-left transition ${signerChoice === "hosted" ? "border-mint/60 ring-1 ring-mint/30" : "hover:border-mint/30"}`}
-            >
-              <div className="text-xs font-medium text-foreground">Hosted signer</div>
-              <div className="mt-0.5 text-[11px] text-muted">Server-hosted · no install</div>
-            </button>
-            <button
-              type="button"
-              aria-pressed={signerChoice === "device"}
-              onClick={() => setSignerChoice("device")}
-              className={`glass rounded-2xl p-3 text-left transition ${signerChoice === "device" ? "border-mint/60 ring-1 ring-mint/30" : "hover:border-mint/30"}`}
-            >
-              <div className="text-xs font-medium text-foreground">My device 🔒</div>
-              <div className="mt-0.5 text-[11px] text-muted">Unavailable here</div>
-            </button>
-          </div>
-        )}
-        {claiming && signerChoice === "hosted" && (
-          <p className="mb-6 text-xs leading-relaxed text-muted">
-            Testnet demo — <span className="text-amber">not real funds</span>. A server-launched signer
-            process holds your FROST share. The host operator can access it. Your passphrase is sent
-            to that server to unlock the signer; this browser does not hold the share.
-          </p>
-        )}
-
-        {returning && !me && (
-          <div className="mb-5 space-y-3 text-left text-sm text-muted">
-            <p>Sign in with your account number and passphrase. Find the number in your saved login details or a browser where you are still signed in. If you cannot find it, ask the operator who provided this Loki instance to identify your existing account.</p>
-            <p>To restore a share after signing in, open its vault → Recovery → Restore access. You need your original 24 words and that account’s stored vault backup. This app cannot reset a lost passphrase or recover an account from words alone. Do not send your words or passphrase to the operator.</p>
-            <label className="block text-xs">Account number
-              <input inputMode="numeric" autoComplete="username" value={accountId} onChange={(e) => setAccountId(e.target.value)} className="glass mt-1.5 w-full rounded-full px-5 py-3" />
-            </label>
-          </div>
-        )}
-        <div className="space-y-4">
-          {claiming && signerChoice === "device" ? (
-            <div className="rounded-2xl border border-mint/30 bg-mint/5 p-4 text-left text-xs leading-relaxed text-muted">
-              <p className="mb-2 text-sm font-medium text-foreground">Device signer setup is unavailable here</p>
-              <p>The native Secure Enclave option protects the key that unwraps your share, with Face ID / Touch ID when biometric protection is configured. The FROST share is decrypted into signer process memory during signing. FROST signing does not happen inside the Enclave.</p>
-              <p className="mt-3">This web app cannot connect a signer on your own device. Select Hosted signer to continue with the server-hosted testnet demo.</p>
-            </div>
-          ) : touchId ? (
-            <Btn onClick={bioSignIn} disabled={busy}>
-              {busy ? "Confirm with Face ID…" : "Unlock with Face ID"}
-            </Btn>
-          ) : (
-            <>
-              {claiming && (
-                <label className="block text-left text-xs text-muted">
-                  Your name
-                  <input
-                    placeholder="Your name"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    autoComplete="name"
-                    className="glass mt-1.5 w-full rounded-full px-5 py-3 text-left outline-none"
-                  />
-                </label>
-              )}
-              <label className="block text-left text-xs text-muted">
-                {claiming ? "Choose a passphrase" : "Passphrase"}
-                <input
-                  type="password"
-                  placeholder={claiming ? "Choose a passphrase" : "Passphrase"}
-                  value={passphrase}
-                  onChange={(e) => setPassphrase(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && ready && !busy && submit()}
-                  autoComplete={claiming ? "new-password" : "current-password"}
-                  className="glass mt-1.5 w-full rounded-full px-5 py-3 text-left outline-none"
-                />
-              </label>
-              {bio && !hasKey && (
-                <label className="flex min-h-11 cursor-pointer items-center gap-3 text-left text-xs text-muted">
-                  <input className="h-4 w-4 shrink-0" type="checkbox" checked={enableBio} onChange={(e) => setEnableBio(e.target.checked)} />
-                  Unlock with Face ID / Touch ID next time
-                </label>
-              )}
-              <Btn onClick={submit} disabled={!ready || busy}>
-                {busy ? "Working…" : claiming ? "Create account →" : "Sign in →"}
-              </Btn>
-            </>
-          )}
-        </div>
-
-        <ErrMsg msg={err} />
-
-        {claiming && <button onClick={() => { setReturning(true); setErr(null); setPassphrase(""); }} className="mt-5 min-h-11 text-sm text-mint">Already have an account? Recover</button>}
-        {returning && !me && <button onClick={forget} className="mt-3 min-h-11 text-sm text-muted">Back to create account</button>}
-        {(touchId || me) && (
-          <div className="mt-7 flex flex-col items-center gap-1 border-t border-[var(--border)] pt-4 text-sm text-muted">
-            {touchId && (
-              <button onClick={() => setUsePass(true)} className="min-h-11 px-2 transition hover:text-mint">
-                Use passphrase instead
-              </button>
-            )}
-            {!claiming && (
-              <button onClick={forget} className="min-h-11 px-2 transition hover:text-mint">
-                Not {me?.name}? Start over
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-    </FullScreen>
-  );
+  return <FullScreen calm>
+    <div className="panel w-full max-w-md px-6 py-8 sm:px-10">
+      <div className="font-display text-center text-5xl font-semibold tracking-tight">Loki</div>
+      <h1 className="mb-3 mt-8 text-xl font-semibold">Connect your member device</h1>
+      <p className="mb-4 text-sm text-muted">Start your signer locally, create or unlock its profile there, and let it register its public identity. Paste its local pairing link below. Each browser tab pairs with one member.</p>
+      <p className="mb-5 text-xs text-amber">S4a development pairing only. Use this with the local demo on your own machine. Cross-device pairing and the native app flow arrive in S4b. The web server holds only a public roster; this tab holds your device session.</p>
+      <label className="block text-xs text-muted">Local pairing link
+        <input type="password" value={link} autoComplete="off" spellCheck={false}
+          onChange={(e) => setLink(e.target.value)} onKeyDown={(e) => e.key === "Enter" && !busy && link && connect()}
+          placeholder="http://127.0.0.1:3601/#…" className="glass mb-4 mt-2 w-full rounded-full px-5 py-3" />
+      </label>
+      <Btn disabled={busy || !link.trim()} onClick={connect}>{busy ? "Connecting…" : "Pair this tab"}</Btn>
+      <ErrMsg msg={err ?? notice} />
+      <p className="mt-4 text-xs text-muted">After logout or a device restart, unlock locally and paste the current link again. Keep the link private.</p>
+    </div>
+  </FullScreen>;
 }
 
 // Describe protection on the signer host, not custody inside this browser.
@@ -743,11 +519,11 @@ function SecureStorageBadge({ se }: { se?: string }) {
     <span
       className="pill text-[11px] text-muted"
       title={enclave
-        ? "The signer host’s Secure Enclave protects the unwrapping key. The share enters process memory during signing; the host operator can access it."
-        : "Your share is passphrase-sealed on the signer host. The host operator can access it."}
+        ? "Your device’s Secure Enclave protects the wrapping key; signing requires local consent. The share enters device process memory during signing."
+        : "Software development signer: local sealed storage, without hardware isolation."}
     >
       <span className={`dot ${enclave ? "bg-mint text-mint" : "bg-amber text-amber"}`} />
-      {enclave ? "Enclave-protected wrapping key" : "Passphrase-sealed on host"}
+      {enclave ? "Enclave-protected wrapping key" : "Software device storage"}
     </span>
   );
 }
@@ -755,9 +531,9 @@ function SecureStorageBadge({ se }: { se?: string }) {
 function AccountNumber() {
   const [id, setId] = useState<number | null>(null);
   useEffect(() => {
-    try { setId(JSON.parse(localStorage.getItem("loki_me") ?? "null")?.slot ?? null); } catch {}
+    try { setId(JSON.parse(sessionStorage.getItem("loki_me") ?? "null")?.slot ?? null); } catch {}
   }, []);
-  return id ? <p className="mb-5 text-xs text-muted">Account number: <span className="select-all font-mono">{id}</span> · Save this for sign-in on another browser.</p> : null;
+  return id ? <p className="mb-5 text-xs text-muted">Account number: <span className="select-all font-mono">{id}</span> · Public roster slot; pair each browser tab locally.</p> : null;
 }
 
 // ─── home ─────────────────────────────────────────────────────────────────────
@@ -1038,7 +814,7 @@ function CeremonyView({
         <p className="mb-6 text-sm text-foreground/90">
           {secureElement === "apple"
             ? "The signer host’s Secure Enclave protects the unwrapping key. Your share enters process memory during signing; it is not hardware-contained FROST signing."
-            : "Your share is passphrase-sealed on the signer host. The host operator can access it."}
+            : "Software development signer: local sealed storage, without hardware isolation."}
         </p>
         <div className="mb-8 flex justify-center"><SecureStorageBadge se={secureElement} /></div>
         <Btn onClick={onDone}>Go to vault →</Btn>

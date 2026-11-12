@@ -1,6 +1,6 @@
-//! The per-member HTTP coordinator (axum). One process per member: it fronts the account
-//! and hosted-vault ceremony (and, later, payment) for the web UI, driving the audited
-//! library in-process. All library calls run on `spawn_blocking` because the hosted relay
+//! The member-owned HTTP device (axum). One process per member, started locally by
+//! that member. Profile unlock, custody, ceremony and payment signing stay here; the web
+//! coordinator only publishes public artifacts. This process drives the audited library. All library calls run on `spawn_blocking` because the hosted relay
 //! stack blocks on its own runtime (see `setup_relay::shared_runtime`).
 
 mod ceremony;
@@ -8,12 +8,14 @@ mod device;
 mod payment;
 mod nonce_witness;
 mod recovery;
+mod registration;
 #[cfg(test)]
 mod repair;
 mod routes;
 mod state;
 
 pub use state::Config;
+pub use registration::RegistrationConfig;
 pub use nonce_witness::WitnessConfig;
 
 /// Parse member-app CLI args into a `Config`. Shared by the `loki_member_app` bin and the native
@@ -52,6 +54,7 @@ pub fn config_from_args(args: &[String]) -> Result<Config, String> {
     }
     Ok(Config {
         data, port, bind,
+        registration: RegistrationConfig::from_args(args, flag("--development-http"))?,
         advertise_url: value("--advertise-url"),
         network: value("--network").unwrap_or_else(|| "regtest".into()),
         lightwalletd: value("--lightwalletd-url"),
@@ -85,8 +88,13 @@ pub fn run(config: Config) -> Result<(), String> {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| format!("bind {addr}: {e}"))?;
-        // The web proxy injects X-Loki-Token; this line is what the launcher parses.
-        println!("Signer: http://{addr}/#{}", state.config.token);
+        registration::start(&state).await?;
+        // Member-local output only. Paste into a local browser tab; never send to the coordinator.
+        if let Some(launch) = &state.config.registration {
+            println!("{} ({}) — Local pairing: http://{addr}/#{}", launch.name, state.config.data.display(), state.config.token);
+        } else {
+            println!("Signer: http://{addr}/#{}", state.config.token);
+        }
         ceremony::spawn_auto_resume(state.clone());
         payment::spawn_auto_resume(state.clone());
         axum::serve(listener, routes::router(state))

@@ -8,6 +8,7 @@ use crate::signer::secure_element::{SecureElement, SoftwareSecureElement, Wrappe
 
 /// Launch configuration for one member coordinator (one process per member).
 pub struct Config {
+    pub registration: Option<super::RegistrationConfig>,
     pub data: PathBuf,
     pub port: u16,
     pub bind: std::net::IpAddr,
@@ -138,6 +139,7 @@ impl Session {
 
 pub struct AppState {
     pub config: Config,
+    pub(super) registration: RwLock<Option<super::registration::PublicMember>>,
     pub session: RwLock<Option<Session>>,
     pub ceremony: std::sync::Mutex<()>,
     pub payment: std::sync::Mutex<()>,
@@ -153,6 +155,7 @@ impl AppState {
     pub fn new(config: Config) -> Self {
         Self {
             config,
+            registration: RwLock::new(None),
             session: RwLock::new(None),
             ceremony: std::sync::Mutex::new(()),
             payment: std::sync::Mutex::new(()),
@@ -173,6 +176,7 @@ mod tests {
 
     fn config(secure_element: &str) -> Config {
         Config {
+            registration: None,
             bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: PathBuf::new(), port: 3001, network: "regtest".into(),
             lightwalletd: None, transport: "local".into(), secure_element: secure_element.into(),

@@ -1,96 +1,83 @@
-/**
- * Call a member_app endpoint through the server-side proxy. The browser sends only its httpOnly
- * session cookie (automatically, same-origin); the proxy resolves the member and injects the
- * token. No member id, slug, or token is ever handled client-side.
- */
+"use client";
+
+/** A paired tab calls its member device directly. No member capability goes to Next. */
 export class ApiError extends Error {
-  constructor(message: string, public status: number) { super(message); }
+  status: number;
+  constructor(message: string, status: number) { super(message); this.status = status; }
+}
+export type Slot = { slot: number; signing_pubkey: string; relay_pubkey: string; advertise_url: string };
+type Pairing = { endpoint: string; capability: string };
+const PAIRING = "loki_device_session";
+function paired(): Pairing | null {
+  if (typeof window === "undefined") return null;
+  const raw = sessionStorage.getItem(PAIRING);
+  return raw ? JSON.parse(raw) as Pairing : null;
 }
 
 export async function api<T = unknown>(path: string, body?: unknown): Promise<T> {
-  const headers: Record<string, string> = {};
+  const session = paired();
+  if (!session) throw new ApiError("Pair your local member device", 401);
+  if (!/^[a-z][a-z0-9-]*(\?[^#]*)?$/.test(path)) throw new Error("invalid device API path");
+  const headers: Record<string, string> = { "X-Loki-Token": session.capability };
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch(`/api/u/${path}`, {
-    method: body === undefined ? "GET" : "POST",
-    headers,
+  const res = await fetch(`${session.endpoint}/api/${path}`, {
+    method: body === undefined ? "GET" : "POST", headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    credentials: "omit", redirect: "error", cache: "no-store",
   });
   const text = await res.text();
   const data = text ? JSON.parse(text) : {};
   if (!res.ok) {
-    const message = data.error ?? `${path} failed (${res.status})`;
-    // The host session (authoritative) is gone — the member's process locked/restarted, or the
-    // cookie no longer resolves. Signal the app globally so ANY action (not just the status
-    // poll) routes back to Login, where re-entering the passphrase re-unlocks the host.
-    if (res.status === 401 && /locked|not signed in/i.test(message) && typeof window !== "undefined") {
-      window.dispatchEvent(new Event("loki:auth-lost"));
-    }
-    throw new ApiError(message, res.status);
+    if (res.status === 401) window.dispatchEvent(new Event("loki:auth-lost"));
+    throw new ApiError(data.error ?? `${path} failed (${res.status})`, res.status);
   }
   return data as T;
 }
 
-export type Slot = { id: number; available: boolean };
-
-/** The signer slots and whether each is still unclaimed. */
 export async function listSlots(): Promise<Slot[]> {
-  const res = await fetch("/api/members");
-  return ((await res.json()).slots ?? []) as Slot[];
+  const res = await fetch("/api/members", { cache: "no-store" });
+  if (!res.ok) throw new Error("could not read public roster");
+  return (await res.json()).slots as Slot[];
 }
 
-async function post(path: string, body: unknown, fallback: string): Promise<Response> {
-  const res = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    throw new Error(data.error ?? fallback);
+/** shortcut: explicit loopback pairing for S4a; replace with native pairing in S4b. */
+export async function pairDevice(link: string): Promise<Slot> {
+  const url = new URL(link.trim());
+  if (url.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(url.hostname)
+    || !url.port || Number(url.port) < 1024 || url.pathname !== "/" || url.search || url.username || url.password
+    || !/^#[A-Za-z0-9_-]{43}$/.test(url.hash)) throw new Error("Paste the local pairing link printed by your member process");
+  const previous = sessionStorage.getItem(PAIRING);
+  sessionStorage.setItem(PAIRING, JSON.stringify({ endpoint: url.origin, capability: url.hash.slice(1) }));
+  try {
+    const member = await api<Slot>("registration");
+    const roster = await listSlots();
+    if (member.advertise_url !== url.origin || !roster.some((m) => m.slot === member.slot && m.signing_pubkey === member.signing_pubkey && m.relay_pubkey === member.relay_pubkey && m.advertise_url === member.advertise_url)) throw new Error("Device identity does not match the public roster; register the device first");
+    const status = await api<{ phase: string }>("status");
+    if (status.phase !== "home") throw new Error("Unlock the profile locally on your device, then pair again");
+    return member;
+  } catch (error) {
+    if (previous) sessionStorage.setItem(PAIRING, previous); else sessionStorage.removeItem(PAIRING);
+    throw error;
   }
-  return res;
+}
+export function forgetPairing(): void {
+  sessionStorage.removeItem(PAIRING);
+  sessionStorage.removeItem("loki_me");
+}
+export async function logout(): Promise<boolean> {
+  try { if (paired()) await api("lock", {}); return true; }
+  catch { return false; }
+  finally { forgetPairing(); }
 }
 
-/** Register a new hosted signer. Passphrase leaves the page only here. */
-export async function signup(name: string, passphrase: string): Promise<{ member: number; recovery_words?: string[] | null }> {
-  const res = await post("/api/signup", { name, passphrase }, "could not create signer");
-  return res.json();
-}
-
-/** Sign back in to an already-claimed slot. Passphrase leaves the page only in this POST body. */
-export async function login(member: number, passphrase: string): Promise<void> {
-  await post("/api/login", { member, passphrase }, "invalid login");
-}
-
-export async function logout(): Promise<void> {
-  await fetch("/api/logout", { method: "POST" });
-}
-
-/** Send regtest test funds to a vault address (faucet + mine), server-side on the deploy host. */
+/** Development faucet accepts only a public regtest address. */
 export async function fund(address: string): Promise<void> {
-  await post("/api/fund", { address }, "could not request funds");
+  const res = await fetch("/api/fund", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ address }) });
+  if (!res.ok) throw new Error((await res.json()).error ?? "could not request funds");
 }
-
 export type RecoveryStatus = { recovery_identity: boolean; recovery_backup: boolean };
-
-/** Whether this member has a recovery identity, and whether this vault has a stored backup. */
-export function recoveryStatus(vault: string): Promise<RecoveryStatus> {
-  return api(`recovery-status?vault=${vault}`);
-}
-
-/** Establish the recovery identity; returns the 24 words ONCE (never stored server-side). */
-export function recoverySetup(): Promise<{ words: string }> {
-  return api("recovery-setup", {});
-}
-
-/** Rebuild this member's vault share from its recovery backup using the 24 words. */
-export function recoveryRestore(vault: string, words: string): Promise<{ restored: boolean }> {
-  return api("recovery-restore", { vault, words });
-}
-
+export function recoveryStatus(vault: string): Promise<RecoveryStatus> { return api(`recovery-status?vault=${vault}`); }
+export function recoverySetup(): Promise<{ words: string }> { return api("recovery-setup", {}); }
+export function recoveryRestore(vault: string, words: string): Promise<{ restored: boolean }> { return api("recovery-restore", { vault, words }); }
 export type PendingApproval = { attempt: string; amount_zat: string; recipient: string; proposer: number };
-
-/** Payments another member proposed that are awaiting THIS member's approval. */
-export function pendingApprovals(vault: string): Promise<{ pending: PendingApproval[] }> {
-  return api(`pending?vault=${vault}`);
-}
+export function pendingApprovals(vault: string): Promise<{ pending: PendingApproval[] }> { return api(`pending?vault=${vault}`); }

@@ -1,109 +1,82 @@
-import { test } from "node:test";
-import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { Server } from "node:net";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import * as members from "../src/lib/members.ts";
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import * as members from '../src/lib/members.ts';
 
-test("failed registration preserves the registry and releases the registration lock", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "loki-registration-"));
-  process.env.LOKI_DATA = join(dir, "data");
-  process.env.LOKI_REGISTRY = join(dir, "registry.json");
-  process.env.LOKI_MEMBER_APP_BIN = join(dir, "missing-binary");
-  const original = JSON.stringify({ access: [{ id: 91, port: 41234, token: "existing" }] });
-  writeFileSync(process.env.LOKI_REGISTRY, original);
+const origin = 'http://localhost:3001';
+function device(slot) {
+  const identity = generateKeyPairSync('ed25519');
+  const key = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const jwk = key.publicKey.export({ format: 'jwk' });
+  const device_pubkey = Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x, 'base64url'), Buffer.from(jwk.y, 'base64url')]).toString('hex');
+  const input = { ...(slot ? { slot } : {}), signing_pubkey: identity.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex'), relay_pubkey: randomBytes(32).toString('hex'), advertise_url: 'http://127.0.0.1:3601', device_pubkey,
+    authorization: sign(null, Buffer.from(device_pubkey, 'hex'), identity.privateKey).toString('hex') };
+  return { input, key };
+}
+function response(d, challenge, changed = {}) {
+  const input = { ...d.input, ...changed };
+  const message = ['loki-member-registration-v1', origin, input.slot ?? 0, input.signing_pubkey, input.relay_pubkey, input.advertise_url, input.device_pubkey, challenge].join('\n');
+  return { ...input, challenge, signature: sign('sha256', Buffer.from(message), d.key.privateKey).toString('hex') };
+}
+
+test('device self-registration binds identity, endpoint and slot; consumes challenges across reloads', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loki-roster-'));
+  process.env.LOKI_REGISTRY = join(dir, '.access.json');
   try {
-    assert.equal(typeof members.registerMember, "function");
-    for (let i = 0; i < 2; i++) {
-      await assert.rejects(members.registerMember("Test", "passphrase"), { code: "ENOENT" });
-      assert.equal(readFileSync(process.env.LOKI_REGISTRY, "utf8"), original);
-      assert.equal(members.memberById(91).token, "existing");
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+    assert.equal(typeof members.issueRegistrationChallenge, 'function', 'device challenge endpoint is required');
+    const d = device();
+    const challenge = await members.issueRegistrationChallenge(d.input, origin);
+    const member = await members.registerMember(response(d, challenge.challenge), origin);
+    assert.deepEqual(Object.keys(member).sort(), ['advertise_url', 'relay_pubkey', 'signing_pubkey', 'slot']);
+    assert.equal(member.slot, 1);
+    assert.deepEqual(members.memberById(1), member);
+    assert.deepEqual(JSON.parse(readFileSync(process.env.LOKI_REGISTRY)), { access: [member] });
+    await assert.rejects(members.registerMember(response(d, challenge.challenge), origin), /challenge/);
+    const reloaded = await import(`../src/lib/members.ts?restart=${Date.now()}`);
+    const pending = await members.issueRegistrationChallenge(d.input, origin);
+    assert.equal((await reloaded.registerMember(response(d, pending.challenge), origin)).slot, 1);
+    const tampered = await members.issueRegistrationChallenge(d.input, origin);
+    await assert.rejects(members.registerMember(response(d, tampered.challenge, { advertise_url: 'http://127.0.0.1:3602' }), origin), /registration|challenge/);
+    const foreign = device(1);
+    await assert.rejects(members.issueRegistrationChallenge(foreign.input, origin), /slot/);
+    await assert.rejects(members.issueRegistrationChallenge({ ...d.input, authorization: '00'.repeat(64) }, origin), /authorization/);
+    await assert.rejects(members.issueRegistrationChallenge({ ...d.input, passphrase: 'never accept' }, origin), /field/);
+  } finally { rmSync(dir, { recursive: true, force: true }); delete process.env.LOKI_REGISTRY; }
 });
 
-test("respawn refuses a missing profile without changing member data or leaving the lock", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "loki-respawn-"));
-  process.env.LOKI_DATA = join(dir, "data");
-  process.env.LOKI_REGISTRY = join(dir, "registry.json");
-  const memberDir = join(process.env.LOKI_DATA, "91");
-  mkdirSync(memberDir, { recursive: true });
-  writeFileSync(join(memberDir, "member.log"), "previous launch\n");
-  const original = JSON.stringify({ access: [{ id: 91, port: 41234, token: "existing" }] });
-  writeFileSync(process.env.LOKI_REGISTRY, original);
-  try {
-    assert.equal(typeof members.respawnSigners, "function");
-    for (let i = 0; i < 2; i++) {
-      await assert.rejects(members.respawnSigners(), { code: "ENOENT", path: join(memberDir, "profile", "profile.sealed") });
-      assert.equal(readFileSync(process.env.LOKI_REGISTRY, "utf8"), original);
-      assert.equal(readFileSync(join(memberDir, "member.log"), "utf8"), "previous launch\n");
-      assert(!existsSync(`${process.env.LOKI_REGISTRY}.lock`));
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test('registration bounds request bodies before parsing', async () => {
+  assert.equal(typeof members.readRegistrationBody, 'function');
+  const req = (body) => new Request('http://localhost:3001/api/members', { method: 'POST', body });
+  assert.deepEqual(await members.readRegistrationBody(req('{"slot":1}')), { slot: 1 });
+  await assert.rejects(members.readRegistrationBody(req(' '.repeat(4097))), /too large/);
 });
 
-test("startup script accepts an empty registry without a signer binary", () => {
-  const dir = mkdtempSync(join(tmpdir(), "loki-empty-registry-"));
-  const registry = join(dir, "registry.json");
-  const original = '{"access":[]}';
-  writeFileSync(registry, original);
+test('failed, expired and wrong-origin proofs cannot be replayed; allocations are serialized', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'loki-roster-proof-'));
+  process.env.LOKI_REGISTRY = join(dir, '.access.json');
   try {
-    execFileSync(process.execPath, ["--experimental-strip-types", fileURLToPath(new URL("../scripts/respawn-signers.mjs", import.meta.url))], {
-      env: { ...process.env, LOKI_REGISTRY: registry, LOKI_DATA: dir, LOKI_MEMBER_APP_BIN: join(dir, "missing-binary") },
-      stdio: "pipe",
-    });
-    assert.equal(readFileSync(registry, "utf8"), original);
-    assert(!existsSync(`${registry}.lock`));
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("signer restart forwards nonce witness flags only when configured", async (t) => {
-  // Port probing is unavailable in the sandbox; the child process and argv are real.
-  t.mock.method(Server.prototype, "listen", function (_port, _host, ready) { ready(); return this; });
-  t.mock.method(Server.prototype, "close", function (closed) { closed(); return this; });
-  const dir = mkdtempSync(join(tmpdir(), "loki-witness-flags-"));
-  const savedEnv = { ...process.env };
-  process.env.LOKI_DATA = dir;
-  process.env.LOKI_REGISTRY = join(dir, "registry.json");
-  process.env.LOKI_MEMBER_APP_BIN = join(dir, "signer.cjs");
-  mkdirSync(join(dir, "1", "profile"), { recursive: true });
-  writeFileSync(join(dir, "1", "profile", "profile.sealed"), "fixture");
-  writeFileSync(process.env.LOKI_MEMBER_APP_BIN, `#!/usr/bin/env node
-const { writeFileSync } = require("node:fs");
-const args = process.argv.slice(2);
-writeFileSync(process.env.LOKI_DATA + "/args.json", JSON.stringify(args));
-console.log("Signer: http://127.0.0.1:" + args[args.indexOf("--port") + 1] + "/#test-token");
-setInterval(() => {}, 1000);
-`, { mode: 0o700 });
-  try {
-    for (const configured of [false, true]) {
-      if (configured) process.env.LOKI_NONCE_WITNESSES = join(dir, "witnesses private.json");
-      else delete process.env.LOKI_NONCE_WITNESSES;
-      writeFileSync(process.env.LOKI_REGISTRY, JSON.stringify({ access: [{ id: 1, port: 41234, token: "old" }] }));
-      await members.respawnSigners();
-      try {
-        const args = JSON.parse(readFileSync(join(dir, "args.json"), "utf8"));
-        assert.equal(args.includes("--nonce-witnesses"), configured);
-        assert.equal(args.includes("--development-http"), configured);
-        if (configured) assert.equal(args[args.indexOf("--nonce-witnesses") + 1], process.env.LOKI_NONCE_WITNESSES);
-      } finally {
-        process.kill(members.memberById(1).pid, "SIGKILL");
-      }
-    }
-  } finally {
-    for (const key of ["LOKI_DATA", "LOKI_REGISTRY", "LOKI_MEMBER_APP_BIN", "LOKI_NONCE_WITNESSES"]) {
-      if (savedEnv[key] === undefined) delete process.env[key];
-      else process.env[key] = savedEnv[key];
-    }
-    rmSync(dir, { recursive: true, force: true });
-  }
+    const d = device();
+    let challenge = await members.issueRegistrationChallenge(d.input, origin);
+    await assert.rejects(members.registerMember({ ...response(d, challenge.challenge), signature: '00'.repeat(64) }, origin));
+    await assert.rejects(members.registerMember(response(d, challenge.challenge), origin), /challenge/);
+    challenge = await members.issueRegistrationChallenge(d.input, origin);
+    await assert.rejects(members.registerMember(response(d, challenge.challenge), 'https://other.example'), /challenge/);
+    challenge = await members.issueRegistrationChallenge(d.input, origin);
+    const pendingFile = process.env.LOKI_REGISTRY + '.challenges';
+    writeFileSync(pendingFile, JSON.stringify(JSON.parse(readFileSync(pendingFile)).map((c) => ({ ...c, expires: 0 }))));
+    await assert.rejects(members.registerMember(response(d, challenge.challenge), origin), /challenge/);
+    const devices = Array.from({ length: 6 }, () => device());
+    const pending = await Promise.all(devices.map((d) => members.issueRegistrationChallenge(d.input, origin)));
+    const registered = await Promise.all(devices.map((d, i) => members.registerMember(response(d, pending[i].challenge), origin)));
+    assert.equal(new Set(registered.map((m) => m.slot)).size, 6);
+    assert.equal(members.slots().length, 6);
+    const bad = { ...devices[0].input, relay_pubkey: '00'.repeat(32) };
+    await assert.rejects(members.issueRegistrationChallenge(bad, origin), /relay key/);
+    writeFileSync(process.env.LOKI_REGISTRY, JSON.stringify({ access: [{ id: 1, port: 3601, token: 'legacy' }] }));
+    assert.throws(() => members.slots(), /field/);
+    await assert.rejects(members.issueRegistrationChallenge(d.input, origin), /field/);
+  } finally { rmSync(dir, { recursive: true, force: true }); delete process.env.LOKI_REGISTRY; }
 });

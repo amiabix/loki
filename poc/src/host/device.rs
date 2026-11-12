@@ -1,4 +1,4 @@
-//! Coordinator wiring for device authentication (the daily-login half of the recovery flow).
+//! Member-local wiring for device authentication (the daily-login half of the recovery flow).
 //!
 //! A device holds a P-256 login key (the Secure Enclave key in the native signer). Loki
 //! recognises it by challenge/response: `GET /api/device-challenge` issues a random nonce, the

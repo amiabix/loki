@@ -1,4 +1,5 @@
-//! Hosted one-note payments. All wallet, frostd, proving, and broadcast work is blocking.
+//! Member-device payments. Share loading and signing execute in this member-owned process,
+//! never the web coordinator. All wallet, frostd, proving, and broadcast work is blocking.
 
 use std::{
     collections::BTreeMap,
@@ -2052,6 +2053,7 @@ mod tests {
 
     fn test_state() -> Shared {
         std::sync::Arc::new(super::super::state::AppState::new(super::super::state::Config {
+            registration: None,
             bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: PathBuf::new(), port: 3701, network: "regtest".into(), lightwalletd: None,
             transport: "local".into(), secure_element: "software".into(), operator_bundle: None, nonce_witnesses: None,
