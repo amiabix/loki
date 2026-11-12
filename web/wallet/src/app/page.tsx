@@ -1792,9 +1792,10 @@ function History({
             <GlassCard key={p.attempt}>
               <div className="flex items-start justify-between gap-3 mb-2">
                 <div className="min-w-0">
-                  <p className="text-xs text-muted">{p.amount_is_net ? "Net outflow" : p.direction === "received" ? "Received" : "Payment"}</p>
+                  <p className="text-xs text-muted">{p.direction === "received" ? "Received" : p.amount_is_net ? "Net outflow" : "Sent"}</p>
                   {p.recipient && <p className="font-mono text-xs text-muted break-all">{short(p.recipient, 14, 8)}</p>}
                   <p className="font-mono text-sm mt-0.5">{zatToTaz(p.amount_zat)} TAZ</p>
+                  {p.fee_zat && <p className="text-[11px] text-muted mt-0.5">+ fee {zatToTaz(p.fee_zat)} TAZ</p>}
                 </div>
                 <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium shrink-0 ${PHASE_PILL[p.phase] ?? "border border-white/15 text-muted"}`}>
                   {verified[p.attempt] ? "confirmed" : p.phase}

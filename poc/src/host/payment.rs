@@ -1292,12 +1292,23 @@ pub(super) async fn verify(State(st): State<Shared>, Json(body): Json<Value>) ->
 }
 
 fn history_view(history: &[crate::wallet_store::WalletTransaction], local: Vec<(Payment, bool)>) -> Value {
-    let mut out: Vec<Value> = history.iter().map(|tx| json!({
-        "attempt":tx.txid,"phase":if tx.mined_height.is_some() { "confirmed" } else { "broadcast" },
-        "recipient":tx.recipient,"amount_zat":tx.amount_zat.to_string(),"ready_to_send":false,
-        "txid":tx.txid,"signers":[],"direction":if tx.received { "received" } else { "sent" },
-        "amount_is_net":tx.amount_is_net,"mined_height":tx.mined_height
-    })).collect();
+    // Match each sent chain tx back to the local payment that produced it (same txid, or a shared
+    // input nullifier), so history can show the amount the user actually sent + recipient + fee
+    // instead of the net balance change — which, for a self-send, is only the fee.
+    let origin = |tx: &crate::wallet_store::WalletTransaction| local.iter().find(|(p, _)| {
+        p.txid.as_ref() == Some(&tx.txid) || p.note_selection.iter().any(|nf| tx.spent_nullifiers.contains(nf))
+    }).map(|(p, _)| p);
+    let mut out: Vec<Value> = history.iter().map(|tx| {
+        let sent = if tx.received { None } else { origin(tx) };
+        json!({
+            "attempt":tx.txid,"phase":if tx.mined_height.is_some() { "confirmed" } else { "broadcast" },
+            "recipient":sent.map(|p| p.recipient.clone()).unwrap_or_else(|| tx.recipient.clone()),
+            "amount_zat":sent.map(|p| p.amount_zat).unwrap_or(tx.amount_zat).to_string(),"ready_to_send":false,
+            "txid":tx.txid,"signers":[],"direction":if tx.received { "received" } else { "sent" },
+            "amount_is_net":if sent.is_some() { false } else { tx.amount_is_net },
+            "fee_zat":sent.map(|p| p.fee_zat.to_string()),"mined_height":tx.mined_height
+        })
+    }).collect();
     for (p, ready) in local {
         if history.iter().any(|tx| p.txid.as_ref() == Some(&tx.txid)
             || p.note_selection.iter().any(|nf| tx.spent_nullifiers.contains(nf))) {
@@ -1622,24 +1633,37 @@ mod tests {
     }
 
     #[test]
-    fn chain_history_is_identical_for_proposer_signer_and_nonparticipant() {
-        let mut p = payment_fixture();
+    fn chain_history_shares_ledger_facts_and_shows_the_sender_their_amount() {
+        let mut p = payment_fixture(); // amount 1, fee 1, recipient "test", spends note [3;32]
         let txid = hex::encode([9; 32]);
         let mut history = vec![crate::wallet_store::WalletTransaction {
             txid: txid.clone(), mined_height: Some(7), recipient: String::new(),
             amount_zat: 2, received: false, amount_is_net: true,
             spent_nullifiers: p.note_selection.clone(),
         }];
+        // A member without the local record sees the chain's net view (what left the wallet).
         let canonical = history_view(&history, vec![]);
         assert_eq!(canonical["payments"][0]["phase"], "confirmed");
         assert_eq!(canonical["payments"][0]["amount_zat"], "2");
-        assert_eq!(history_view(&history, vec![(p.clone(), true)]), canonical);
+        assert_eq!(canonical["payments"][0]["amount_is_net"], true);
+        // The sender (holding the payment record) sees the SAME tx — same id, phase, block —
+        // enriched with the amount + recipient + fee they actually authorized.
+        let mine = history_view(&history, vec![(p.clone(), true)]);
+        for k in ["txid", "phase", "mined_height", "direction"] {
+            assert_eq!(mine["payments"][0][k], canonical["payments"][0][k], "{k} must agree across members");
+        }
+        assert_eq!(mine["payments"][0]["amount_zat"], "1");
+        assert_eq!(mine["payments"][0]["recipient"], "test");
+        assert_eq!(mine["payments"][0]["amount_is_net"], false);
+        assert_eq!(mine["payments"][0]["fee_zat"], "1");
+        // A broadcast (not yet mined) tx reconciles against the local record — one row, no duplicate.
         p.phase = "broadcast".into();
         p.txid = Some(txid);
-        assert_eq!(history_view(&history, vec![(p.clone(), false)]), canonical);
         history[0].mined_height = None;
-        assert_eq!(history_view(&history, vec![(p, false)]), history_view(&history, vec![]));
-        assert_eq!(history_view(&history, vec![])["payments"][0]["phase"], "broadcast");
+        let bc = history_view(&history, vec![(p, false)]);
+        assert_eq!(bc["payments"].as_array().unwrap().len(), 1);
+        assert_eq!(bc["payments"][0]["phase"], "broadcast");
+        // A draft spending different notes stays its own pending row.
         let mut draft = payment_fixture();
         draft.note_selection = vec![hex::encode([8;32])];
         draft.phase = "draft".into();

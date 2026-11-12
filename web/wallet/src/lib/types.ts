@@ -53,6 +53,7 @@ export type Payment = {
   direction?: "sent" | "received";
   amount_is_net?: boolean;
   mined_height?: number | null;
+  fee_zat?: string | null;
 };
 
 export type PaymentReview = {
