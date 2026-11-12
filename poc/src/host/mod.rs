@@ -14,6 +14,7 @@ mod routes;
 mod state;
 
 pub use state::Config;
+pub use nonce_witness::WitnessConfig;
 
 /// Parse member-app CLI args into a `Config`. Shared by the `loki_member_app` bin and the native
 /// signer app's FFI `serve` entry point, so both build the member identically.

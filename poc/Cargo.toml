@@ -146,6 +146,10 @@ name = "loki_relay_member"
 path = "src/bin/loki_relay_member.rs"
 required-features = ["relay-communication"]
 
+[[example]]
+name = "provision_nonce_witnesses"
+required-features = ["relay-communication"]
+
 [dependencies.sha2]
 version = "=0.10.9"
 

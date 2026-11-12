@@ -24,3 +24,62 @@ saving a share requires a fresh signing attempt with fresh nonces. A locally sav
 share can still be resent. Pre-upgrade nonces lack the witness binding and are
 refused; start a fresh attempt. Do not reset a witness ledger while old nonce
 snapshots may exist.
+
+## Local Enclave demo
+
+Nonce witnesses use the Loki relay (`communication/relay`), whose `/v1/mailboxes`
+and signed nonce receipts are separate from frostd's session API. Two mailboxes on
+one relay do not satisfy the distinct key/run checks. The demo starts two Loki
+relay processes on `127.0.0.1:39101` and `127.0.0.1:39102`; frostd remains the
+existing message transport. No SSH or remote service is needed for the witnesses.
+
+From the repository root:
+
+```bash
+cd /Users/abix/Work/Zcash/Projects/loki-zcash-frost-worktrees/speedmaster
+# Builds the existing relay and provisioning example, starts both relays,
+# provisions one mailbox each, and prints the absolute witnesses.json path.
+LOKI_NONCE_WITNESSES="$(bash poc/scripts/nonce_witnesses.sh)" && export LOKI_NONCE_WITNESSES
+
+# Rebuild if the signed app predates the nonce-witness fix (requires Xcode signing).
+bash poc/signer-app/build.sh
+bash poc/scripts/enclave_local.sh
+open http://localhost:3001
+```
+
+Alternatively, `bash poc/scripts/enclave_local.sh` runs witness setup itself when
+`LOKI_NONCE_WITNESSES` is unset. An explicitly supplied path must already be
+provisioned with both relays running. Signup and restart forward
+`--nonce-witnesses "$LOKI_NONCE_WITNESSES" --development-http` to each signer;
+other launchers leave signer arguments unchanged when the variable is unset.
+The existing stack still needs its frostd and chain services.
+
+State lives in `~/loki-nonce-witnesses`, outside the signer profile directory.
+Pass a different persistent directory as the script's first argument if needed.
+Each `relay-{1,2}` root has its own key, run ID and random provisioning capability.
+The script initializes each with `--listen 127.0.0.1:39101` (or `39102`),
+`--total-bytes 67108864 --mailbox-bytes 67108864 --mailbox-count 1`, then uses
+`serve --root <root> --listen <address>`. Logs and PID files are beside the roots.
+It reuses running listeners only after the helper verifies the expected pins.
+
+To rerun just provisioning/verification after the relays are running:
+
+```bash
+cargo run --manifest-path poc/Cargo.toml --features relay-communication \
+  --example provision_nonce_witnesses -- --development-http \
+  --relay-root "$HOME/loki-nonce-witnesses/relay-1" \
+  --relay-root "$HOME/loki-nonce-witnesses/relay-2" \
+  --out "$HOME/loki-nonce-witnesses/witnesses.json"
+```
+
+The helper uses each root's existing `manifest` and raw 32-byte `provision.secret`,
+authenticates both relay identities, and writes the shared `WitnessConfig` schema
+with mode 0600. Interrupted provisioning resumes identical requests from
+`witnesses.json.pending`. Successful reruns validate and reuse the existing file
+and mailboxes. Keep this state private and persistent; do not delete, regenerate,
+or restore its ledgers with signer backups. A full 64 MiB ledger fails closed.
+Start a fresh signing attempt for pre-upgrade or already-claimed nonces.
+
+This is a local demo: both relays share the Mac's failure/rollback domain.
+Production requires two independently operated relays with separate durable
+storage outside the signer backup domain, accessed over HTTPS.

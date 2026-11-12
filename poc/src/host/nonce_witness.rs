@@ -7,14 +7,14 @@ use loki_relay_protocol::types::{RelayPin, RelayRoute};
 use crate::signing_session::{NonceWitness, WitnessPins};
 use zeroize::{Zeroize, Zeroizing};
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WitnessConfig {
-    endpoint: String,
-    key: [u8; 32],
-    run: [u8; 32],
-    mailbox: [u8; 32],
-    read: [u8; 32],
+pub struct WitnessConfig {
+    pub endpoint: String,
+    pub key: [u8; 32],
+    pub run: [u8; 32],
+    pub mailbox: [u8; 32],
+    pub read: [u8; 32],
 }
 
 impl Drop for WitnessConfig {
@@ -82,6 +82,34 @@ mod tests {
     #[test]
     fn hosted_signing_requires_external_witness_configuration() {
         assert!(RelayWitness::open(None, false).err().unwrap().contains("--nonce-witnesses"));
+    }
+
+    #[test]
+    fn provisioned_witness_json_round_trips_into_hosted_signing() {
+        let config = [1, 5].map(|n| WitnessConfig {
+            endpoint: "http://127.0.0.1:39101".into(), key: [n; 32],
+            run: [n + 1; 32], mailbox: [n + 2; 32], read: [n + 3; 32],
+        });
+        let raw = Zeroizing::new(serde_json::to_vec_pretty(&config).unwrap());
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), 2);
+        for (entry, n) in json.as_array().unwrap().iter().zip([1, 5]) {
+            assert_eq!(entry.as_object().unwrap().len(), 5);
+            for (field, value) in [("key", n), ("run", n + 1), ("mailbox", n + 2), ("read", n + 3)] {
+                assert_eq!(entry[field], serde_json::json!(vec![value; 32]));
+            }
+        }
+        let decoded: [WitnessConfig; 2] = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded[0].read, [4; 32]);
+        assert_eq!(decoded[1].read, [8; 32]);
+        let path = std::env::temp_dir().join(format!("loki-witness-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&path, &*raw).unwrap();
+        let witness = RelayWitness::open(Some(&path), true).unwrap();
+        assert_eq!(witness.pins(), [([1; 32], [2; 32], [3; 32]), ([5; 32], [6; 32], [7; 32])]);
+        assert_eq!(witness.routes[0].1.as_bytes(), &[4; 32]);
+        assert_eq!(witness.routes[1].1.as_bytes(), &[8; 32]);
+        assert!(RelayWitness::open(Some(&path), false).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

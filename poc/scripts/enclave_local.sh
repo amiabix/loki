@@ -27,7 +27,14 @@ if [[ "$NETWORK" == regtest ]]; then LWD="${LWD:-http://127.0.0.1:9067}"; else L
 [[ -x "$APP" ]] || { echo "build the signer app first: bash $POC/signer-app/build.sh" >&2; exit 1; }
 mkdir -p "$LOG"
 
-echo "[1/4] relay reachability + (regtest) chain tunnel"
+echo "[1/4] local nonce witnesses"
+if [[ -z "${LOKI_NONCE_WITNESSES:-}" ]]; then
+  LOKI_NONCE_WITNESSES="$(bash "$POC/scripts/nonce_witnesses.sh")"
+fi
+[[ -r "$LOKI_NONCE_WITNESSES" ]] || { echo "Cannot read nonce witnesses: $LOKI_NONCE_WITNESSES" >&2; exit 1; }
+export LOKI_NONCE_WITNESSES
+
+echo "[2/4] relay reachability + (regtest) chain tunnel"
 nc -z -G3 "$OMARCHY_IP" 2744 || { echo "omarchy frostd unreachable at $FROSTD"; exit 1; }
 if [[ "$NETWORK" == regtest ]]; then
   pkill -f "ssh -N -L 9067" 2>/dev/null || true
@@ -40,7 +47,7 @@ else
   echo "  $NETWORK: lightwalletd = $LWD (public, no tunnel); frostd over Tailscale"
 fi
 
-echo "[2/3] signer registry (restore existing signers; signup spawns new ones)"
+echo "[3/4] signer registry (restore existing signers; signup spawns new ones)"
 pkill -f "LokiSigner serve" 2>/dev/null || true
 pkill -f "next dev -p 3001" 2>/dev/null || true
 pkill -f "next-server" 2>/dev/null || true
@@ -57,7 +64,7 @@ export LOKI_NETWORK="$NETWORK" LOKI_LOOPBACK_PEERS=1 LOKI_DATA="$DATA" LOKI_REGI
 export LIGHTWALLETD_URL="$LWD" FROSTD_URL="$FROSTD"
 node --experimental-strip-types scripts/respawn-signers.mjs
 
-echo "[3/3] web wallet (localhost:3001)"
+echo "[4/4] web wallet (localhost:3001)"
 nohup npx next dev -p 3001 >"$LOG/web.log" 2>&1 & disown
 sleep 10
 curl -s -m6 -o /dev/null -w "  web http %{http_code}\n" http://127.0.0.1:3001/ || true
