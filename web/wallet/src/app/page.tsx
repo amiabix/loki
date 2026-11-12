@@ -2,8 +2,6 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { BlackHoleBackground } from "@/components/BlackHoleBackground";
-import { OceanBackground } from "@/components/OceanBackground";
 import {
   api,
   fund,
@@ -134,7 +132,7 @@ export default function App() {
     setAuthed(false);
   };
 
-  if (authed === null) return <Splash sub="Connecting…" />;
+  if (authed === null) return <FullScreen><Splash sub="Connecting…" /></FullScreen>;
   if (!authed) return <Login onLoggedIn={() => { setAuthed(true); refreshStatus(); }} />;
 
   const network = status?.network ?? "testnet";
@@ -142,37 +140,31 @@ export default function App() {
 
   return (
     <>
-      {/* Immersive background: the galaxy, with the FFT ocean blending in once you're inside. */}
-      <BlackHoleBackground />
-      <OceanBackground />
-      <div className="scrim pointer-events-none fixed inset-0 -z-[5]" />
-
-      {/* top bar */}
-      <header className="fixed inset-x-0 top-0 z-30 flex items-center justify-between px-6 py-4">
+      <FloatingOrbs />
+      <header className="glass fixed inset-x-0 top-0 z-30 flex h-20 items-center justify-between gap-3 px-5 sm:px-10">
         <button
+          aria-label="Loki home"
           onClick={() => view.id !== "home" && setView({ id: "home" })}
-          className="text-sm font-semibold tracking-[0.3em] text-white/80 hover:text-white transition"
+          className="font-display min-h-11 shrink-0 text-lg font-extrabold tracking-[0.22em] text-[var(--ink)]"
         >
           LOKI
         </button>
-        <div className="flex items-center gap-3">
+        <div className="flex min-w-0 items-center gap-3 text-sm">
           {profile?.name && (
-            <span className="flex items-center gap-1.5 text-xs text-muted" title="Signed in">
-              <span className="h-1.5 w-1.5 rounded-full bg-mint" />
-              <span className="text-white/90">{profile.name}</span>
+            <span className="hidden min-w-0 items-center gap-1.5 text-muted sm:flex">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-mint" />
+              <span className="max-w-40 truncate" title={profile.name}>{profile.name}</span>
             </span>
           )}
-          <span className="rounded-full border border-amber/40 bg-amber/10 px-2.5 py-0.5 text-[11px] font-medium uppercase tracking-wider text-amber">
-            {network} — not real funds
+          <span className="eyebrow shrink-0 rounded-full border px-3 py-1" style={{ borderColor: "var(--border)" }}>
+            {network}
           </span>
-          <button onClick={signOut} className="text-xs text-muted hover:text-danger transition">
+          <button onClick={signOut} className="min-h-11 shrink-0 px-1 text-muted transition hover:text-danger">
             Log out
           </button>
         </div>
       </header>
-
-      {/* main view */}
-      <main className="flex min-h-dvh w-screen items-center justify-center overflow-y-auto px-6 py-20">
+      <main className="flex min-h-dvh w-full items-center justify-center overflow-y-auto px-5 py-24 sm:px-6">
         <Screen key={view.id}>
           <ViewRouter
             view={view}
@@ -196,7 +188,7 @@ function Screen({ children }: { children: React.ReactNode }) {
       initial={{ opacity: 0, y: 20 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.4, ease: "easeOut" }}
-      className="w-full max-w-xl"
+      className="screen-transition w-full min-w-0 max-w-xl [overflow-wrap:anywhere]"
     >
       {children}
     </motion.div>
@@ -221,19 +213,29 @@ function ViewRouter({
   onStatusRefresh: () => void;
 }) {
   if (statusError && !status) {
-    return <Splash sub={statusError} />;
+    return (
+      <GlassCard>
+        <h2 className="text-2xl font-semibold">Unable to load wallet</h2>
+        <ErrMsg msg={statusError} />
+        <p className="mt-3 text-sm text-muted">We’ll keep trying to reconnect.</p>
+      </GlassCard>
+    );
   }
 
   switch (view.id) {
     case "home":
+      if (!status) return <Splash sub="Loading your wallet…" />;
       return (
-        <Home
-          profile={profile}
-          vaults={status?.vaults ?? []}
-          secureElement={status?.secure_element}
-          onNavigate={onNavigate}
-          onRefresh={onStatusRefresh}
-        />
+        <>
+          {statusError && <div className="mb-4"><ErrMsg msg={statusError} /></div>}
+          <Home
+            profile={profile}
+            vaults={status?.vaults ?? []}
+            secureElement={status?.secure_element}
+            onNavigate={onNavigate}
+            onRefresh={onStatusRefresh}
+          />
+        </>
       );
     case "create-vault":
       return (
@@ -299,9 +301,9 @@ function ViewRouter({
 
 function Row({ label, value, mono }: { label: string; value: React.ReactNode; mono?: boolean }) {
   return (
-    <div className="flex items-start justify-between gap-4 border-b border-white/5 py-3 last:border-0">
+    <div className="flex flex-col gap-1 border-b border-[var(--border)] py-3 last:border-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
       <span className="shrink-0 text-sm text-muted">{label}</span>
-      <span className={`text-right text-sm ${mono ? "font-mono break-all" : ""}`}>{value}</span>
+      <span className={`min-w-0 text-sm [overflow-wrap:anywhere] sm:text-right ${mono ? "font-mono break-all" : ""}`}>{value}</span>
     </div>
   );
 }
@@ -319,27 +321,31 @@ function Btn({
   variant?: "mint" | "amber" | "danger" | "ghost";
   className?: string;
 }) {
-  const base = "w-full rounded-full px-7 py-3 font-medium transition disabled:opacity-40";
   const styles: Record<string, string> = {
-    mint: "bg-mint text-black hover:brightness-110 glow-mint",
-    amber: "bg-amber/20 text-amber border border-amber/40 hover:bg-amber/30",
-    danger: "bg-danger/20 text-danger border border-danger/40 hover:bg-danger/30",
-    ghost: "border border-white/15 text-foreground hover:bg-white/10",
+    mint: "btn-primary",
+    amber: "btn-glass text-amber",
+    danger: "btn-glass text-danger",
+    ghost: "btn-glass",
   };
   return (
-    <button onClick={onClick} disabled={disabled} className={`${base} ${styles[variant]} ${className}`}>
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className={`w-full min-w-0 rounded-full px-5 py-3.5 font-medium transition disabled:opacity-60 ${styles[variant]} ${className}`}
+    >
       {children}
     </button>
   );
 }
 
 function GlassCard({ children, className = "" }: { children: React.ReactNode; className?: string }) {
-  return <div className={`glass rounded-2xl p-6 ${className}`}>{children}</div>;
+  return <div className={`glass min-w-0 rounded-2xl p-5 sm:px-6 ${className}`}>{children}</div>;
 }
 
 function BackLink({ onClick, label = "← Back" }: { onClick: () => void; label?: string }) {
   return (
-    <button onClick={onClick} className="mb-4 text-sm text-muted hover:text-white transition">
+    <button onClick={onClick} className="mb-4 min-h-11 rounded-full px-3 text-sm text-muted transition hover:bg-white/60 hover:text-mint">
       {label}
     </button>
   );
@@ -347,26 +353,40 @@ function BackLink({ onClick, label = "← Back" }: { onClick: () => void; label?
 
 function ErrMsg({ msg }: { msg: string | null }) {
   if (!msg) return null;
-  return <p className="mt-3 text-sm text-danger">{msg}</p>;
+  return <p role="alert" className="mt-3 rounded-xl border border-danger/25 bg-white/70 px-4 py-3 text-left text-sm leading-relaxed text-danger [overflow-wrap:anywhere]">{msg}</p>;
 }
 
 // ─── sign in ──────────────────────────────────────────────────────────────────
 
+function FloatingOrbs() {
+  return (
+    <div className="orb-field" aria-hidden>
+      <span className="orb-float" style={{ width: 190, height: 190, left: "7%", top: "16%" }} />
+      <span className="orb-float" style={{ width: 104, height: 104, right: "11%", top: "22%", animationDelay: "-4s" }} />
+      <span className="orb-float" style={{ width: 150, height: 150, left: "18%", bottom: "12%", animationDelay: "-7s", opacity: 0.55 }} />
+      <span className="orb-float" style={{ width: 240, height: 240, right: "-5%", bottom: "6%", animationDelay: "-10s", opacity: 0.5 }} />
+    </div>
+  );
+}
+
 function FullScreen({ children }: { children: React.ReactNode }) {
   return (
-    <>
-      <BlackHoleBackground />
-      <div className="scrim pointer-events-none fixed inset-0 -z-[5]" />
-      <main className="flex h-dvh w-screen items-center justify-center px-6">{children}</main>
-    </>
+    <main className="flex min-h-dvh w-full items-center justify-center p-5">
+      <FloatingOrbs />
+      {children}
+    </main>
   );
 }
 
 function Splash({ sub }: { sub: string }) {
   return (
-    <div className="on-shader text-center">
-      <h1 className="text-6xl font-semibold tracking-tight">Loki</h1>
-      <p className="mt-6 text-sm text-muted animate-pulse">{sub}</p>
+    <div className="panel w-full max-w-md px-6 py-9 text-center">
+      <div className="eyebrow mb-3">Shielded multisig</div>
+      <h1 className="font-display text-4xl font-bold tracking-tight">Loki</h1>
+      <p role="status" className="mt-4 flex items-center justify-center gap-2 text-sm text-muted">
+        <span aria-hidden="true" className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-mint/20 border-t-mint motion-reduce:animate-none" />
+        {sub}
+      </p>
     </div>
   );
 }
@@ -463,7 +483,7 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
             your account on a new device. They are shown only once — save them before leaving
             this screen and never share them with anyone.
           </p>
-          <div className="mb-3 mt-6 rounded-xl border border-white/10 bg-black/30 p-3">
+          <div className="mb-3 mt-6 rounded-xl border border-[var(--border)] bg-white/60 p-3">
             <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-left font-mono text-xs sm:grid-cols-3">
               {recoveryWords.map((word, i) => (
                 <span key={i}><span className="text-muted">{i + 1}.</span> {word}</span>
@@ -471,7 +491,7 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
             </div>
             <button
               onClick={copyWords}
-              className="mt-3 w-full rounded-full border border-white/15 py-2 text-xs text-muted transition hover:bg-white/10 hover:text-white"
+              className="btn-glass mt-3 w-full rounded-full px-3 py-2 text-sm"
             >
               {copiedWords ? "✓ Copied to clipboard" : "Copy phrase"}
             </button>
@@ -486,10 +506,10 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
 
   return (
     <FullScreen>
-      <div className="panel w-full max-w-md px-10 py-12 text-center">
+      <div className="panel w-full max-w-md px-6 py-8 text-center [overflow-wrap:anywhere] sm:px-10 sm:py-10">
         <div className="mb-8">
           <h1 className="text-5xl font-semibold tracking-tight">Loki</h1>
-          <p className="mt-2.5 text-[11px] font-medium uppercase tracking-[0.3em] text-muted">
+          <p className="eyebrow mt-2.5">
             Shielded multisig
           </p>
         </div>
@@ -507,16 +527,18 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
           <div className="mb-5 grid grid-cols-2 gap-2 text-left">
             <button
               type="button"
+              aria-pressed={signerChoice === "hosted"}
               onClick={() => setSignerChoice("hosted")}
-              className={`glass rounded-2xl p-3 transition ${signerChoice === "hosted" ? "border-mint/60" : "opacity-60 hover:opacity-100"}`}
+              className={`glass rounded-2xl p-3 text-left transition ${signerChoice === "hosted" ? "border-mint/60 ring-1 ring-mint/30" : "hover:border-mint/30"}`}
             >
               <div className="text-xs font-medium text-foreground">Hosted signer</div>
               <div className="mt-0.5 text-[11px] text-muted">Zero install · this browser</div>
             </button>
             <button
               type="button"
+              aria-pressed={signerChoice === "device"}
               onClick={() => setSignerChoice("device")}
-              className={`glass rounded-2xl p-3 transition ${signerChoice === "device" ? "border-mint/60" : "opacity-60 hover:opacity-100"}`}
+              className={`glass rounded-2xl p-3 text-left transition ${signerChoice === "device" ? "border-mint/60 ring-1 ring-mint/30" : "hover:border-mint/30"}`}
             >
               <div className="text-xs font-medium text-foreground">My device 🔒</div>
               <div className="mt-0.5 text-[11px] text-muted">Secure Enclave · Face ID</div>
@@ -551,25 +573,33 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
           ) : (
             <>
               {claiming && (
-                <input
-                  autoFocus
-                  placeholder="Your name"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="glass w-full rounded-full px-6 py-3.5 text-center outline-none placeholder:text-muted focus:border-mint/50"
-                />
+                <label className="block text-left text-xs text-muted">
+                  Your name
+                  <input
+                    autoFocus
+                    placeholder="Your name"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    autoComplete="name"
+                    className="glass mt-1.5 w-full rounded-full px-5 py-3 text-left outline-none"
+                  />
+                </label>
               )}
-              <input
-                type="password"
-                placeholder={claiming ? "Choose a passphrase" : "Passphrase"}
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && ready && !busy && submit()}
-                className="glass w-full rounded-full px-6 py-3.5 text-center outline-none placeholder:text-muted focus:border-mint/50"
-              />
+              <label className="block text-left text-xs text-muted">
+                {claiming ? "Choose a passphrase" : "Passphrase"}
+                <input
+                  type="password"
+                  placeholder={claiming ? "Choose a passphrase" : "Passphrase"}
+                  value={passphrase}
+                  onChange={(e) => setPassphrase(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && ready && !busy && submit()}
+                  autoComplete={claiming ? "new-password" : "current-password"}
+                  className="glass mt-1.5 w-full rounded-full px-5 py-3 text-left outline-none"
+                />
+              </label>
               {bio && !hasKey && (
-                <label className="flex cursor-pointer items-center justify-center gap-2 text-xs text-muted">
-                  <input type="checkbox" checked={enableBio} onChange={(e) => setEnableBio(e.target.checked)} />
+                <label className="flex min-h-11 cursor-pointer items-center gap-3 text-left text-xs text-muted">
+                  <input className="h-4 w-4 shrink-0" type="checkbox" checked={enableBio} onChange={(e) => setEnableBio(e.target.checked)} />
                   Unlock with Face ID / Touch ID next time
                 </label>
               )}
@@ -580,21 +610,17 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
           )}
         </div>
 
-        {err && (
-          <p className="mt-5 rounded-xl border border-danger/30 bg-danger/10 px-4 py-2.5 text-sm text-danger">
-            {err}
-          </p>
-        )}
+        <ErrMsg msg={err} />
 
         {(touchId || !claiming) && (
-          <div className="mt-7 flex flex-col items-center gap-2.5 border-t border-white/[0.06] pt-5 text-xs text-muted">
+          <div className="mt-7 flex flex-col items-center gap-1 border-t border-[var(--border)] pt-4 text-sm text-muted">
             {touchId && (
-              <button onClick={() => setUsePass(true)} className="transition hover:text-white">
+              <button onClick={() => setUsePass(true)} className="min-h-11 px-2 transition hover:text-mint">
                 Use passphrase instead
               </button>
             )}
             {!claiming && (
-              <button onClick={forget} className="transition hover:text-white">
+              <button onClick={forget} className="min-h-11 px-2 transition hover:text-mint">
                 Not {me?.name}? Start over
               </button>
             )}
@@ -639,37 +665,44 @@ function Home({
 }) {
   return (
     <div>
-      <div className="mb-6 flex items-center justify-between gap-3">
-        <h2 className="text-2xl font-semibold">{profile?.name ?? "Wallet"}</h2>
+      <div className="mb-6 flex flex-col items-start gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <h2 className="min-w-0 text-2xl font-semibold">{profile?.name ?? "Wallet"}</h2>
         <SecureStorageBadge se={secureElement} />
       </div>
 
       {vaults.length > 0 ? (
-        <div className="space-y-2 mb-6">
-          {vaults.map((v) => (
-            <button
-              key={v.vault}
-              onClick={() => onNavigate(v.active === false ? { id: "ceremony", vault: v.vault } : { id: "overview", vault: v })}
-              className="glass w-full rounded-2xl p-4 text-left hover:border-mint/30 transition"
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-medium">{v.name}</span>
-                <span className="text-xs text-muted">{v.threshold}/{v.members}</span>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono text-xs text-muted">{short(v.vault)}</span>
-                {v.active === false && <span className="shrink-0 text-xs text-amber">Finish setup →</span>}
-              </div>
-            </button>
-          ))}
+        <div className="mb-6">
+          <h3 className="eyebrow mb-3">Active vaults</h3>
+          <div className="space-y-2.5">
+            {vaults.map((v) => (
+              <button
+                key={v.vault}
+                onClick={() => onNavigate(v.active === false ? { id: "ceremony", vault: v.vault } : { id: "overview", vault: v })}
+                className="glass w-full rounded-2xl p-5 text-left transition hover:-translate-y-0.5 hover:border-mint/30"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <span className="min-w-0 font-medium">{v.name}</span>
+                  <span className="shrink-0 rounded-full bg-mint/10 px-2.5 py-0.5 font-mono text-xs text-mint">{v.threshold}/{v.members}</span>
+                </div>
+                <div className="mt-1 flex items-center justify-between gap-2">
+                  <span className="font-mono text-xs text-muted">{short(v.vault)}</span>
+                  {v.active === false && <span className="shrink-0 text-xs text-amber">Finish setup →</span>}
+                </div>
+              </button>
+            ))}
+          </div>
         </div>
       ) : (
-        <GlassCard className="mb-6 text-center text-muted text-sm py-10">
-          No vaults yet. Create one or join with an invite link.
-        </GlassCard>
+        <div className="mb-6">
+          <h3 className="eyebrow mb-3">Active vaults</h3>
+          <GlassCard className="text-center text-muted text-sm py-10">
+            <p className="mb-2 font-display text-lg font-semibold text-foreground">No vaults yet</p>
+            <p>Create one or join with an invite link.</p>
+          </GlassCard>
+        </div>
       )}
 
-      <div className="grid grid-cols-2 gap-3">
+      <div className="grid gap-3 sm:grid-cols-2">
         <Btn variant="mint" onClick={() => onNavigate({ id: "create-vault" })}>
           Create vault
         </Btn>
@@ -718,14 +751,17 @@ function CreateVault({
           {members} people hold a share; any {t} of them must approve each payment. Share an
           invite link with each of the others to run the ceremony together.
         </p>
-        <input
-          autoFocus
-          placeholder="Vault name"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && name && !busy && submit()}
-          className="glass w-full rounded-full px-6 py-3 outline-none placeholder:text-muted"
-        />
+        <label className="block text-left text-xs text-muted">
+          Vault name
+          <input
+            autoFocus
+            placeholder="Vault name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && name && !busy && submit()}
+            className="glass mt-1.5 w-full rounded-full px-5 py-3 outline-none"
+          />
+        </label>
         <div className="grid grid-cols-2 gap-3">
           <label className="text-left text-xs text-muted">
             Members
@@ -735,7 +771,7 @@ function CreateVault({
               className="glass mt-1 w-full rounded-full px-6 py-2.5 text-left text-sm text-foreground outline-none bg-transparent"
             >
               {range(2, 16).map((n) => (
-                <option key={n} value={n} className="bg-black text-white">{n}</option>
+                <option key={n} value={n} className="bg-white text-foreground">{n}</option>
               ))}
             </select>
           </label>
@@ -747,7 +783,7 @@ function CreateVault({
               className="glass mt-1 w-full rounded-full px-6 py-2.5 text-left text-sm text-foreground outline-none bg-transparent"
             >
               {range(2, members).map((n) => (
-                <option key={n} value={n} className="bg-black text-white">{n}</option>
+                <option key={n} value={n} className="bg-white text-foreground">{n}</option>
               ))}
             </select>
           </label>
@@ -797,14 +833,17 @@ function JoinVault({
         then everyone verifies the roster together and the keys are created.
       </p>
       <GlassCard>
-        <input
-          autoFocus
-          placeholder="Paste invite link"
-          value={invite}
-          onChange={(e) => setInvite(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && invite && !busy && submit()}
-          className="glass w-full rounded-full px-6 py-3 outline-none placeholder:text-muted font-mono text-sm"
-        />
+        <label className="block text-xs text-muted">
+          Invite link or code
+          <input
+            autoFocus
+            placeholder="Paste invite link"
+            value={invite}
+            onChange={(e) => setInvite(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && invite && !busy && submit()}
+            className="glass mt-1.5 w-full rounded-full px-5 py-3 font-mono outline-none"
+          />
+        </label>
       </GlassCard>
       <div className="mt-4">
         <Btn onClick={submit} disabled={!invite || busy}>
@@ -852,21 +891,22 @@ function CeremonyView({
 
   if (error) {
     return (
-      <div>
-        <p className="text-sm text-amber">{error}</p>
-        <p className="mt-1 text-xs text-muted">Backend starting… polling.</p>
-      </div>
+      <GlassCard>
+        <h2 className="text-2xl font-semibold">Ceremony unavailable</h2>
+        <ErrMsg msg={error} />
+        <p className="mt-3 text-sm text-muted">We’ll keep trying to reconnect.</p>
+      </GlassCard>
     );
   }
 
   if (!cs) {
-    return <p className="text-sm text-muted animate-pulse">Loading ceremony…</p>;
+    return <GlassCard><p role="status" className="py-5 text-center text-sm text-muted">Loading ceremony…</p></GlassCard>;
   }
 
   if (cs.phase === "active") {
     return (
-      <div className="text-center on-shader">
-        <div className="text-5xl mb-4">✓</div>
+      <GlassCard className="text-center">
+        <div aria-hidden="true" className="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-full bg-mint/10 text-3xl text-mint">✓</div>
         <h2 className="text-2xl font-semibold text-mint mb-2">Vault ready</h2>
         <p className="text-muted text-sm mb-4">The ceremony is complete and the vault is active.</p>
         <p className="mb-6 text-sm text-foreground/90">
@@ -876,13 +916,13 @@ function CeremonyView({
         </p>
         <div className="mb-8 flex justify-center"><SecureStorageBadge se={secureElement} /></div>
         <Btn onClick={onDone}>Go to vault →</Btn>
-      </div>
+      </GlassCard>
     );
   }
 
   return (
     <div>
-      <h2 className="mb-4 text-xl font-semibold">Ceremony</h2>
+      <h2 className="mb-4 text-2xl font-semibold">Ceremony</h2>
       <PhaseLadder current={cs.phase} />
 
       <div className="mt-6">
@@ -897,9 +937,11 @@ function CeremonyView({
           />
         )}
         {(cs.phase === "creating_keys" || cs.phase === "waiting_for_backups" || cs.phase === "connecting_relays") && (
-          <div className="text-sm text-muted text-center animate-pulse">
-            {PHASE_LABEL[cs.phase]}… please wait.
-          </div>
+          <GlassCard>
+            <p role="status" className="py-5 text-center text-sm text-muted">
+              {PHASE_LABEL[cs.phase]}… please wait.
+            </p>
+          </GlassCard>
         )}
         {cs.phase === "back_up" && (
           <BackupPhase vault={vault} finalStep={false} />
@@ -941,21 +983,18 @@ function ResumeCeremony({ vault }: { vault: string }) {
   }, [tried, resume]);
 
   return (
-    <div className="text-center">
+    <GlassCard className="text-center">
       <p className="mb-1 text-sm text-amber">Setup was interrupted (a relay/network blip).</p>
       <p className="mb-4 text-xs text-muted">
         {busy ? "Reconnecting and resuming the ceremony…" : "Resuming from where it stopped — your keys are not regenerated."}
       </p>
       {err && (
-        <p className={`mb-3 text-xs ${fails >= 2 ? "text-danger" : "text-muted"}`}>
-          {err}
-          {fails >= 2 && " — if this keeps failing, start a fresh vault from the LOKI menu."}
-        </p>
+        <div className="mb-3"><ErrMsg msg={`${err}${fails >= 2 ? " — if this keeps failing, start a fresh vault from the LOKI menu." : ""}`} /></div>
       )}
       <Btn variant="ghost" onClick={resume} disabled={busy}>
         {busy ? "Resuming…" : "Try again"}
       </Btn>
-    </div>
+    </GlassCard>
   );
 }
 
@@ -966,12 +1005,13 @@ function PhaseLadder({ current }: { current: CeremonyStatus["phase"] }) {
       {CEREMONY_PHASES.map((p, i) => (
         <span
           key={p}
+          aria-current={i === currentIdx ? "step" : undefined}
           className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
             i < currentIdx
               ? "bg-mint/15 text-mint"
               : i === currentIdx
-              ? "bg-mint text-black"
-              : "border border-white/10 text-muted"
+              ? "bg-mint text-white"
+              : "border border-[var(--border)] bg-white/50 text-muted"
           }`}
         >
           {PHASE_LABEL[p]}
@@ -996,10 +1036,12 @@ function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
   // array here means the viewer has already joined and is just waiting for the others.
   if (invites.length === 0) {
     return (
-      <p className="text-sm text-muted">
-        You&apos;re in. Waiting for the other members to join — the ceremony advances
-        automatically once everyone has joined.
-      </p>
+      <GlassCard>
+        <p role="status" className="text-sm leading-relaxed text-muted">
+          You&apos;re in. Waiting for the other members to join — the ceremony advances
+          automatically once everyone has joined.
+        </p>
+      </GlassCard>
     );
   }
   const joined = invites.filter((i) => i.joined).length;
@@ -1015,7 +1057,7 @@ function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
         {joined} of {invites.length} joined
       </p>
       {invites.map((inv, i) => (
-        <div key={inv.slot} className="glass flex items-center justify-between gap-3 rounded-xl p-3">
+        <div key={inv.slot} className="glass flex items-center justify-between gap-3 rounded-2xl p-4">
           <div className="min-w-0">
             <p className="mb-1 text-xs text-muted">Invite {i + 1}</p>
             <p className="font-mono text-xs break-all text-muted">
@@ -1027,7 +1069,8 @@ function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
           ) : (
             <button
               onClick={() => copy(inv.slot, inv.code)}
-              className="shrink-0 rounded-full border border-white/15 px-3 py-1 text-xs transition hover:bg-white/10"
+              aria-label={`Copy invite ${i + 1} link`}
+              className="btn-glass shrink-0 rounded-full px-3 py-2 text-sm"
             >
               {copied === inv.slot ? "✓ copied" : "Copy link"}
             </button>
@@ -1070,7 +1113,7 @@ function CompareRoster({
       </p>
       {fingerprint && (
         <GlassCard className="mb-4 text-center">
-          <p className="text-xs text-muted mb-2 uppercase tracking-wider">Compare this code</p>
+          <h3 className="eyebrow mb-2">Compare this code</h3>
           <p className="font-mono text-lg break-all text-amber">{fingerprint}</p>
         </GlassCard>
       )}
@@ -1090,7 +1133,7 @@ function CompareRoster({
         </Btn>
       )}
       {alreadyConfirmed && (
-        <p className="text-sm text-mint text-center">All members confirmed — advancing…</p>
+        <p role="status" className="glass rounded-2xl p-4 text-center text-sm text-mint">All members confirmed — advancing…</p>
       )}
       <ErrMsg msg={err} />
     </div>
@@ -1147,12 +1190,12 @@ function BackupPhase({
   };
 
   if (done) {
-    return <p className="text-sm text-mint text-center">Backup complete — waiting for others…</p>;
+    return <p role="status" className="glass rounded-2xl p-5 text-center text-sm text-mint">Backup complete — waiting for others…</p>;
   }
 
   if (!words) {
     return (
-      <div className="text-center">
+      <GlassCard className="text-center">
         <p className="text-sm text-muted mb-4">
           {finalStep
             ? "Final check — confirm your backup is safe, then the vault goes live."
@@ -1161,17 +1204,18 @@ function BackupPhase({
         <Btn variant="amber" onClick={finalStep ? fetchFinalCard : fetchWords} disabled={busy}>
           {busy ? "Loading…" : finalStep ? "Show final backup" : "Show my recovery phrase"}
         </Btn>
-      </div>
+        <ErrMsg msg={err} />
+      </GlassCard>
     );
   }
 
   return (
     <div>
-      <p className="text-xs text-amber uppercase tracking-wider mb-3">
+      <h3 className="eyebrow mb-3">
         {finalStep ? "Final backup words" : "Recovery phrase — write these down"}
-      </p>
+      </h3>
       <GlassCard className="mb-4">
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
           {words.map((w, i) => (
             <div key={i} className="flex gap-1.5 items-baseline">
               <span className="text-[10px] text-muted w-5 text-right">{i + 1}.</span>
@@ -1187,17 +1231,21 @@ function BackupPhase({
           <GlassCard>
             <p className="font-mono text-sm break-all text-amber">{card}</p>
           </GlassCard>
-          <input
-            placeholder="Re-enter card code"
-            value={cardEntry}
-            onChange={(e) => setCardEntry(e.target.value)}
-            className="glass mt-2 w-full rounded-full px-6 py-3 font-mono text-sm outline-none placeholder:text-muted"
-          />
+          <label className="mt-3 block text-xs text-muted">
+            Re-enter card code
+            <input
+              placeholder="Re-enter card code"
+              value={cardEntry}
+              onChange={(e) => setCardEntry(e.target.value)}
+              className="glass mt-2 w-full rounded-full px-6 py-3 font-mono text-sm outline-none placeholder:text-muted"
+            />
+          </label>
         </div>
       )}
 
-      <p className="text-xs text-muted mb-2">Re-enter all 24 words to confirm</p>
+      <label htmlFor="backup-words" className="mb-2 block text-xs text-muted">Re-enter all 24 words to confirm</label>
       <textarea
+        id="backup-words"
         rows={3}
         placeholder="word1 word2 word3 …"
         value={entry}
@@ -1296,26 +1344,30 @@ function VaultOverview({
   return (
     <div>
       <BackLink onClick={onBack} />
-      <div className="mb-1 flex items-center justify-between">
-        <h2 className="text-2xl font-semibold">{vault.name}</h2>
-        <span className="text-xs text-muted">{vault.threshold}/{vault.members}</span>
+      <div className="mb-3 flex items-start justify-between gap-3">
+        <h2 className="min-w-0 text-2xl font-semibold">{vault.name}</h2>
+        <span className="pill shrink-0 font-mono text-muted">{vault.threshold}/{vault.members}</span>
       </div>
-      <div className="mb-6 font-mono text-4xl font-semibold">
+      <p className="eyebrow mb-2">Balance</p>
+      <div className="mb-6 font-mono text-3xl font-semibold [overflow-wrap:anywhere] sm:text-4xl">
         {balance ? zatToTaz(balance.balance_zat) : "—"}
         <span className="ml-2 text-xl text-muted">TAZ</span>
       </div>
 
-      {!balance && balanceErr && (
-        <p className="mb-3 text-xs text-muted">Scanning the chain for this vault… balance will appear here automatically.</p>
+      {!balance && !balanceErr && (
+        <p role="status" className="glass mb-4 rounded-2xl p-4 text-sm text-muted">Loading balance…</p>
       )}
-      {loadErr && <p className="mb-3 text-sm text-amber">{loadErr}</p>}
+      {balanceErr && (
+        <div className="mb-4"><ErrMsg msg={balance ? "Balance could not refresh. The amount shown may be out of date. Retrying automatically." : "Balance is unavailable. Retrying automatically."} /></div>
+      )}
+      {loadErr && <div className="mb-4"><ErrMsg msg={loadErr} /></div>}
 
       {pending.length > 0 && (
         <GlassCard className="mb-4 border border-amber/40 bg-amber/5">
-          <p className="mb-3 text-xs uppercase tracking-wider text-amber">Awaiting your approval</p>
+          <h3 className="eyebrow mb-3">Awaiting your approval</h3>
           <div className="space-y-2">
             {pending.map((p) => (
-              <div key={p.attempt} className="flex items-center justify-between gap-3">
+              <div key={p.attempt} className="flex flex-col gap-3 border-b border-[var(--border)] pb-3 last:border-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">
                   <p className="font-mono text-sm">{zatToTaz(p.amount_zat)} TAZ</p>
                   <p className="truncate font-mono text-[11px] text-muted">to {short(p.recipient, 12, 8)}</p>
@@ -1323,7 +1375,7 @@ function VaultOverview({
                 </div>
                 <button
                   onClick={() => onApprove(p.attempt)}
-                  className="shrink-0 rounded-full border border-amber/50 bg-amber/15 px-4 py-1.5 text-sm text-amber hover:bg-amber/25 transition"
+                  className="btn-glass shrink-0 rounded-full px-4 py-2 text-sm text-amber"
                 >
                   Review &amp; approve
                 </button>
@@ -1334,7 +1386,7 @@ function VaultOverview({
       )}
 
       <GlassCard className="mb-4">
-        <Row label="Policy" value={`${vault.threshold} of ${vault.members}`} />
+        <Row label="Policy" value={`${vault.threshold} of ${vault.members}`} mono />
         <Row label="Vault ID" value={short(vault.vault)} mono />
         {address && (
           <Row
@@ -1344,13 +1396,14 @@ function VaultOverview({
             }
           />
         )}
+        {!address && !loadErr && <p role="status" className="mt-3 text-sm text-muted">Loading receive address…</p>}
       </GlassCard>
 
       {address && (
-        <div className={`mb-3 grid gap-3 ${address.startsWith("uregtest1") ? "grid-cols-2" : "grid-cols-1"}`}>
+        <div className={`mb-3 grid gap-3 ${address.startsWith("uregtest1") ? "sm:grid-cols-2" : "grid-cols-1"}`}>
           <button
             onClick={copy}
-            className="rounded-full border border-white/15 py-2 text-sm hover:bg-white/10 transition"
+            className="btn-glass rounded-full px-4 py-3 text-sm"
           >
             {copied ? "✓ Copied" : "Copy address"}
           </button>
@@ -1359,7 +1412,7 @@ function VaultOverview({
             <button
               onClick={requestFunds}
               disabled={funding}
-              className="rounded-full border border-amber/40 bg-amber/10 py-2 text-sm text-amber hover:bg-amber/20 transition disabled:opacity-40"
+              className="btn-glass rounded-full px-4 py-3 text-sm text-amber disabled:opacity-60"
             >
               {funding ? "Funding…" : "Request test funds"}
             </button>
@@ -1373,7 +1426,7 @@ function VaultOverview({
           href="https://faucet.testnet.valargroup.dev"
           target="_blank"
           rel="noreferrer"
-          className="mb-3 block rounded-full border border-amber/40 bg-amber/10 py-2 text-center text-sm text-amber hover:bg-amber/20 transition"
+          className="btn-glass mb-3 block rounded-2xl px-5 py-3 text-center text-sm leading-relaxed text-amber sm:rounded-full"
         >
           Get testnet TAZ → copy the address above, paste it at the faucet
         </a>
@@ -1432,10 +1485,10 @@ function RecoveryCard({ vault }: { vault: string }) {
 
   return (
     <GlassCard>
-      <div className="mb-3 flex items-center justify-between">
-        <h3 className="text-sm font-semibold">Recovery</h3>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h3 className="eyebrow">Recovery</h3>
         <span className="text-xs text-muted">
-          {status?.recovery_identity ? (status.recovery_backup ? "backed up" : "no vault backup yet") : "not set up"}
+          {!status ? "Checking recovery…" : status.recovery_identity ? (status.recovery_backup ? "backed up" : "no vault backup yet") : "not set up"}
         </span>
       </div>
 
@@ -1445,7 +1498,7 @@ function RecoveryCard({ vault }: { vault: string }) {
             Write these 24 words down and keep them offline. They are shown once and are the only
             way to recover this vault — the login password cannot.
           </p>
-          <div className="mb-3 grid grid-cols-3 gap-x-3 gap-y-1 rounded-xl border border-white/10 bg-black/30 p-3 font-mono text-xs">
+          <div className="mb-3 grid grid-cols-2 gap-x-3 gap-y-2 rounded-xl border border-[var(--border)] bg-white/60 p-3 font-mono text-xs sm:grid-cols-3">
             {words.split(/\s+/).map((w, i) => (
               <span key={i}><span className="text-muted">{i + 1}.</span> {w}</span>
             ))}
@@ -1454,15 +1507,16 @@ function RecoveryCard({ vault }: { vault: string }) {
         </div>
       ) : mode === "restoring" ? (
         <div>
-          <p className="mb-2 text-xs text-muted">Enter your 24 recovery words to rebuild your share.</p>
+          <label htmlFor="restore-words" className="mb-2 block text-xs text-muted">Enter your 24 recovery words to rebuild your share.</label>
           <textarea
+            id="restore-words"
             value={entry}
             onChange={(e) => setEntry(e.target.value)}
             rows={3}
             placeholder="word1 word2 … word24"
-            className="mb-3 w-full rounded-xl border border-white/10 bg-black/30 p-3 font-mono text-xs outline-none focus:border-mint/40"
+            className="glass mb-3 w-full rounded-2xl p-3 font-mono outline-none"
           />
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid gap-3 sm:grid-cols-2">
             <Btn variant="mint" onClick={restore} disabled={busy || !entry.trim()}>
               {busy ? "Restoring…" : "Restore"}
             </Btn>
@@ -1470,7 +1524,7 @@ function RecoveryCard({ vault }: { vault: string }) {
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid gap-3 sm:grid-cols-2">
           {!status?.recovery_identity && (
             <Btn variant="mint" onClick={setup} disabled={busy}>
               {busy ? "Setting up…" : "Set up recovery"}
@@ -1482,8 +1536,8 @@ function RecoveryCard({ vault }: { vault: string }) {
         </div>
       )}
 
-      {msg && <p className="mt-3 text-sm text-mint">{msg}</p>}
-      {err && <p className="mt-3 text-sm text-amber">{err}</p>}
+      {msg && <p role="status" className="mt-3 rounded-xl bg-mint/5 p-3 text-sm text-mint">{msg}</p>}
+      <ErrMsg msg={err} />
     </GlassCard>
   );
 }
@@ -1535,36 +1589,45 @@ function Send({
       <BackLink onClick={onBack} />
       <h2 className="mb-6 text-2xl font-semibold">Send from {vault.name}</h2>
       <GlassCard className="mb-4 space-y-3">
-        <input
-          placeholder="Recipient address"
-          value={recipient}
-          onChange={(e) => { setRecipient(e.target.value); setDraft(null); }}
-          className="glass w-full rounded-full px-5 py-2.5 font-mono text-sm outline-none placeholder:text-muted"
-        />
-        <input
-          placeholder="Amount (TAZ)"
-          type="number"
-          step="0.00000001"
-          min="0"
-          value={amountTaz}
-          onChange={(e) => { setAmountTaz(e.target.value); setDraft(null); }}
-          className="glass w-full rounded-full px-5 py-2.5 text-sm outline-none placeholder:text-muted"
-        />
-        <input
-          placeholder="Memo (optional)"
-          value={memo}
-          onChange={(e) => { setMemo(e.target.value); setDraft(null); }}
-          className="glass w-full rounded-full px-5 py-2.5 text-sm outline-none placeholder:text-muted"
-        />
+        <label className="block text-xs text-muted">
+          Recipient address
+          <input
+            placeholder="Recipient address"
+            value={recipient}
+            onChange={(e) => { setRecipient(e.target.value); setDraft(null); }}
+            className="glass mt-1.5 w-full rounded-full px-5 py-3 font-mono outline-none"
+          />
+        </label>
+        <label className="block text-xs text-muted">
+          Amount (TAZ)
+          <input
+            placeholder="Amount (TAZ)"
+            type="number"
+            step="0.00000001"
+            min="0"
+            value={amountTaz}
+            onChange={(e) => { setAmountTaz(e.target.value); setDraft(null); }}
+            className="glass mt-1.5 w-full rounded-full px-5 py-3 font-mono outline-none"
+          />
+        </label>
+        <label className="block text-xs text-muted">
+          Memo (optional)
+          <input
+            placeholder="Memo (optional)"
+            value={memo}
+            onChange={(e) => { setMemo(e.target.value); setDraft(null); }}
+            className="glass mt-1.5 w-full rounded-full px-5 py-3 outline-none"
+          />
+        </label>
       </GlassCard>
 
       {draft && (
         <GlassCard className="mb-4">
-          <p className="text-xs text-muted mb-3 uppercase tracking-wider">Transaction summary</p>
+          <h3 className="eyebrow mb-3">Transaction summary</h3>
           <Row label="Recipient" value={short(recipient, 14, 10)} mono />
-          <Row label="Amount" value={`${amountTaz} TAZ`} />
-          <Row label="Fee" value={`${zatToTaz(draft.fee_zat)} TAZ`} />
-          <Row label="Change" value={`${zatToTaz(draft.change_zat)} TAZ`} />
+          <Row label="Amount" value={`${amountTaz} TAZ`} mono />
+          <Row label="Fee" value={`${zatToTaz(draft.fee_zat)} TAZ`} mono />
+          <Row label="Change" value={`${zatToTaz(draft.change_zat)} TAZ`} mono />
         </GlassCard>
       )}
 
@@ -1647,15 +1710,15 @@ function ReviewApprove({
 
   if (approved) {
     return (
-      <div className="text-center">
-        <div className="text-5xl mb-4">✓</div>
-        <p className="text-mint font-semibold mb-2">You approved this payment</p>
+      <GlassCard className="text-center">
+        <div aria-hidden="true" className="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-full bg-mint/10 text-3xl text-mint">✓</div>
+        <h2 className="mb-2 text-2xl font-semibold text-mint">You approved this payment</h2>
         <p className="text-sm text-muted mb-8">
           It needs {vault.threshold} of {vault.members} members. Once enough have approved, any
           member can send it from History — no need to coordinate the exact order.
         </p>
         <Btn variant="ghost" onClick={onBack}>Back to History</Btn>
-      </div>
+      </GlassCard>
     );
   }
 
@@ -1663,14 +1726,17 @@ function ReviewApprove({
     return (
       <div>
         <BackLink onClick={onBack} />
-        {err ? (
-          <>
-            <p className="text-sm text-danger">Couldn’t load this payment: {err}</p>
-            <p className="mt-2 text-xs text-muted">It may not exist yet, or the signer is unreachable.</p>
-          </>
-        ) : (
-          <p className="text-sm text-muted animate-pulse">Loading the payment to review…</p>
-        )}
+        <GlassCard>
+          <h2 className="text-2xl font-semibold">Review payment</h2>
+          {err ? (
+            <>
+              <ErrMsg msg={`Couldn’t load this payment: ${err}`} />
+              <p className="mt-3 text-sm text-muted">It may not exist yet, or the signer is unreachable. We’ll keep checking.</p>
+            </>
+          ) : (
+            <p role="status" className="mt-3 text-sm text-muted">Loading the payment to review…</p>
+          )}
+        </GlassCard>
       </div>
     );
   }
@@ -1684,14 +1750,14 @@ function ReviewApprove({
       </p>
       <GlassCard className="mb-4">
         <div className="py-2 text-center">
-          <p className="font-mono text-4xl font-semibold">
+          <p className="font-mono text-3xl font-semibold [overflow-wrap:anywhere] sm:text-4xl">
             {zatToTaz(review.amount_zat)} <span className="text-xl text-muted">TAZ</span>
           </p>
-          <p className="mt-2 text-xs text-muted uppercase tracking-wider">to</p>
+          <p className="eyebrow mt-3">Recipient</p>
           <p className="mt-1 font-mono text-xs break-all">{review.recipient}</p>
         </div>
-        <div className="mt-3 border-t border-white/5 pt-1">
-          <Row label="Network fee" value={`${zatToTaz(review.fee_zat)} TAZ`} />
+        <div className="mt-3 border-t border-[var(--border)] pt-1">
+          <Row label="Network fee" value={`${zatToTaz(review.fee_zat)} TAZ`} mono />
           {review.memo && <Row label="Memo" value={review.memo} />}
         </div>
       </GlassCard>
@@ -1710,10 +1776,10 @@ function ReviewApprove({
 // ─── history ──────────────────────────────────────────────────────────────────
 
 const PHASE_PILL: Record<string, string> = {
-  preparing: "border border-white/15 text-muted",
+  preparing: "border border-[var(--border)] bg-white/50 text-muted",
   approved: "bg-amber/15 text-amber",
   broadcast: "bg-mint/15 text-mint",
-  confirmed: "bg-mint text-black",
+  confirmed: "bg-mint text-white",
 };
 
 function History({
@@ -1780,10 +1846,17 @@ function History({
       <BackLink onClick={onBack} />
       <h2 className="mb-4 text-2xl font-semibold">History</h2>
 
-      {error && <p className="mb-3 text-sm text-amber">{error}</p>}
+      {error && <div className="mb-4"><ErrMsg msg={error} /></div>}
 
-      {payments.length === 0 ? (
-        <GlassCard className="text-center text-sm text-muted py-10">No payments yet.</GlassCard>
+      {!data ? (
+        <GlassCard className="py-10 text-center text-sm text-muted">
+          <p role="status">{error ? "History is unavailable. We’ll keep trying to reconnect." : "Loading payments…"}</p>
+        </GlassCard>
+      ) : payments.length === 0 ? (
+        <GlassCard className="py-10 text-center text-sm text-muted">
+          <p className="mb-2 font-display text-lg font-semibold text-foreground">No payments yet</p>
+          <p>Payments sent and received by this vault will appear here.</p>
+        </GlassCard>
       ) : (
         <div className="space-y-3">
           {payments.map((p) => {
@@ -1792,20 +1865,20 @@ function History({
             <GlassCard key={p.attempt}>
               <div className="flex items-start justify-between gap-3 mb-2">
                 <div className="min-w-0">
-                  <p className="text-xs text-muted">{p.direction === "received" ? "Received" : p.amount_is_net ? "Net outflow" : "Sent"}</p>
+                  <p className="eyebrow mb-1">{p.direction === "received" ? "Received" : p.amount_is_net ? "Net outflow" : "Sent"}</p>
                   {p.recipient && <p className="font-mono text-xs text-muted break-all">{short(p.recipient, 14, 8)}</p>}
                   <p className="font-mono text-sm mt-0.5">{zatToTaz(p.amount_zat)} TAZ</p>
-                  {p.fee_zat && <p className="text-[11px] text-muted mt-0.5">+ fee {zatToTaz(p.fee_zat)} TAZ</p>}
+                  {p.fee_zat && <p className="mt-0.5 font-mono text-xs text-muted">+ fee {zatToTaz(p.fee_zat)} TAZ</p>}
                 </div>
-                <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium shrink-0 ${PHASE_PILL[p.phase] ?? "border border-white/15 text-muted"}`}>
+                <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium shrink-0 ${PHASE_PILL[p.phase] ?? "border border-[var(--border)] bg-white/50 text-muted"}`}>
                   {verified[p.attempt] ? "confirmed" : p.phase}
                 </span>
               </div>
-              {p.error && <p className="mt-2 text-xs text-amber">{p.error}</p>}
-              <div className="flex gap-2 mt-3">
+              <ErrMsg msg={p.error ?? null} />
+              <div className="mt-3 flex flex-col gap-2 sm:flex-row">
                 {p.phase === "signing" && !txid && <button
                   onClick={() => onReview(p.attempt)}
-                  className="flex-1 rounded-full border border-white/15 py-1.5 text-xs hover:bg-white/10 transition"
+                  className="btn-glass flex-1 rounded-full px-4 py-2 text-sm"
                 >
                   Review / approve
                 </button>}
@@ -1813,7 +1886,7 @@ function History({
                   <button
                     onClick={() => finish(p.attempt)}
                     disabled={finishing === p.attempt || p.finish_requested}
-                    className="flex-1 rounded-full bg-mint/20 border border-mint/40 text-mint py-1.5 text-xs hover:bg-mint/30 transition disabled:opacity-40"
+                    className="btn-primary flex-1 rounded-full px-4 py-2 text-sm disabled:opacity-60"
                   >
                     {finishing === p.attempt || p.finish_requested ? "Sending…" : "Broadcast →"}
                   </button>
@@ -1822,7 +1895,8 @@ function History({
                   <button
                     onClick={() => { navigator.clipboard?.writeText(txid).catch(() => {}); }}
                     title={`Copy transaction id: ${txid}`}
-                    className="flex-1 truncate py-1.5 text-center text-xs text-mint hover:underline"
+                    aria-label={`Copy transaction ID ${txid}`}
+                    className="btn-glass min-w-0 flex-1 rounded-2xl px-3 py-2 text-center font-mono text-xs leading-relaxed text-mint [overflow-wrap:anywhere]"
                   >
                     {verified[p.attempt] || p.phase === "confirmed"
                       ? `✓ Confirmed${p.mined_height ? ` · block ${p.mined_height.toLocaleString()}` : ""}`
