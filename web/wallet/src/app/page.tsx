@@ -359,12 +359,28 @@ function ErrMsg({ msg }: { msg: string | null }) {
 // ─── sign in ──────────────────────────────────────────────────────────────────
 
 function FloatingOrbs() {
+  const field = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const el = field.current;
+    if (!el) return;
+    const onMove = (e: PointerEvent) => {
+      const x = (e.clientX / window.innerWidth - 0.5) * 2; // -1..1
+      const y = (e.clientY / window.innerHeight - 0.5) * 2;
+      el.style.setProperty("--px", `${x * 30}px`);
+      el.style.setProperty("--py", `${y * 30}px`);
+    };
+    window.addEventListener("pointermove", onMove, { passive: true });
+    return () => window.removeEventListener("pointermove", onMove);
+  }, []);
+  // --d is each orb's parallax depth (bigger = moves more with the cursor)
+  const orb = (d: number) => ({ ["--d" as string]: d } as React.CSSProperties);
   return (
-    <div className="orb-field" aria-hidden>
-      <span className="orb-float" style={{ width: 190, height: 190, left: "7%", top: "16%" }} />
-      <span className="orb-float" style={{ width: 104, height: 104, right: "11%", top: "22%", animationDelay: "-4s" }} />
-      <span className="orb-float" style={{ width: 150, height: 150, left: "18%", bottom: "12%", animationDelay: "-7s", opacity: 0.55 }} />
-      <span className="orb-float" style={{ width: 240, height: 240, right: "-5%", bottom: "6%", animationDelay: "-10s", opacity: 0.5 }} />
+    <div className="orb-field" aria-hidden ref={field}>
+      <span className="orb-float" style={{ width: 190, height: 190, left: "7%", top: "16%", ...orb(1.5) }} />
+      <span className="orb-float" style={{ width: 104, height: 104, right: "11%", top: "22%", ...orb(0.8) }} />
+      <span className="orb-float" style={{ width: 150, height: 150, left: "18%", bottom: "12%", opacity: 0.6, ...orb(1.1) }} />
+      <span className="orb-float" style={{ width: 240, height: 240, right: "-5%", bottom: "6%", opacity: 0.55, ...orb(1.9) }} />
     </div>
   );
 }
