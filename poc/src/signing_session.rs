@@ -399,15 +399,9 @@ fn review_public_candidate(
         })
         .map_err(|e| format!("candidate refused: {e:?}"))?
         .finish();
-    if !checked.orchard().actions().is_empty()
-        || !checked.transparent().inputs().is_empty()
-        || !checked.transparent().outputs().is_empty()
-        || !checked.sapling().spends().is_empty()
-        || !checked.sapling().outputs().is_empty()
-        || *checked.global().tx_version() != 6
-        || *checked.global().expiry_height() != intent.expiry_height
-    {
-        return Err("candidate has another pool, version, or expiry".into());
+    crate::verify::check_pools_and_version(&checked).map_err(|e| e.to_string())?;
+    if *checked.global().expiry_height() != intent.expiry_height {
+        return Err("candidate has another expiry".into());
     }
     let sighash = Signer::new(checked.clone())
         .map_err(|e| format!("sighash: {e:?}"))?
@@ -790,7 +784,7 @@ pub struct SigningSession {
 /// (relay public key, relay run ID, mailbox), fixed before commitments are published.
 pub type WitnessPins = [([u8; 32], [u8; 32], [u8; 32]); 2];
 
-fn valid_witness_pins(pins: WitnessPins) -> bool {
+pub(crate) fn valid_witness_pins(pins: WitnessPins) -> bool {
     pins[0].0 != pins[1].0
         && pins[0].1 != pins[1].1
         && pins[0].2 != pins[1].2

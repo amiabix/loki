@@ -7,7 +7,6 @@ use loki_poc::{
         SessionContext, SigningSession,
     },
     state::MemberDir,
-    vault,
 };
 use orchard::{
     keys::Scope,
@@ -132,7 +131,7 @@ fn run_review_and_rollback(member_count: u16, pair: [u16; 2]) {
         .unwrap()
         .try_into()
         .unwrap();
-    let fvk = vault::test_only_fvk(&ak).unwrap();
+    let fvk = loki_poc::zip2005::frost_viewing_key(&ak, &[42; 32]).unwrap();
     let notes = [10u8, 20]
         .into_iter()
         .zip([625_000_000, 100_000_000])

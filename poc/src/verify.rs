@@ -10,6 +10,7 @@ use orchard::{
     note::{ExtractedNoteCommitment, Rho},
     Note,
 };
+use zcash_note_encryption::Domain;
 use zcash_primitives::transaction::fees::zip317::{GRACE_ACTIONS, MARGINAL_FEE};
 use zcash_protocol::memo::MemoBytes;
 
@@ -151,8 +152,8 @@ pub(crate) fn open_output(
 /// `enc_ciphertext` is a deterministic function of the note and its memo: the ephemeral
 /// secret is derived from the note's rseed, so there is no randomness left to differ.
 /// Re-encrypting with the expected memo and comparing bytes therefore binds the memo, the
-/// openings and the ciphertext together. A proposer cannot swap the memo without the
-/// ciphertext changing.
+/// openings and the ciphertext together. The transmitted ephemeral key must also match
+/// the derived key, otherwise the recipient cannot decrypt that ciphertext.
 fn check_memo(
     action: &orchard::pczt::Action,
     note: &Note,
@@ -165,6 +166,13 @@ fn check_memo(
         *expected.as_array(),
     );
 
+    if orchard::note_encryption::IronwoodDomain::epk_bytes(enc.epk()).0
+        != action.output().encrypted_note().epk_bytes
+    {
+        return Err(Refusal::OpeningsDoNotMatchCommitment(format!(
+            "{label}: ephemeral key differs from the reconstructed note"
+        )));
+    }
     let recomputed = enc.encrypt_note_plaintext();
     let actual: &[u8] = &action.output().encrypted_note().enc_ciphertext;
 
@@ -172,6 +180,22 @@ fn check_memo(
         return Err(Refusal::MemoDiffers(format!(
             "{label}: re-encrypting with the intended memo does not reproduce enc_ciphertext"
         )));
+    }
+    Ok(())
+}
+
+/// Both signing entry points accept only v6 transactions containing Ironwood.
+pub(crate) fn check_pools_and_version(pczt: &pczt::Pczt) -> Result<(), Refusal> {
+    if *pczt.global().tx_version() != 6 {
+        return Err(Refusal::WrongNetworkOrVersion("expected transaction version 6".into()));
+    }
+    if !pczt.orchard().actions().is_empty()
+        || !pczt.transparent().inputs().is_empty()
+        || !pczt.transparent().outputs().is_empty()
+        || !pczt.sapling().spends().is_empty()
+        || !pczt.sapling().outputs().is_empty()
+    {
+        return Err(Refusal::ExtraOutputOrPool("candidate contains another pool".into()));
     }
     Ok(())
 }

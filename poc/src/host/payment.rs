@@ -540,6 +540,7 @@ impl Transport for ReviewedTransport<'_> {
 
 fn review_candidate(bytes: &[u8], payment: &Payment, vault: &Vault) -> Result<(), String> {
     let parsed = pczt::Pczt::parse(bytes).map_err(|e| format!("candidate: {e:?}"))?;
+    crate::verify::check_pools_and_version(&parsed).map_err(|e| e.to_string())?;
     if *parsed.global().consensus_branch_id()
         != u32::from(BranchId::for_height(
             &vault.network,
@@ -956,6 +957,9 @@ fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<
     if p.signers.len() != usize::from(v.threshold) || !p.signers.contains(&v.slot) {
         return Err("signing quorum is not ready".into());
     }
+    let witness = super::nonce_witness::RelayWitness::open(
+        st.config.nonce_witnesses.as_deref(), st.config.development_http,
+    )?;
     let mut tx = relay(&v.identity, &st.config.frostd_url)?;
     tx.encrypt_payments(payment_encryption(&v.identity, p, v)?).map_err(|e| e.to_string())?;
     let ch = tx
@@ -1014,7 +1018,7 @@ fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<
         &v.key.serialize().map_err(|e| e.to_string())?,
         v.public.serialize().map_err(|e| e.to_string())?, v.fvk.clone(),
         nonce_dir, Box::new(|_| true),
-    ).map_err(|e| e.to_string())?;
+    ).and_then(|s| s.with_nonce_witness(Box::new(witness))).map_err(|e| e.to_string())?;
     if let Some(inputs) = &owned {
         signer.set_candidate_notes(inputs.notes.clone());
     }
@@ -1704,7 +1708,7 @@ mod tests {
         std::sync::Arc::new(super::super::state::AppState::new(super::super::state::Config {
             bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: PathBuf::new(), port: 3701, network: "regtest".into(), lightwalletd: None,
-            transport: "local".into(), secure_element: "software".into(), operator_bundle: None,
+            transport: "local".into(), secure_element: "software".into(), operator_bundle: None, nonce_witnesses: None,
             operator_key: None, enrollment_issuer: None, development_http: false,
             token: "test".into(), frostd_url: "http://127.0.0.1:2744".into(), peers: BTreeMap::new(),
             loopback_peers: false,
@@ -1769,8 +1773,7 @@ mod tests {
         assert!(claim_payment(&st, "vault", "attempt", "signer").unwrap().is_some());
     }
 
-    #[test]
-    fn signer_reviews_candidate_effects_before_signing() {
+    fn reviewed_candidate_fixture() -> (Vec<u8>, Payment, Vault) {
         let (shares, public) = frost::keys::generate_with_dealer(
             3,
             2,
@@ -1830,7 +1833,7 @@ mod tests {
             .unwrap();
         assert_candidate_wire_is_private(&pczt, &fvk);
         let identity = Identity::new(1);
-        let mut v = Vault {
+        let v = Vault {
             network: VaultNetwork::Regtest,
             fvk,
             key,
@@ -1843,7 +1846,7 @@ mod tests {
             base_urls: BTreeMap::new(),
             birth_height: 2,
         };
-        let mut p = Payment {
+        let p = Payment {
             attempt: hex::encode([1u8; 32]),
             vault: hex::encode([2u8; 32]),
             proposer: 1,
@@ -1871,6 +1874,55 @@ mod tests {
             raw_tx: None,
             error: None,
         };
+        (pczt, p, v)
+    }
+
+    fn mutate_candidate(bytes: &[u8], mutate: impl FnOnce(&mut Value)) -> Vec<u8> {
+        let wire = pczt::v2::Pczt::try_from(pczt::Pczt::parse(bytes).unwrap()).unwrap();
+        let mut value = serde_json::to_value(wire).unwrap();
+        mutate(&mut value);
+        serde_json::from_value::<pczt::v2::Pczt>(value).unwrap().serialize()
+    }
+
+    #[test]
+    fn hosted_signing_refuses_without_nonce_witnesses() {
+        let (_, p, mut v) = reviewed_candidate_fixture();
+        v.peers = (1..=3).map(|id| (id, Peer([id as u8; 32]))).collect();
+        let error = sign(&test_state(), Path::new("/unused"), "pass", &p, &v).unwrap_err();
+        assert!(error.contains("--nonce-witnesses"), "{error}");
+    }
+
+    #[test]
+    fn hosted_review_rejects_substituted_epk_for_payee_and_change() {
+        let (pczt, p, v) = reviewed_candidate_fixture();
+        review_candidate(&pczt, &p, &v).unwrap();
+        for index in 0..2 {
+            let bad = mutate_candidate(&pczt, |value| {
+                value["ironwood"]["actions"][index]["output"]["ephemeral_key"] =
+                    value["ironwood"]["actions"][1 - index]["output"]["ephemeral_key"].clone();
+            });
+            assert!(review_candidate(&bad, &p, &v).is_err(), "accepted substituted epk at output {index}");
+        }
+    }
+
+    #[test]
+    fn hosted_review_rejects_other_pools_and_versions() {
+        let (pczt, p, v) = reviewed_candidate_fixture();
+        review_candidate(&pczt, &p, &v).unwrap();
+        let bad = mutate_candidate(&pczt, |value| {
+            value["transparent"] = json!({"inputs": [], "outputs": [{
+                "value": 0, "script_pubkey": [106], "redeem_script": null,
+                "bip32_derivation": {}, "user_address": null, "proprietary": {}
+            }]});
+        });
+        assert!(review_candidate(&bad, &p, &v).is_err(), "accepted a transparent output");
+        let bad = mutate_candidate(&pczt, |value| { value["global"]["tx_version"] = json!(5); });
+        assert!(review_candidate(&bad, &p, &v).is_err(), "accepted tx version 5");
+    }
+
+    #[test]
+    fn signer_reviews_candidate_effects_before_signing() {
+        let (pczt, mut p, mut v) = reviewed_candidate_fixture();
         review_candidate(&pczt, &p, &v).unwrap();
         v.peers = (1..=3).map(|id| (id, Peer([id as u8; 32]))).collect();
         p.open_approval = true;

@@ -21,14 +21,21 @@
 //!
 //! "burned but lost" is impossible: the partial is in `.burn` before `.nonce` is removed,
 //! and `.burn` is fsync'd before the removal.
+//!
+//! Hosted signers additionally require two external nonce witnesses. Their pins are sealed
+//! with the nonce before publication; a fresh claim is required before computing a share.
+//! Restoring local nonce/burn/journal files cannot restore the witnesses' consumed claims.
 
 use crate::signer::durable::write_durable;
 use crate::signer::secure_element::{SealedShare, SecureElement};
+use crate::signing_session::{NonceWitness, WitnessPins};
 use reddsa_frost::frost::redpallas as frost;
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
+use zeroize::Zeroizing;
 
 /// Hard error distinguishing a benign retry from a security-fatal reuse.
 #[derive(Debug, PartialEq, Eq)]
@@ -76,6 +83,7 @@ impl From<io::Error> for NonceError {
 pub struct NonceStore {
     dir: PathBuf,
     epoch: u64,
+    witness: Option<(WitnessPins, Mutex<Box<dyn NonceWitness + Send>>)>,
 }
 
 impl NonceStore {
@@ -92,6 +100,22 @@ impl NonceStore {
         Ok(Self {
             dir: dir.to_path_buf(),
             epoch,
+            witness: None,
+        })
+    }
+
+    pub(super) fn require_witness(&mut self, witness: Box<dyn NonceWitness + Send>) -> Result<(), NonceError> {
+        let pins = witness.pins();
+        if !crate::signing_session::valid_witness_pins(pins) {
+            return Err(NonceError::Other("two distinct nonzero nonce witnesses required".into()));
+        }
+        self.witness = Some((pins, Mutex::new(witness)));
+        Ok(())
+    }
+
+    fn witness_binding(&self) -> Vec<u8> {
+        self.witness.as_ref().map_or_else(Vec::new, |(pins, _)| {
+            pins.iter().flat_map(|(key, run, mailbox)| [*key, *run, *mailbox]).flatten().collect()
         })
     }
 
@@ -120,9 +144,9 @@ impl NonceStore {
         }
         let (nonces, commitment) =
             frost::round1::commit(signing_share, &mut rand_core::OsRng);
-        let serialized = nonces
-            .serialize()
-            .map_err(|e| NonceError::Other(e.to_string()))?;
+        let mut serialized = Zeroizing::new(self.witness_binding());
+        serialized.extend_from_slice(&Zeroizing::new(nonces.serialize()
+            .map_err(|e| NonceError::Other(e.to_string()))?));
         // Seal the secret nonce with the same at-rest hierarchy as the share, STAMPED with
         // the current epoch so a restore (which bumps the epoch) refuses this nonce.
         let sealed = SealedShare::seal(se, self.epoch, &serialized).map_err(NonceError::Other)?;
@@ -144,7 +168,11 @@ impl NonceStore {
             return Err(NonceError::StaleEpoch);
         }
         let plain = sealed.open(se).map_err(NonceError::Other)?;
-        let nonces = frost::round1::SigningNonces::deserialize(&plain)
+        let binding = self.witness_binding();
+        if !plain.starts_with(&binding) {
+            return Err(NonceError::Other("nonce witness pins changed".into()));
+        }
+        let nonces = frost::round1::SigningNonces::deserialize(&plain[binding.len()..])
             .map_err(|e| NonceError::Other(e.to_string()))?;
         let commitment = frost::round1::SigningCommitments::from(&nonces);
         Ok((nonces, commitment))
@@ -194,7 +222,27 @@ impl NonceStore {
                 .map_err(|e| NonceError::Other(format!("recorded partial: {e}")));
         }
 
-        let (nonces, _) = self.load(id, se)?;
+        let (nonces, commitment) = self.load(id, se)?;
+        if signing_package.signing_commitments().get(key.identifier()) != Some(&commitment) {
+            return Err(NonceError::Other("own nonce differs from signing package".into()));
+        }
+        if let Some((pins, witness)) = &self.witness {
+            let mut witness = witness.lock().map_err(|e| NonceError::Other(e.to_string()))?;
+            if witness.pins() != *pins {
+                return Err(NonceError::Other("nonce witness pins changed".into()));
+            }
+            // The CID follows the commitment, never the rolled-back attempt id or journal.
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"Loki_hosted_nonce_cid_v1\0");
+            hash.update(&key.verifying_key().serialize().map_err(|e| NonceError::Other(e.to_string()))?);
+            hash.update(&key.identifier().serialize());
+            hash.update(&commitment.serialize().map_err(|e| NonceError::Other(e.to_string()))?);
+            let cid = hash.finalize().into();
+            let mut record = Zeroizing::new(signing_package.serialize().map_err(|e| NonceError::Other(e.to_string()))?);
+            record.extend_from_slice(seed);
+            let record = SealedShare::seal(se, self.epoch, &record).map_err(NonceError::Other)?;
+            witness.claim(cid, &record.to_bytes()).map_err(NonceError::Other)?;
+        }
         let share = frost_rerandomized::sign_with_randomizer_seed(signing_package, &nonces, key, seed)
             .map_err(|e| NonceError::Other(e.to_string()))?;
 
@@ -325,6 +373,33 @@ mod tests {
             .sign_and_burn("c0", &se, &pkg, &kp, &seed, &|| false)
             .unwrap();
         assert_eq!(resent1.serialize(), resent2.serialize());
+    }
+
+    #[test]
+    fn persisted_nonce_refuses_a_replacement_witness_or_legacy_unwitnessed_state() {
+        struct Pinned(WitnessPins);
+        impl NonceWitness for Pinned {
+            fn pins(&self) -> WitnessPins { self.0 }
+            fn claim(&mut self, _: [u8; 32], _: &[u8]) -> Result<(), String> { panic!("must refuse before claiming") }
+        }
+        let dir = tempdir("witness-pins");
+        let (se, key, _, _, _) = fixture([7; 32]);
+        let pins = [([1; 32], [2; 32], [3; 32]), ([4; 32], [5; 32], [6; 32])];
+        let mut store = NonceStore::open(&dir).unwrap();
+        store.commit("legacy", &se, key.signing_share()).unwrap();
+        store.require_witness(Box::new(Pinned(pins))).unwrap();
+        assert!(store.commit("legacy", &se, key.signing_share()).is_err());
+        store.commit("pinned", &se, key.signing_share()).unwrap();
+        for changed in [
+            [([7; 32], pins[0].1, pins[0].2), pins[1]],
+            [(pins[0].0, [8; 32], pins[0].2), pins[1]],
+            [(pins[0].0, pins[0].1, [9; 32]), pins[1]],
+        ] {
+            let mut reopened = NonceStore::open(&dir).unwrap();
+            reopened.require_witness(Box::new(Pinned(changed))).unwrap();
+            assert!(reopened.commit("pinned", &se, key.signing_share()).is_err());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

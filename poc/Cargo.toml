@@ -86,6 +86,8 @@ sapling-crypto = { package = "zakura-sapling-crypto", version = "=2.2.0" }
 ciborium-io        = "0.2"
 
 [features]
+# Legacy research harness only; never enable in shipped builds.
+research-fixtures = []
 # Compile probes that reproduce the two blocked checkpoint-1 requirements.
 # Each FAILS TO COMPILE on purpose; the compiler error is the blocker report.
 probe-zip2005 = []
@@ -110,6 +112,22 @@ optional = true
 [dependencies.loki-relay-protocol]
 path = "../communication/protocol"
 optional = true
+
+[[test]]
+name = "dependency_compatibility"
+required-features = ["research-fixtures"]
+
+[[test]]
+name = "legacy_cli_gate"
+required-features = ["research-fixtures"]
+
+[[bin]]
+name = "loki"
+required-features = ["research-fixtures"]
+
+[[bin]]
+name = "loki_indexer"
+required-features = ["research-fixtures"]
 
 [[bin]]
 # Hosted setup commands in one long-lived process per unlocked profile; see

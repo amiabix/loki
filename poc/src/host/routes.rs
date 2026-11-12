@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::{
-    ceremony, device, payment, recovery, repair,
+    ceremony, device, payment, recovery,
     state::{Session, Shared},
 };
 
@@ -64,8 +64,6 @@ pub fn router(state: Shared) -> Router {
         .route("/api/payments", get(payment::payments))
         .route("/api/pending", get(payment::pending))
         .route("/api/proposed", get(payment::proposed))
-        .route("/api/repair-begin", post(repair::repair_begin))
-        .route("/api/repair-contribute", post(repair::repair_contribute))
         .route("/api/recovery-setup", post(recovery::setup))
         .route("/api/recovery-status", get(recovery::status))
         .route("/api/recovery-backup", get(recovery::fetch))
@@ -208,10 +206,22 @@ mod tests {
             bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: data.to_path_buf(), port: 3001, network: "regtest".into(),
             lightwalletd: None, transport: "local".into(), secure_element: "software".into(),
-            operator_bundle: None, operator_key: None, enrollment_issuer: None,
+            operator_bundle: None, nonce_witnesses: None, operator_key: None, enrollment_issuer: None,
             development_http: false, token: "test".into(),
             frostd_url: "http://127.0.0.1:2744".into(), peers: BTreeMap::new(), loopback_peers: false,
         }))
+    }
+
+    #[tokio::test]
+    async fn unaudited_repair_routes_are_unreachable() {
+        use tonic::codegen::Service;
+        let mut app = router(state(Path::new("/unused")));
+        for path in ["repair-begin", "repair-contribute"] {
+            let request = Request::builder().method("POST").uri(format!("/api/{path}"))
+                .header("x-loki-token", "test").header("content-type", "application/json")
+                .body(axum::body::Body::from("{}")).unwrap();
+            assert_eq!(app.call(request).await.unwrap().status(), StatusCode::NOT_FOUND, "{path}");
+        }
     }
 
     #[tokio::test]

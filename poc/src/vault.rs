@@ -19,12 +19,15 @@
 //! thing. **The address this produces is not a production Loki vault address, and it
 //! carries no quantum-recovery property.**
 
-use orchard::keys::{FullViewingKey, Scope, SpendingKey};
+use orchard::keys::{FullViewingKey, Scope};
+#[cfg(any(test, feature = "research-fixtures"))]
+use orchard::keys::SpendingKey;
 
 /// The fixed test input that `nk` and `rivk` are taken from.
 ///
 /// ASCII "LOKI-G1-TX-TEST-ONLY-NOT-ZIP2005" — chosen so it is obvious in a hex dump
 /// that these bytes are a test fixture and not key material from any derivation.
+#[cfg(any(test, feature = "research-fixtures"))]
 pub const TEST_ONLY_SEED: [u8; 32] = *b"LOKI-G1-TX-TEST-ONLY-NOT-ZIP2005";
 
 /// Why a candidate group key was refused.
@@ -48,6 +51,7 @@ pub enum VaultKeyError {
 ///
 /// Returned as bytes rather than typed values because `CommitIvkRandomness` is private
 /// in orchard; the only public surface is `FullViewingKey::{to_bytes, from_bytes}`.
+#[cfg(any(test, feature = "research-fixtures"))]
 fn test_only_tail() -> [u8; 64] {
     let carrier = FullViewingKey::from(
         &SpendingKey::from_bytes(TEST_ONLY_SEED).expect("the fixed test seed is valid"),
@@ -63,6 +67,7 @@ fn test_only_tail() -> [u8; 64] {
 /// before composing the test-only viewing key.
 ///
 /// **Test-only.** See the module docs.
+#[cfg(any(test, feature = "research-fixtures"))]
 pub fn test_only_fvk(group_ak: &[u8; 32]) -> Result<FullViewingKey, VaultKeyError> {
     if group_ak == &[0u8; 32] {
         return Err(VaultKeyError::Identity);

@@ -6,7 +6,6 @@ use loki_poc::{
         aggregate_and_apply, commitments_from_message, AttemptId, Mailbox, MessageKind,
         PackagePayload, SessionContext, SigningSession,
     },
-    vault,
 };
 use orchard::{
     keys::Scope,
@@ -94,7 +93,7 @@ fn run_signing_attempt(member_count: u16, pair: [u16; 2], secured: bool) {
         .unwrap()
         .try_into()
         .unwrap();
-    let fvk = vault::test_only_fvk(&ak).unwrap();
+    let fvk = loki_poc::zip2005::frost_viewing_key(&ak, &[42; 32]).unwrap();
     let notes = vec![note(&fvk, 1), note(&fvk, 7)];
     let recipient = fvk.address_at(7u64, Scope::External);
     let mut inputs = CandidateInputs {
@@ -523,7 +522,7 @@ fn three_of_four_signer_attempt(signers: [u16; 3]) {
         4, 3, frost::keys::IdentifierList::Default, rand_core::OsRng,
     ).unwrap();
     let ak: [u8; 32] = public.verifying_key().serialize().unwrap().try_into().unwrap();
-    let fvk = vault::test_only_fvk(&ak).unwrap();
+    let fvk = loki_poc::zip2005::frost_viewing_key(&ak, &[42; 32]).unwrap();
     let spent = note(&fvk, 1);
     let recipient = fvk.address_at(7u64, Scope::External);
     let mut inputs = CandidateInputs {

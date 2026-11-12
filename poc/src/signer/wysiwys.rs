@@ -34,7 +34,7 @@ pub struct PaymentView {
     pub amount_zat: u64,
     pub fee_zat: u64,
     pub change_zat: u64,
-    /// The payee's memo, recovered from the ciphertext (empty if none/unrecoverable).
+    /// The payee's memo, recovered from the ciphertext.
     pub memo: Vec<u8>,
     /// Consensus branch id the PCZT commits to (e.g. NU7). The binding network fact.
     pub network_branch_id: u32,
@@ -98,6 +98,9 @@ pub fn describe_pczt(pczt_bytes: &[u8], vault_fvk: &FullViewingKey) -> Result<Pa
                     total_out =
                         total_out.checked_add(value).ok_or("output value overflow")?;
 
+                    // Recover every output with its reconstructed note's esk/pk_d.
+                    let memo = recover_memo(action, &note)
+                        .ok_or_else(|| format!("{label}: encrypted note recovery failed"))?;
                     if recipient == change_address {
                         change_zat =
                             change_zat.checked_add(value).ok_or("change overflow")?;
@@ -109,9 +112,6 @@ pub fn describe_pczt(pczt_bytes: &[u8], vault_fvk: &FullViewingKey) -> Result<Pa
                     if payee.is_some() {
                         return Err("pczt has more than one non-change payment output".into());
                     }
-                    // Recover the payee memo from the ciphertext as the SENDER (vault):
-                    // the reconstructed note's esk/pk_d decrypt enc_ciphertext.
-                    let memo = recover_memo(action, &note).unwrap_or_default();
                     payee = Some((recipient, value, memo));
                 }
                 Ok(())
@@ -221,6 +221,22 @@ mod tests {
     };
     use reddsa_frost::frost::redpallas as frost;
     use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
+
+    #[test]
+    fn describe_rejects_unrecoverable_payee_and_change() {
+        let recipient = FullViewingKey::from(&orchard::keys::SpendingKey::from_bytes([8; 32]).unwrap())
+            .address_at(0u64, Scope::External);
+        let (pczt, fvk, _) = sample_pczt(recipient, b"memo");
+        describe_pczt(&pczt, &fvk).unwrap();
+        for index in 0..2 {
+            let wire = pczt::v2::Pczt::try_from(pczt::Pczt::parse(&pczt).unwrap()).unwrap();
+            let mut value = serde_json::to_value(wire).unwrap();
+            value["ironwood"]["actions"][index]["output"]["ephemeral_key"] =
+                value["ironwood"]["actions"][1 - index]["output"]["ephemeral_key"].clone();
+            let bad = serde_json::from_value::<pczt::v2::Pczt>(value).unwrap().serialize();
+            assert!(describe_pczt(&bad, &fvk).is_err(), "accepted unrecoverable output {index}");
+        }
+    }
 
     const SPEND_VALUE: u64 = 625_000_000;
     const AMOUNT: u64 = 40_000_000;

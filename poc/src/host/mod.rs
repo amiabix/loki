@@ -6,7 +6,9 @@
 mod ceremony;
 mod device;
 mod payment;
+mod nonce_witness;
 mod recovery;
+#[cfg(test)]
 mod repair;
 mod routes;
 mod state;
@@ -55,6 +57,7 @@ pub fn config_from_args(args: &[String]) -> Result<Config, String> {
         transport: value("--transport").unwrap_or_else(|| "local".into()),
         secure_element: value("--secure-element").unwrap_or_else(|| "software".into()),
         operator_bundle: value("--operator-bundle").map(PathBuf::from),
+        nonce_witnesses: value("--nonce-witnesses").map(PathBuf::from),
         operator_key: value("--operator-key"),
         enrollment_issuer: value("--enrollment-issuer").map(PathBuf::from),
         development_http: flag("--development-http"),

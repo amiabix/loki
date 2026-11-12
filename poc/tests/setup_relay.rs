@@ -1185,7 +1185,11 @@ fn run_owned_services_flow(mode: OwnedFlow, network: &str) {
                 assert_eq!(evidence["state"]["birth_height"], 4_465_026);
                 assert_eq!(evidence["roster"]["birth_height"], 4_465_026);
                 assert!(evidence["state"]["address"].as_str().unwrap().starts_with("utest"));
-                let fixed = loki_poc::vault::test_only_fvk(&ak).unwrap();
+                // Reconstruct the retired fixture only in this test; it is absent from the library.
+                let carrier = orchard::keys::SpendingKey::from_bytes(*b"LOKI-G1-TX-TEST-ONLY-NOT-ZIP2005").unwrap();
+                let mut fixed = orchard::keys::FullViewingKey::from(&carrier).to_bytes();
+                fixed[..32].copy_from_slice(&ak);
+                let fixed = orchard::keys::FullViewingKey::from_bytes(&fixed).unwrap();
                 assert_ne!(fvk.to_bytes(), fixed.to_bytes());
                 assert_ne!(
                     evidence["state"]["address"],

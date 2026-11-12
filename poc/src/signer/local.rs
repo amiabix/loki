@@ -441,6 +441,12 @@ impl<SE: SecureElement> LocalSigner<SE> {
         Ok(signer)
     }
 
+    /// Require external claims before releasing shares, binding the witnesses into each nonce.
+    pub fn with_nonce_witness(mut self, witness: Box<dyn crate::signing_session::NonceWitness + Send>) -> Result<Self, SignerError> {
+        self.nonces.require_witness(witness).map_err(|e| SignerError::Other(e.to_string()))?;
+        Ok(self)
+    }
+
     /// Build a signing-ready signer from a member's already-opened, certified vault state
     /// ([`crate::member_state::open`]). The sealed `vault.sealed` material — this member's
     /// `KeyPackage`, the group `PublicKeyPackage`, and the vault FVK — is re-sealed under
@@ -1681,6 +1687,85 @@ pub(crate) mod tests {
         )
         .unwrap();
         (signer, kp)
+    }
+
+    // Independent durable witness state deliberately excluded from the profile snapshot.
+    struct DurableWitness(PathBuf);
+    impl crate::signing_session::NonceWitness for DurableWitness {
+        fn pins(&self) -> crate::signing_session::WitnessPins {
+            [([1; 32], [2; 32], [3; 32]), ([4; 32], [5; 32], [6; 32])]
+        }
+        fn claim(&mut self, cid: [u8; 32], record: &[u8]) -> Result<(), String> {
+            use std::io::Write;
+            std::fs::create_dir_all(&self.0).map_err(|e| e.to_string())?;
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
+                .open(self.0.join(hex::encode(cid))).map_err(|_| "nonce already claimed")?;
+            file.write_all(record).and_then(|_| file.sync_all()).map_err(|e| e.to_string())
+        }
+    }
+
+    struct UnavailableWitness;
+    impl crate::signing_session::NonceWitness for UnavailableWitness {
+        fn pins(&self) -> crate::signing_session::WitnessPins {
+            DurableWitness(PathBuf::new()).pins()
+        }
+        fn claim(&mut self, _: [u8; 32], _: &[u8]) -> Result<(), String> {
+            Err("external witness unavailable".into())
+        }
+    }
+
+    #[test]
+    fn profile_rollback_cannot_release_a_second_share_for_restored_nonce() {
+        let (shares, public, fvk) = dealer_vault();
+        let key = frost::keys::KeyPackage::try_from(shares[&frost::Identifier::try_from(1u16).unwrap()].clone()).unwrap();
+        let dir = tempdir("rollback-profile");
+        let witness_dir = tempdir("external-witness");
+        let reopen = || LocalSigner::with_sealed_share(
+            1, 2, 3, [1; 32], "test vault".into(), Network::Regtest,
+            SoftwareSecureElement::from_kek([23; 32]), &key.serialize().unwrap(),
+            public.serialize().unwrap(), fvk.clone(), dir.clone(), Box::new(|_| true),
+        ).unwrap().with_nonce_witness(Box::new(DurableWitness(witness_dir.clone()))).unwrap();
+        let mut signer = reopen();
+        let session = connect_signer(&mut signer);
+        let cand = CandidateRef { vault_id: [1; 32], payment_id: [7; 32], attempt_id: [9; 32] };
+        let commitment = signer.sign_commit(&session, &cand).unwrap();
+        let peer = frost::keys::KeyPackage::try_from(shares[&frost::Identifier::try_from(2u16).unwrap()].clone()).unwrap();
+        let (peer_nonces, peer_commitment) = frost::round1::commit(peer.signing_share(), &mut rand_core::OsRng);
+        let (pczt, package, seed) = candidate_and_package(&fvk, &key, &public,
+            *peer.identifier(), peer_commitment, commitment, true);
+        let nonce_id = signer.nonce_id(&cand);
+        let snapshot = std::fs::read(dir.join(format!("{nonce_id}.nonce"))).unwrap();
+        signer = signer.with_nonce_witness(Box::new(UnavailableWitness)).unwrap();
+        assert!(signer.sign_approve(&session, &cand, &pczt, &package, &seed)
+            .unwrap_err().to_string().contains("external witness unavailable"));
+        assert_eq!(signer.nonces.state(&nonce_id), crate::signer::nonce::NonceState::Committed);
+        signer = signer.with_nonce_witness(Box::new(DurableWitness(witness_dir.clone()))).unwrap();
+        let first = signer.sign_approve(&session, &cand, &pczt, &package, &seed).unwrap();
+        assert_eq!(signer.sign_approve(&session, &cand, &pczt, &package, &seed).unwrap().serialize(), first.serialize());
+        let second = frost_rerandomized::sign_with_randomizer_seed(&package, &peer_nonces, &peer, &seed).unwrap();
+        let params = frost_rerandomized::RandomizedParams::regenerate_from_seed_and_commitments(
+            public.verifying_key(), &seed, package.signing_commitments(),
+        ).unwrap();
+        let signature = frost_rerandomized::aggregate(&package,
+            &BTreeMap::from([(*key.identifier(), first), (*peer.identifier(), second)]), &public, &params).unwrap();
+        params.randomized_verifying_key().verify(package.message(), &signature).unwrap();
+        drop(signer);
+        std::fs::remove_file(dir.join(format!("{nonce_id}.burn"))).unwrap();
+        std::fs::write(dir.join(format!("{nonce_id}.nonce")), snapshot).unwrap();
+        let mut signer = reopen();
+        let session = connect_signer(&mut signer);
+        assert_eq!(signer.sign_commit(&session, &cand).unwrap(), commitment);
+        // Rebuild a valid candidate/package with fresh output randomness and the SAME nonce.
+        // The signer must refuse even when its caller has forgotten the prior signing.
+        let (other_pczt, other_package, other_seed) = candidate_and_package(&fvk, &key, &public,
+            *peer.identifier(), peer_commitment, commitment, true);
+        assert_ne!(package.message(), other_package.message());
+        let error = signer.sign_approve(&session, &cand, &other_pczt, &other_package, &other_seed)
+            .expect_err("released a second real FROST share after profile rollback");
+        assert!(error.to_string().contains("nonce already claimed"), "{error}");
+        assert!(!dir.join(format!("{nonce_id}.burn")).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(witness_dir).unwrap();
     }
 
     // (a) sign_approve REFUSES when pkg.message() != sighash(rendered pczt), and SUCCEEDS

@@ -2,7 +2,6 @@ use loki_poc::{
     intent::{ChangePolicy, Intent},
     setup_transport::Identity,
     signing_session::{AttemptId, Mailbox, MessageKind, SessionContext, SigningSession},
-    vault,
 };
 use reddsa_frost::frost::redpallas as frost;
 use std::{collections::BTreeMap, fs, sync::Arc, thread};
@@ -173,7 +172,7 @@ fn concurrent_start_has_one_winner_and_crash_before_share_requires_new_attempt()
         .unwrap()
         .try_into()
         .unwrap();
-    let fvk = vault::test_only_fvk(&ak).unwrap();
+    let fvk = loki_poc::zip2005::frost_viewing_key(&ak, &[42; 32]).unwrap();
     let intent = Intent {
         proposer: key.identifier().serialize(),
         created_height: 700,

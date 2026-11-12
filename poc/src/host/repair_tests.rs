@@ -399,7 +399,7 @@ async fn repair_handlers_require_unlock_consent_and_local_relay_and_original_vau
         lightwalletd: None,
         transport: "local".into(),
         secure_element: "software".into(),
-        operator_bundle: None,
+        operator_bundle: None, nonce_witnesses: None,
         operator_key: None,
         enrollment_issuer: None,
         development_http: false,

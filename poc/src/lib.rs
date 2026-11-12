@@ -14,6 +14,21 @@
 //! `probe-zip2005` feature still records the missing upstream API. C1.4 is supplied by
 //! an isolated patch to vendored orchard; see vendor/README.md.
 
+#[cfg_attr(not(feature = "research-fixtures"), doc = r#"
+Production builds do not export research fixtures.
+
+```compile_fail
+use loki_poc::vault::test_only_fvk;
+```
+
+```compile_fail
+use loki_poc::candidate::build_tampered;
+```
+
+```compile_fail
+use loki_poc::candidate::{forbidden_transparent_bundle, forbidden_sapling_bundle};
+```
+"#)]
 pub mod candidate;
 #[cfg(test)]
 mod coordinator;

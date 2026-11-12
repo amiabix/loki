@@ -53,6 +53,7 @@ pub extern "C" fn loki_signer_enclave_selftest() -> i32 {
 /// keyless signing loop to a signature the prover accepts. Unlike the seal/unseal selftest,
 /// this proves the Enclave does the ECIES unwrap for every quorum member *inside the real
 /// sign flow*. Returns 0 on success; the loop's error text is logged to stderr on failure.
+#[cfg(test)]
 #[no_mangle]
 pub extern "C" fn loki_signer_enclave_payment_selftest() -> i32 {
     let tags: [&[u8]; 3] = [

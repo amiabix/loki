@@ -215,6 +215,7 @@ pub fn build_candidate<P: Parameters + Clone>(
 /// `build_candidate` always sends change to the vault's own internal address, which is
 /// the honest behaviour. The tamper harness needs to produce the dishonest variant so the
 /// signer's change-address check has something real to refuse.
+#[cfg(any(test, feature = "research-fixtures"))]
 pub fn build_tampered<P: Parameters + Clone>(
     params: &P,
     inputs: &CandidateInputs<'_>,
@@ -270,6 +271,7 @@ pub fn build_tampered<P: Parameters + Clone>(
 /// the component can be grafted onto an otherwise honest candidate. The result will never
 /// prove or mine, which is the point: the signer has to refuse it before the prover is
 /// ever reached.
+#[cfg(any(test, feature = "research-fixtures"))]
 pub fn forbidden_transparent_bundle() -> Result<zcash_transparent::pczt::Bundle, String> {
     use std::collections::BTreeMap;
     use zcash_transparent::pczt::{Bundle, Output};
@@ -290,6 +292,7 @@ pub fn forbidden_transparent_bundle() -> Result<zcash_transparent::pczt::Bundle,
 ///
 /// `cv` has to be a real non-small-order point, so it is derived properly; everything
 /// else is the smallest value that parses.
+#[cfg(any(test, feature = "research-fixtures"))]
 pub fn forbidden_sapling_bundle() -> Result<sapling_crypto::pczt::Bundle, String> {
     use sapling_crypto::{
         pczt::{Bundle, Output},

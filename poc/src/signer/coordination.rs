@@ -375,9 +375,8 @@ where
 /// `drive_to_signed_pczt` verifies the aggregated signature under the randomized group key
 /// before returning, and we re-confirm the intended spend now carries a spend-auth sig — so
 /// `Ok(())` means that `SecureElement` unwrapped every member's DEK inside the real sign flow.
-/// Shared by the cargo test (ephemeral Enclave) and the signed-app FFI selftest (persistent,
-/// Face-ID-capable Enclave) so both exercise one code path.
-#[cfg(any(test, all(feature = "apple-enclave", target_os = "macos")))]
+/// Test-only: the shipped signer never constructs a dealer-generated vault.
+#[cfg(test)]
 pub(crate) fn prove_keyless_loop<SE: crate::signer::secure_element::SecureElement>(
     threshold: u16,
     members: u16,

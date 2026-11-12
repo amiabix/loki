@@ -374,6 +374,7 @@ fn roster_of(c: &Ceremony) -> Result<FrostRoster, String> {
 }
 
 /// The authenticated original roster used to authorize a hosted repair.
+#[cfg(test)]
 pub(super) fn repair_roster(data: &Path, pass: &str, vault: &str) -> Result<FrostRoster, String> {
     let c = load(data, pass, vault)?;
     let roster = roster_of(&c)?;
@@ -1367,7 +1368,7 @@ mod tests {
             bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data, port: 3001, network: "regtest".into(),
             lightwalletd: None, transport: "local".into(), secure_element: "software".into(),
-            operator_bundle: None, operator_key: None, enrollment_issuer: None,
+            operator_bundle: None, nonce_witnesses: None, operator_key: None, enrollment_issuer: None,
             development_http: false, token: "test".into(), frostd_url: String::new(),
             peers: BTreeMap::new(), loopback_peers: false,
         }));
@@ -1758,7 +1759,7 @@ mod tests {
         let st = std::sync::Arc::new(AppState::new(Config {
             bind: "127.0.0.1".parse().unwrap(), advertise_url: None,
             data: data.clone(), port: 3001, network: "regtest".into(),
-            lightwalletd: None, transport: "local".into(), secure_element: "software".into(), operator_bundle: None,
+            lightwalletd: None, transport: "local".into(), secure_element: "software".into(), operator_bundle: None, nonce_witnesses: None,
             operator_key: None, enrollment_issuer: None, development_http: false,
             token: "test".into(), frostd_url: "http://127.0.0.1:2744".into(),
             peers: BTreeMap::new(), loopback_peers: false,
@@ -1793,7 +1794,7 @@ mod tests {
             lightwalletd: None,
             transport: "local".into(),
             secure_element: "software".into(),
-            operator_bundle: None,
+            operator_bundle: None, nonce_witnesses: None,
             operator_key: None,
             enrollment_issuer: None,
             development_http: false,
@@ -1848,7 +1849,7 @@ mod tests {
             lightwalletd: None,
             transport: "local".into(),
             secure_element: "software".into(),
-            operator_bundle: None,
+            operator_bundle: None, nonce_witnesses: None,
             operator_key: None,
             enrollment_issuer: None,
             development_http: false,
