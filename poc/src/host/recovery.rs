@@ -131,7 +131,7 @@ pub(super) async fn fetch(
 
 /// POST /api/recovery-restore { vault, words } — rebuild this member's vault share from the
 /// stored recovery backup using the 24 words. Requires an unlocked session (the restored
-/// `vault.sealed` is sealed under the account passphrase). After this the member can pay again.
+/// public `vault.sealed` is passphrase-sealed; the share is re-sealed under the device element).
 pub(super) async fn restore(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     let (data, pass) = {
         let session = st.session.read().await;
@@ -146,7 +146,7 @@ pub(super) async fn restore(State(st): State<Shared>, Json(body): Json<Value>) -
     ) else {
         return err(StatusCode::BAD_REQUEST, "missing vault or words");
     };
-    match super::ceremony::restore_vault_from_backup(&data, vault, words.trim(), &pass) {
+    match super::ceremony::restore_vault_from_backup(&data, vault, words.trim(), &pass, &st.config) {
         Ok(()) => ok(json!({ "restored": true })),
         Err(e) => err(StatusCode::BAD_REQUEST, e),
     }

@@ -9,6 +9,14 @@ use std::sync::{Arc, Mutex};
 const PASS: &str = "member passphrase";
 const ORIGIN: &str = "https://coordinator.test";
 
+#[cfg(feature = "relay-communication")]
+pub(crate) fn completed_signers(vault: [u8; 32]) -> Vec<(LocalSigner<SoftwareSecureElement>, PathBuf)> {
+    let (mut members, document) = setup_members(2, 3, vault);
+    let vault_ref = begin(&mut members, &document);
+    complete(&mut members, &vault_ref, &mut Vec::new());
+    members.into_iter().map(|m| (m.signer, m.dir)).collect()
+}
+
 fn tempdir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
         "loki-setup-{tag}-{}-{}",

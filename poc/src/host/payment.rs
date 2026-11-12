@@ -95,6 +95,7 @@ struct Vault {
     network: VaultNetwork,
     fvk: FullViewingKey,
     key: frost::keys::KeyPackage,
+    share_epoch: u64,
     public: frost::keys::PublicKeyPackage,
     identity: Identity,
     threshold: u16,
@@ -251,7 +252,7 @@ fn spawn_signing(st: Shared, data: PathBuf, pass: Zeroizing<String>, vault: Stri
             let Some(_runner) = claim_payment(&st, &vault, &attempt, "signer")? else { return Ok(()) };
             let mut p = read_payment(&data, &pass, &vault, &attempt)?;
             if !matches!(p.phase.as_str(), "signing" | "approved") || !p.approval_requested || p.approval_complete { return Ok(()); }
-            let v = load_vault(&data, &pass, &vault, &st.config.network)?;
+            let v = load_vault(&data, &pass, &vault, &st.config)?;
             check_intent(&p, &v)?;
             if p.open_approval && p.proposer != v.slot {
                 let response = peer_request(&st.config, &vault, Some(&attempt), &v, p.proposer, Some(&p))?;
@@ -325,7 +326,7 @@ pub(super) fn spawn_auto_resume(st: Shared) {
         }
     });
 }
-fn load_vault(data: &Path, pass: &str, vault: &str, configured: &str) -> Result<Vault, String> {
+fn load_vault(data: &Path, pass: &str, vault: &str, config: &super::Config) -> Result<Vault, String> {
     let dir = member_dir(data, vault)?;
     let sealed = Zeroizing::new(
         dir.read_sealed("vault.sealed", pass)
@@ -336,7 +337,7 @@ fn load_vault(data: &Path, pass: &str, vault: &str, configured: &str) -> Result<
         return Err("sealed vault identity or derivation mismatch".into());
     }
     let network = VaultNetwork::parse(required(&v, "network")?)?;
-    if network.label() != configured {
+    if network.label() != config.network {
         return Err("vault and coordinator networks differ".into());
     }
     let slot: u16 = v["my_frost_id"]
@@ -354,16 +355,29 @@ fn load_vault(data: &Path, pass: &str, vault: &str, configured: &str) -> Result<
     }
     let identity = super::ceremony::identity(data, pass, slot)?;
     let ak = hex32(required(&v, "group_ak")?)?;
-    let secret = Zeroizing::new(hex32(required(&v, "vault_secret")?)?);
+    if v.get("key_package").is_some() || v.get("vault_secret").is_some() {
+        return Err("legacy vault contains password-only spend material; migrate or restore into a fresh device profile".into());
+    }
+    let sdir = super::ceremony::signer_dir(data, vault)?;
+    let store = crate::signer::store::SignerStore::open(&sdir)?;
+    let expected_network = match network { VaultNetwork::Regtest => Network::Regtest, VaultNetwork::Testnet => Network::Testnet };
+    if store.vault() != hex32(vault)? || store.member() != slot || store.network() != expected_network {
+        return Err("secure-element share belongs to another vault or member".into());
+    }
+    let se = config.open_secure_element(&sdir, pass)?;
+    let (share_epoch, raw) = store.read(&se, crate::signer::store::FileKind::Share)?
+        .ok_or("missing secure-element share; restore from recovery backup")?;
+    let (key_bytes, public_bytes, secret) = crate::signer::local::decode_share(&raw)?;
+    let secret = Zeroizing::new(secret);
     let fvk = zip2005::frost_viewing_key(&ak, &secret)
         .map_err(|e| format!("group viewing key: {e:?}"))?;
     if v["group_address"].as_str() != Some(&vault::unified_address(&fvk, network.network_type())) {
         return Err("sealed vault address mismatch".into());
     }
-    let key = frost::keys::KeyPackage::deserialize(
-        &hex::decode(required(&v, "key_package")?).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    if hex::encode(public_bytes) != required(&v, "public_package")? {
+        return Err("secure-element share and public vault metadata differ".into());
+    }
+    let key = frost::keys::KeyPackage::deserialize(&key_bytes).map_err(|e| e.to_string())?;
     let public = frost::keys::PublicKeyPackage::deserialize(
         &hex::decode(required(&v, "public_package")?).map_err(|e| e.to_string())?,
     )
@@ -418,6 +432,7 @@ fn load_vault(data: &Path, pass: &str, vault: &str, configured: &str) -> Result<
         network,
         fvk,
         key,
+        share_epoch,
         public,
         identity,
         threshold,
@@ -498,6 +513,8 @@ struct ReviewedTransport<'a> {
     inner: &'a FrostdTransport,
     payment: &'a Payment,
     vault: &'a Vault,
+    data: &'a Path,
+    pass: &'a str,
 }
 
 impl Transport for ReviewedTransport<'_> {
@@ -512,7 +529,7 @@ impl Transport for ReviewedTransport<'_> {
     }
     fn send(&self, channel: &FrostdChannel, to: &[Peer], message: &Outbound) -> Result<(), String> {
         if let Outbound::Candidate(candidate) = message {
-            review_candidate(candidate.as_bytes(), self.payment, self.vault)?;
+            bind_approved_candidate(self.data, self.pass, candidate.as_bytes(), self.payment, self.vault)?;
         }
         self.inner
             .send(channel, to, message)
@@ -526,7 +543,7 @@ impl Transport for ReviewedTransport<'_> {
         for incoming in &messages {
             if pczt::Pczt::parse(&incoming.message).is_ok() {
                 if incoming.from != self.vault.peers[&self.payment.proposer] { return Err("candidate from a non-proposer".into()); }
-                review_candidate(&incoming.message, self.payment, self.vault)?;
+                bind_approved_candidate(self.data, self.pass, &incoming.message, self.payment, self.vault)?;
             } else if Some(incoming.from.0) != self.payment.coordinator.as_ref().map(|c| c.encryption) {
                 return Err("signing message from a non-coordinator".into());
             }
@@ -670,7 +687,7 @@ fn session_view(p: &Payment) -> Result<Value, String> {
 pub(super) async fn peer_session(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     with_body(st, body, |st, data, pass, body| {
         let vault = required(&body, "vault")?;
-        let v = load_vault(&data, &pass, vault, &st.config.network)?;
+        let v = load_vault(&data, &pass, vault, &st.config)?;
         let slot: u16 = body["sender"].as_u64().ok_or("missing sender")?
             .try_into().map_err(|_| "invalid sender")?;
         let peer = v.roster.get(&slot).ok_or("sender outside vault roster")?;
@@ -802,7 +819,7 @@ fn url(st: &Shared) -> Result<&str, String> {
 pub(super) async fn balance(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     with_body(st, body, |st, data, pass, body| {
         let vault = required(&body, "vault")?;
-        let v = load_vault(&data, &pass, vault, &st.config.network)?;
+        let v = load_vault(&data, &pass, vault, &st.config)?;
         let (w, _, _) = wallet(&data, &pass, vault, &v, url(&st)?)?;
         Ok(json!({"balance_zat": w.ironwood_balance_zat()?}))
     })
@@ -812,7 +829,7 @@ pub(super) async fn balance(State(st): State<Shared>, Json(body): Json<Value>) -
 pub(super) async fn draft(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     with_body(st, body, |st, data, pass, body| {
         let vault = required(&body, "vault")?;
-        let v = load_vault(&data, &pass, vault, &st.config.network)?;
+        let v = load_vault(&data, &pass, vault, &st.config)?;
         let recipient = required(&body, "recipient")?;
         let address = vault::orchard_receiver_from_ua(recipient, v.network.network_type())?;
         let amount_zat: u64 = required(&body, "amount_zat")?.parse().map_err(|_| "invalid amount_zat")?;
@@ -866,7 +883,7 @@ pub(super) async fn publish(State(st): State<Shared>, Json(body): Json<Value>) -
     with_body(st, body, |st, data, pass, body| {
         let _guard = st.payment.lock().map_err(|e| e.to_string())?;
         let (vault, attempt) = pair(&body)?;
-        let v = load_vault(&data, &pass, &vault, &st.config.network)?;
+        let v = load_vault(&data, &pass, &vault, &st.config)?;
         let mut p = read_payment(&data, &pass, &vault, &attempt)?;
         if p.proposer != v.slot || p.phase != "draft" {
             return Err("only the proposer can publish a draft".into());
@@ -911,7 +928,7 @@ pub(super) async fn review(State(st): State<Shared>, Json(body): Json<Value>) ->
     with_body(st, body, |st, data, pass, body| {
         let _guard = st.payment.lock().map_err(|e| e.to_string())?;
         let (vault, attempt) = pair(&body)?;
-        let v = load_vault(&data, &pass, &vault, &st.config.network)?;
+        let v = load_vault(&data, &pass, &vault, &st.config)?;
         let mut p = discover(&st, &data, &pass, &vault, &attempt, &v)?;
         if p.phase != "signing" || p.session_id.is_none() { return Err("payment is not signing".into()); }
         check_intent(&p, &v)?;
@@ -942,8 +959,9 @@ pub(super) async fn approve(State(st): State<Shared>, Json(body): Json<Value>) -
         {
             return Err("invalid or repeated payment approval".into());
         }
-        let v = load_vault(&data, &pass, &vault, &work_st.config.network)?;
+        let v = load_vault(&data, &pass, &vault, &work_st.config)?;
         check_intent(&p, &v)?;
+        record_approval(&data, &pass, &p)?;
         p.approval_requested = true;
         save_payment(&data, &pass, &p)?;
         drop(_guard);
@@ -953,6 +971,57 @@ pub(super) async fn approve(State(st): State<Shared>, Json(body): Json<Value>) -
     .await;
     reply
 }
+fn record_approval(data: &Path, pass: &str, p: &Payment) -> Result<(), String> {
+    let dir = payment_dir(data, &p.vault)?;
+    let file = format!("{}.consent", p.attempt);
+    let intent = serde_json::to_vec(&approval_intent(p)).map_err(|e| e.to_string())?;
+    if !dir.exists(&file) {
+        dir.write_sealed(&file, &intent, pass).map_err(|e| e.to_string())?;
+    }
+    require_approval(data, pass, p)
+}
+
+fn require_approval(data: &Path, pass: &str, p: &Payment) -> Result<(), String> {
+    let raw = payment_dir(data, &p.vault)?.read_sealed(&format!("{}.consent", p.attempt), pass)
+        .map_err(|_| "no recorded member consent for this attempt")?;
+    let intent: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    if intent != approval_intent(p) { return Err("payment differs from recorded member consent".into()); }
+    Ok(())
+}
+
+fn bind_approved_candidate(data: &Path, pass: &str, bytes: &[u8], p: &Payment, v: &Vault) -> Result<(), String> {
+    require_approval(data, pass, p)?;
+    review_candidate(bytes, p, v)?;
+    let sighash = crate::signer::wysiwys::sighash_of_pczt(bytes, &v.fvk)?;
+    let dir = payment_dir(data, &p.vault)?;
+    let file = format!("{}.consent-sighash", p.attempt);
+    if !dir.exists(&file) {
+        dir.write_sealed(&file, &sighash, pass).map_err(|e| e.to_string())?;
+    }
+    if dir.read_sealed(&file, pass).map_err(|e| e.to_string())? != sighash {
+        return Err("candidate differs from the approved sighash; start a new attempt".into());
+    }
+    Ok(())
+}
+
+fn payment_approval(data: PathBuf, pass: Zeroizing<String>, payment: Payment) -> crate::signer::local::ApprovalPolicy {
+    Box::new(move |request| {
+        let approved = || -> Result<bool, String> {
+            require_approval(&data, &pass, &payment)?;
+            let attempt = hex32(&payment.attempt)?;
+            let candidate = CandidateRef { vault_id: hex32(&payment.vault)?, payment_id: attempt, attempt_id: attempt };
+            // Each input lane has its own nonce id, but signs the same approved candidate.
+            if !(0..payment.note_selection.len()).any(|lane| crate::payment_transport::lane_cand(&candidate, lane) == *request.candidate) {
+                return Ok(false);
+            }
+            let hash = payment_dir(&data, &payment.vault)?.read_sealed(&format!("{}.consent-sighash", payment.attempt), &pass)
+                .map_err(|e| e.to_string())?;
+            Ok(hash == request.sighash)
+        };
+        approved().unwrap_or(false)
+    })
+}
+
 fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<(), String> {
     if p.signers.len() != usize::from(v.threshold) || !p.signers.contains(&v.slot) {
         return Err("signing quorum is not ready".into());
@@ -1005,6 +1074,8 @@ fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<
         inner: &tx,
         payment: p,
         vault: v,
+        data,
+        pass,
     };
     let signer_network = match v.network {
         VaultNetwork::Regtest => Network::Regtest,
@@ -1012,12 +1083,13 @@ fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<
     };
     let nonce_dir = member_dir(data, &p.vault)?.path().join("signer-nonces");
     let se = st.config.open_secure_element(&nonce_dir, pass)?;
-    let mut signer = LocalSigner::with_sealed_share(
+    let nonces = crate::signer::nonce::NonceStore::open_at_epoch(&nonce_dir, v.share_epoch).map_err(|e| e.to_string())?;
+    let mut signer = LocalSigner::from_restored(
         v.slot, v.threshold, v.peers.len() as u16, hex32(&p.vault)?,
         p.vault.clone(), signer_network, se,
-        &v.key.serialize().map_err(|e| e.to_string())?,
+        &Zeroizing::new(v.key.serialize().map_err(|e| e.to_string())?),
         v.public.serialize().map_err(|e| e.to_string())?, v.fvk.clone(),
-        nonce_dir, Box::new(|_| true),
+        v.share_epoch, nonces, payment_approval(data.to_path_buf(), Zeroizing::new(pass.to_owned()), p.clone()), None,
     ).and_then(|s| s.with_nonce_witness(Box::new(witness))).map_err(|e| e.to_string())?;
     if let Some(inputs) = &owned {
         signer.set_candidate_notes(inputs.notes.clone());
@@ -1110,7 +1182,7 @@ fn finalization_view(p: &Payment) -> Value {
 pub(super) async fn finish(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     with_body(st, body, |st, data, pass, body| {
         let (vault, attempt) = pair(&body)?;
-        let v = load_vault(&data, &pass, &vault, &st.config.network)?;
+        let v = load_vault(&data, &pass, &vault, &st.config)?;
         let guard = st.payment.lock().map_err(|e| e.to_string())?;
         let mut p = read_payment(&data, &pass, &vault, &attempt)?;
         if p.proposer != v.slot {
@@ -1154,7 +1226,7 @@ fn run_finalization(st: Shared, data: PathBuf, pass: Zeroizing<String>, vault: S
             p
         };
         if !matches!(p.phase.as_str(), "signing" | "approved") || !p.finish_requested { return Ok(finalization_view(&p)); }
-        let v = load_vault(&data, &pass, &vault, &st.config.network)?;
+        let v = load_vault(&data, &pass, &vault, &st.config)?;
         if p.proposer != v.slot { return Err("only the proposer can finish a signing payment".into()); }
         check_intent(&p, &v)?;
         if p.signed_pczt.is_none()
@@ -1275,7 +1347,7 @@ fn run_finalization(st: Shared, data: PathBuf, pass: Zeroizing<String>, vault: S
 pub(super) async fn verify(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     with_body(st, body, |st, data, pass, body| {
         let (vault, attempt) = pair(&body)?;
-        let v = load_vault(&data, &pass, &vault, &st.config.network)?;
+        let v = load_vault(&data, &pass, &vault, &st.config)?;
         let mut p = read_payment(&data, &pass, &vault, &attempt)?;
         let txid = required(&body, "txid")?;
         if p.txid.as_deref() != Some(txid) {
@@ -1337,7 +1409,7 @@ pub(super) async fn payments(
         Err(e) => return e,
     };
     blocking(move || {
-        let v = load_vault(&data, &pass, &vault, &st.config.network)?;
+        let v = load_vault(&data, &pass, &vault, &st.config)?;
         let (mut w, mut client, rt) = wallet(&data, &pass, &vault, &v, url(&st)?)?;
         let mempool = rt.block_on(w.scan_mempool(&mut client))?;
         let history: Vec<_> = w.transaction_history()?.into_iter()
@@ -1399,7 +1471,7 @@ pub(super) async fn pending(
         Err(e) => return e,
     };
     blocking(move || {
-        let v = load_vault(&data, &pass, &vault, &st.config.network)?;
+        let v = load_vault(&data, &pass, &vault, &st.config)?;
         let mut out = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for &slot in v.base_urls.keys() {
@@ -1469,9 +1541,16 @@ mod tests {
         let p = payment_fixture();
         let dir = MemberDir::create(&data.join("vaults"), &p.vault).unwrap();
         let sealed = super::super::ceremony::vault_sealed_bytes(
-            &p.vault, 1, 2, 3, "", &key, &public, &[42;32], 2, VaultNetwork::Regtest,
+            &p.vault, 1, 2, 3, "", &public,
+            &zip2005::frost_viewing_key(&public.verifying_key().serialize().unwrap().try_into().unwrap(), &[42;32]).unwrap(),
+            2, VaultNetwork::Regtest,
         ).unwrap();
         dir.write_sealed("vault.sealed", &sealed, "pass").unwrap();
+        let sdir = super::super::ceremony::signer_dir(&data, &p.vault).unwrap();
+        let se = test_state().config.open_secure_element(&sdir, "pass").unwrap();
+        let store = crate::signer::store::SignerStore::create(&sdir, Network::Regtest, hex32(&p.vault).unwrap(), 1).unwrap();
+        store.write(&se, crate::signer::store::FileKind::Share, 0,
+            &crate::signer::local::encode_share(&key.serialize().unwrap(), &public.serialize().unwrap(), &[42;32])).unwrap();
         let slots: BTreeMap<_, _> = identities.iter().map(|id| {
             let id = id.public();
             (id.id, json!({"identity":{"id":id.id,"signing":hex::encode(id.signing),"encryption":hex::encode(id.encryption)}}))
@@ -1483,11 +1562,128 @@ mod tests {
         (data, identities, p)
     }
 
+    #[test]
+    fn custody_metadata_does_not_contain_spend_material() {
+        let (data, _, p) = hosted_payment_fixture();
+        let raw = member_dir(&data, &p.vault).unwrap().read_sealed("vault.sealed", "pass").unwrap();
+        let metadata: Value = serde_json::from_slice(&raw).unwrap();
+        assert!(metadata.get("key_package").is_none(), "passphrase alone recovered the FROST share");
+        assert!(metadata.get("vault_secret").is_none(), "vault secret escaped the secure element");
+        load_vault(&data, "pass", &p.vault, &test_state().config).unwrap();
+        let sdir = super::super::ceremony::signer_dir(&data, &p.vault).unwrap();
+        std::fs::rename(&sdir, sdir.with_file_name("offline-signer")).unwrap();
+        assert!(load_vault(&data, "pass", &p.vault, &test_state().config).is_err(),
+            "metadata and passphrase loaded a share without its secure-element store");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn custody_legacy_password_share_requires_explicit_migration() {
+        let (data, _, p) = hosted_payment_fixture();
+        let st = test_state();
+        let v = load_vault(&data, "pass", &p.vault, &st.config).unwrap();
+        let dir = member_dir(&data, &p.vault).unwrap();
+        let mut metadata: Value = serde_json::from_slice(&dir.read_sealed("vault.sealed", "pass").unwrap()).unwrap();
+        metadata["key_package"] = json!(hex::encode(v.key.serialize().unwrap()));
+        metadata["vault_secret"] = json!(hex::encode([42; 32]));
+        save_record(&dir, "vault.sealed", "pass", &metadata).unwrap();
+        let error = load_vault(&data, "pass", &p.vault, &st.config).err().expect("legacy share was accepted");
+        assert!(error.contains("legacy vault"), "{error}");
+        assert_eq!(serde_json::from_slice::<Value>(&dir.read_sealed("vault.sealed", "pass").unwrap()).unwrap(), metadata);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn custody_recovery_reseals_for_the_hosted_loader() {
+        let (data, _, p) = hosted_payment_fixture();
+        let st = test_state();
+        let original = load_vault(&data, "pass", &p.vault, &st.config).unwrap();
+        let roster = serde_json::to_vec(&json!({
+            "vault": p.vault, "threshold": 2, "setup_version": 2,
+            "members": original.roster.values().map(|member| json!({
+                "id": member.id, "signing": hex::encode(member.signing), "encryption": hex::encode(member.encryption),
+            })).collect::<Vec<_>>(),
+        })).unwrap();
+        let fingerprint = crate::member_state::Roster::from_bytes(&roster).unwrap().fingerprint();
+        let material = crate::signer::backup::BackupMaterial {
+            member_id: 1, threshold: 2, members: 3, network: Network::Regtest,
+            vault_id: hex32(&p.vault).unwrap(), label: "restored".into(), group_sk: [42; 32],
+            key_package: Zeroizing::new(original.key.serialize().unwrap()),
+            public_package: original.public.serialize().unwrap(), backup_epoch: original.share_epoch,
+            identity: Zeroizing::new(original.identity.to_secret_bytes().to_vec()), roster,
+            roster_fingerprint: fingerprint, birth_height: None,
+        };
+        let (words, recovery) = crate::signer::recovery::RecoveryKey::generate().unwrap();
+        let artifact = crate::signer::backup::create_to_recovery(&material, &recovery.public_bytes()).unwrap();
+        let sdir = super::super::ceremony::signer_dir(&data, &p.vault).unwrap();
+        std::fs::write(super::super::recovery::backup_file(&sdir), &artifact.0).unwrap();
+        std::fs::remove_file(member_dir(&data, &p.vault).unwrap().path().join("vault.sealed")).unwrap();
+        std::fs::remove_file(sdir.join("share.sealed")).unwrap();
+        std::fs::remove_file(sdir.join("kek.sealed")).unwrap();
+        super::super::ceremony::restore_vault_from_backup(&data, &p.vault, &words, "pass", &st.config).unwrap();
+        let restored = load_vault(&data, "pass", &p.vault, &st.config).unwrap();
+        assert_eq!(restored.key.serialize().unwrap(), *material.key_package);
+        assert_eq!(restored.fvk.to_bytes(), original.fvk.to_bytes());
+        assert_eq!(restored.share_epoch, 1);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn custody_host_flag_without_recorded_consent_cannot_sign() {
+        use crate::signer::secure_element::SoftwareSecureElement;
+        let (_, mut p, v) = reviewed_candidate_fixture();
+        p.approval_requested = true;
+        p.memo = "loki bind".into();
+        let data = std::env::temp_dir().join(format!("loki-consent-{}", Uuid::new_v4()));
+        let mut signer = LocalSigner::with_sealed_share(
+            1, 2, 3, hex32(&p.vault).unwrap(), "consent".into(), Network::Regtest,
+            SoftwareSecureElement::generate(), &v.key.serialize().unwrap(),
+            v.public.serialize().unwrap(), v.fvk.clone(), data.join("nonces"),
+            payment_approval(data.clone(), Zeroizing::new("pass".into()), p.clone()),
+        ).unwrap();
+        let session = signer.connect("test", Network::Regtest, b"consent").unwrap().session;
+        let cand = CandidateRef { vault_id: hex32(&p.vault).unwrap(), payment_id: hex32(&p.attempt).unwrap(), attempt_id: hex32(&p.attempt).unwrap() };
+        let own = signer.sign_commit(&session, &cand).unwrap();
+        let (_, peer) = frost::round1::commit(v.key.signing_share(), &mut OsRng);
+        let (pczt, package, seed) = crate::signer::local::tests::candidate_and_package(
+            &v.fvk, &v.key, &v.public, frost::Identifier::try_from(2u16).unwrap(), peer, own, true,
+        );
+        let result = signer.sign_approve(&session, &cand, &pczt, &package, &seed);
+        assert!(matches!(result, Err(crate::signer::local::SignerError::MemberRefused)),
+            "host approval_requested flag released a signature share: {result:?}");
+        assert!(bind_approved_candidate(&data, "pass", &pczt, &p, &v).is_err());
+        record_approval(&data, "pass", &p).unwrap();
+        assert!(matches!(signer.sign_approve(&session, &cand, &pczt, &package, &seed),
+            Err(crate::signer::local::SignerError::MemberRefused)), "unbound intent approval released a share");
+        let mut changed_intent = p.clone();
+        changed_intent.amount_zat += 1;
+        assert!(bind_approved_candidate(&data, "pass", &pczt, &changed_intent, &v).is_err());
+        bind_approved_candidate(&data, "pass", &pczt, &p, &v).unwrap();
+        // A fresh policy reads the durable approval, as after a process restart.
+        let mut policy = payment_approval(data.clone(), Zeroizing::new("pass".into()), p.clone());
+        let view = crate::signer::wysiwys::describe_pczt(&pczt, &v.fvk).unwrap();
+        let mut other_attempt = cand;
+        other_attempt.attempt_id[1] ^= 1;
+        assert!(!policy(&crate::signer::local::ApprovalRequest {
+            candidate: &other_attempt, sighash: package.message().as_slice().try_into().unwrap(), view: &view,
+        }));
+        let (other_pczt, other_package, other_seed) = crate::signer::local::tests::candidate_and_package(
+            &v.fvk, &v.key, &v.public, frost::Identifier::try_from(2u16).unwrap(), peer, own, true,
+        );
+        assert_ne!(package.message(), other_package.message());
+        assert!(bind_approved_candidate(&data, "pass", &other_pczt, &p, &v).is_err());
+        assert!(matches!(signer.sign_approve(&session, &cand, &other_pczt, &other_package, &other_seed),
+            Err(crate::signer::local::SignerError::MemberRefused)), "another candidate used the approval");
+        let share = signer.sign_approve(&session, &cand, &pczt, &package, &seed).unwrap();
+        assert_eq!(share.serialize().len(), 32);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
     #[tokio::test]
     async fn finish_observes_an_existing_coordinator_without_waiting() {
         let (data, _, mut p) = hosted_payment_fixture();
         p.recipient = vault::unified_address(
-            &load_vault(&data, "pass", &p.vault, "regtest").unwrap().fvk,
+            &load_vault(&data, "pass", &p.vault, &test_state().config).unwrap().fvk,
             VaultNetwork::Regtest.network_type(),
         );
         p.signers = vec![1, 2];
@@ -1517,7 +1713,7 @@ mod tests {
     fn finalization_resumes_after_failure_and_restart_without_losing_signed_checkpoint() {
         let (data, _, mut p) = hosted_payment_fixture();
         p.recipient = vault::unified_address(
-            &load_vault(&data, "pass", &p.vault, "regtest").unwrap().fvk,
+            &load_vault(&data, "pass", &p.vault, &test_state().config).unwrap().fvk,
             VaultNetwork::Regtest.network_type(),
         );
         assert!(!finalization_pending(&data, &p), "publishing alone must not request broadcast");
@@ -1557,7 +1753,7 @@ mod tests {
     #[test]
     fn coordinator_resume_does_not_require_signers_to_stay_online() {
         let (data, _, mut p) = hosted_payment_fixture();
-        let v = load_vault(&data, "pass", &p.vault, "regtest").unwrap();
+        let v = load_vault(&data, "pass", &p.vault, &test_state().config).unwrap();
         p.recipient = vault::unified_address(&v.fvk, VaultNetwork::Regtest.network_type());
         p.signers = vec![1, 2];
         p.approval_requested = true;
@@ -1613,7 +1809,7 @@ mod tests {
         assert_eq!(peer_session(State(st.clone()), Json(second)).await.0, StatusCode::OK);
         assert_eq!(read_payment(&data, "pass", &p.vault, &p.attempt).unwrap().signers, selected);
         std::fs::remove_file(root.path().join("identity.sealed")).unwrap();
-        assert!(load_vault(&data, "pass", &p.vault, "regtest").is_err());
+        assert!(load_vault(&data, "pass", &p.vault, &test_state().config).is_err());
         assert!(!root.exists("identity.sealed"));
         std::fs::remove_dir_all(data).unwrap();
     }
@@ -1837,6 +2033,7 @@ mod tests {
             network: VaultNetwork::Regtest,
             fvk,
             key,
+            share_epoch: 0,
             public,
             identity,
             threshold: 2,

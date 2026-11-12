@@ -279,11 +279,11 @@ fn staggered_dkg_waits_past_old_window_and_reopens_saved_shares() {
                 started + Duration::from_secs(210),
             ).unwrap_or_else(|error| panic!("member {} after {:?}: {error}", m.id, started.elapsed()));
             assert!(m.ready());
-            let before = m.signer.hosted_material().unwrap().0.serialize().unwrap();
+            let before = m.signer.hosted_metadata().unwrap().0.serialize().unwrap();
             let address = m.signer.release_address(&m.session).unwrap().address;
             m.restart();
             assert!(m.ready());
-            assert_eq!(m.signer.hosted_material().unwrap().0.serialize().unwrap(), before);
+            assert_eq!(m.signer.hosted_metadata().unwrap().0.serialize().unwrap(), before);
             assert_eq!(m.signer.release_address(&m.session).unwrap().address, address);
             m
         })
@@ -291,19 +291,24 @@ fn staggered_dkg_waits_past_old_window_and_reopens_saved_shares() {
     let mut members: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
     let addresses: Vec<_> = members.iter_mut().map(|m| m.signer.release_address(&m.session).unwrap().address).collect();
     assert!(addresses.iter().all(|a| a == &addresses[0]));
-    let material: Vec<_> = members.iter().map(|m| m.signer.hosted_material().unwrap()).collect();
-    assert!(material.iter().all(|(_, public, vs)| public == &material[0].1 && **vs == *material[0].2));
-    let (nonce1, commit1) = frost::round1::commit(material[0].0.signing_share(), &mut rand_core::OsRng);
-    let (nonce2, commit2) = frost::round1::commit(material[1].0.signing_share(), &mut rand_core::OsRng);
-    let ids = [frost::Identifier::try_from(1u16).unwrap(), frost::Identifier::try_from(2u16).unwrap()];
-    let message = b"staggered DKG shares sign together";
-    let package = frost::SigningPackage::new(BTreeMap::from([(ids[0], commit1), (ids[1], commit2)]), message);
-    let shares = BTreeMap::from([
-        (ids[0], frost::round2::sign(&package, &nonce1, &material[0].0).unwrap()),
-        (ids[1], frost::round2::sign(&package, &nonce2, &material[1].0).unwrap()),
-    ]);
-    let signature = frost::aggregate(&package, &shares, &material[0].1).unwrap();
-    material[0].1.verifying_key().verify(message, &signature).unwrap();
+    let metadata: Vec<_> = members.iter().map(|m| m.signer.hosted_metadata().unwrap()).collect();
+    assert!(metadata.iter().all(|(public, fvk)| public == &metadata[0].0 && fvk.to_bytes() == metadata[0].1.to_bytes()));
+    let recipient = metadata[0].1.address_at(0u64, orchard::keys::Scope::External);
+    let rho = orchard::note::Rho::from_bytes(&[1; 32]).unwrap();
+    let note = orchard::Note::from_parts(recipient, orchard::value::NoteValue::from_raw(625_000_000), rho,
+        orchard::note::RandomSeed::from_bytes([2; 32], &rho).unwrap(), orchard::NoteVersion::V3).unwrap();
+    let mut quorum: Vec<_> = members.iter_mut().take(2).map(|m| {
+        m.signer.set_candidate_notes(vec![note]);
+        loki_poc::signer::coordination::QuorumMember {
+            id: frost::Identifier::try_from(m.id).unwrap(), session: m.session.clone(), signer: &mut m.signer,
+        }
+    }).collect();
+    let intent = loki_poc::signer::coordination::PaymentIntent {
+        recipient, amount: zcash_protocol::value::Zatoshis::const_from_u64(40_000_000),
+        memo: zcash_protocol::memo::MemoBytes::from_bytes(b"staggered DKG").unwrap(), target_height: 700, expiry_height: 1_152,
+    };
+    let candidate = CandidateRef { vault_id: [0x6b; 32], payment_id: [7; 32], attempt_id: [9; 32] };
+    loki_poc::signer::coordination::drive_to_signed_pczt(&metadata[0].0, &intent, &candidate, &mut quorum).unwrap();
     eprintln!("staggered DKG: third member joined at +180s; all ready after {:?}; address {}", started.elapsed(), addresses[0]);
     for m in members { std::fs::remove_dir_all(m.dir).unwrap(); }
     std::fs::remove_dir_all(log_dir).unwrap();
@@ -406,8 +411,8 @@ where
     for m in &members {
         assert!(m.ready(), "member {} must be ready after every receipt", m.id);
     }
-    let secrets: Vec<_> = members.iter().map(|m| *m.signer.hosted_material().unwrap().2).collect();
-    assert!(secrets.iter().all(|secret| *secret == secrets[0]));
+    let viewing_keys: Vec<_> = members.iter().map(|m| m.signer.hosted_metadata().unwrap().1.to_bytes()).collect();
+    assert!(viewing_keys.iter().all(|fvk| *fvk == viewing_keys[0]));
     // Active: the coordinator deletes its relay log.
     assert!(log.active());
     log.delete().unwrap();

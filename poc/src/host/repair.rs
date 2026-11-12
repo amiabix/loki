@@ -577,12 +577,19 @@ fn load_helper(
             .map(str::to_owned)
             .ok_or_else(|| format!("missing {name}"))
     };
-    let key_bytes = Zeroizing::new(hex::decode(string("key_package")?).map_err(|e| e.to_string())?);
+    let sdir = super::ceremony::signer_dir(data, &invite.vault)?;
+    let se = crate::signer::secure_element::SoftwareSecureElement::persistent(&sdir, pass)?;
+    let store = crate::signer::store::SignerStore::open(&sdir)?;
+    if store.vault() != hex32(&invite.vault)? || store.member() != slot {
+        return Err("helper share belongs to another signer".into());
+    }
+    let (_, raw) = store.read(&se, crate::signer::store::FileKind::Share)?.ok_or("missing helper share")?;
+    let (key_bytes, _, vault_secret) = crate::signer::local::decode_share(&raw)?;
     let key = frost::keys::KeyPackage::deserialize(&key_bytes).map_err(|e| e.to_string())?;
     let metadata = Metadata {
         public_package: string("public_package")?,
         roster_fingerprint: string("roster_fingerprint")?,
-        vault_secret: string("vault_secret")?,
+        vault_secret: hex::encode(&*Zeroizing::new(vault_secret)),
         network: string("network")?,
         birth_height: value["birth_height"]
             .as_u64()
@@ -791,9 +798,18 @@ pub(super) fn restore_vault_from_repair(
     let sigmas: Vec<_> = parts.values().copied().collect();
     let key = repaired_part3(&sigmas, identifier, public)?;
     let vault = hex::encode(vault_id);
+    let fvk = crate::zip2005::frost_viewing_key(
+        &public.verifying_key().serialize().map_err(|e| e.to_string())?.try_into().map_err(|_| "group key length")?, vault_secret,
+    ).map_err(|e| format!("viewing key: {e:?}"))?;
+    let sdir = super::ceremony::signer_dir(data, &vault)?;
+    let se = crate::signer::secure_element::SoftwareSecureElement::persistent(&sdir, pass)?;
+    let signer_network = match network { VaultNetwork::Regtest => crate::signer::Network::Regtest, VaultNetwork::Testnet => crate::signer::Network::Testnet };
+    let store = crate::signer::store::SignerStore::create(&sdir, signer_network, *vault_id, slot)?;
+    store.write(&se, crate::signer::store::FileKind::Share, 0,
+        &crate::signer::local::encode_share(&key.serialize().map_err(|e| e.to_string())?, &public.serialize().map_err(|e| e.to_string())?, vault_secret))?;
     let bytes = Zeroizing::new(super::ceremony::vault_sealed_bytes(
         &vault, slot, threshold, members as u16, &hex::encode(roster_fingerprint),
-        &key, public, vault_secret, birth_height, network,
+        public, &fvk, birth_height, network,
     )?);
     MemberDir::create(&data.join("vaults"), &vault)
         .map_err(|e| e.to_string())?
@@ -878,15 +894,19 @@ mod tests {
         assert!(dir.read_sealed("vault.sealed", "wrong pass").is_err());
         let raw = dir.read_sealed("vault.sealed", "replacement pass").unwrap();
         let stored: Value = serde_json::from_slice(&raw).unwrap();
-        let restored = frost::keys::KeyPackage::deserialize(
-            &hex::decode(stored["key_package"].as_str().unwrap()).unwrap(),
-        ).unwrap();
+        assert!(stored.get("key_package").is_none());
+        let sdir = super::super::ceremony::signer_dir(&data, &vault).unwrap();
+        let se = crate::signer::secure_element::SoftwareSecureElement::persistent(&sdir, "replacement pass").unwrap();
+        let (_, raw) = crate::signer::store::SignerStore::open(&sdir).unwrap()
+            .read(&se, crate::signer::store::FileKind::Share).unwrap().unwrap();
+        let (key_bytes, _, _) = crate::signer::local::decode_share(&raw).unwrap();
+        let restored = frost::keys::KeyPackage::deserialize(&key_bytes).unwrap();
         assert_eq!(restored.signing_share(), keys[&lost].signing_share());
         assert_eq!(restored.serialize().unwrap(), keys[&lost].serialize().unwrap());
         // The original DKG payload binds the share to its unchanged address and metadata.
         let original = super::super::ceremony::vault_sealed_bytes(
-            &vault, 2, 2, 3, &hex::encode(fingerprint), &keys[&lost], &public,
-            &vault_secret, 100, VaultNetwork::Regtest,
+            &vault, 2, 2, 3, &hex::encode(fingerprint), &public,
+            &crate::zip2005::frost_viewing_key(&public.verifying_key().serialize().unwrap().try_into().unwrap(), &vault_secret).unwrap(), 100, VaultNetwork::Regtest,
         ).unwrap();
         assert_eq!(stored, serde_json::from_slice::<Value>(&original).unwrap());
 

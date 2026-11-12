@@ -45,6 +45,8 @@ struct HostedBackup {
     /// The member data root (`data`), where the recovery identity's PUBLIC key lives.
     member_data: PathBuf,
     pass: Zeroizing<String>,
+    se: super::state::HostedSecureElement,
+    binding: Vec<u8>,
 }
 
 impl BackupDevice for HostedBackup {
@@ -52,18 +54,20 @@ impl BackupDevice for HostedBackup {
         Some(self.pass.clone())
     }
     fn save(&mut self, artifact: &BackupArtifact) -> Result<(), String> {
-        let store = MemberDir::open(&self.dir, "");
-        if store.exists("backup.sealed") {
+        if self.dir.join("backup.sealed").exists() {
+            self.load()?;
             return Ok(());
         }
-        store.write_sealed("backup.sealed", &artifact.0, &self.pass)
+        // The inner backup uses the login passphrase; its local copy also needs the element.
+        let sealed = crate::signer::secure_element::SealedShare::seal_bound(&self.se, 0, &artifact.0, &self.binding)?;
+        crate::signer::durable::write_durable(&self.dir, "backup.sealed", &sealed.to_bytes())
             .map_err(|e| e.to_string())
     }
     fn load(&mut self) -> Result<BackupArtifact, String> {
-        MemberDir::open(&self.dir, "")
-            .read_sealed("backup.sealed", &self.pass)
-            .map(BackupArtifact)
-            .map_err(|e| e.to_string())
+        let raw = std::fs::read(self.dir.join("backup.sealed")).map_err(|e| e.to_string())?;
+        let sealed = crate::signer::secure_element::SealedShare::from_bytes(&raw)
+            .map_err(|_| "legacy hosted backup requires migration to secure-element custody")?;
+        Ok(BackupArtifact(sealed.open_bound(&self.se, &self.binding)?.to_vec()))
     }
     fn recovery_public(&mut self) -> Option<[u8; 32]> {
         super::recovery::read_encryption_pubkey(&self.member_data)
@@ -90,9 +94,8 @@ pub(super) fn vault_sealed_bytes(
     threshold: u16,
     members: u16,
     roster_fingerprint: &str,
-    key: &frost::keys::KeyPackage,
     public: &frost::keys::PublicKeyPackage,
-    vault_secret: &[u8; 32],
+    fvk: &orchard::keys::FullViewingKey,
     birth_height: u32,
     network: VaultNetwork,
 ) -> Result<Vec<u8>, String> {
@@ -102,16 +105,13 @@ pub(super) fn vault_sealed_bytes(
         .map_err(|e| e.to_string())?
         .try_into()
         .map_err(|_| "group key length")?;
-    let fvk = zip2005::frost_viewing_key(&ak, vault_secret)
-        .map_err(|e| format!("group viewing key: {e:?}"))?;
     let group_address = vault::unified_address(&fvk, network.network_type());
     let sealed = json!({
         "vault": vault, "threshold": threshold, "members": members,
         "roster_fingerprint": roster_fingerprint,
-        "key_package": hex::encode(key.serialize().map_err(|e| e.to_string())?),
         "public_package": hex::encode(public.serialize().map_err(|e| e.to_string())?),
         "my_frost_id": slot, "group_address": group_address,
-        "group_ak": hex::encode(ak), "vault_secret": hex::encode(vault_secret),
+        "group_ak": hex::encode(ak),
         "birth_height": birth_height, "key_derivation": zip2005::VERSION,
         "network": network.label(),
     });
@@ -126,6 +126,7 @@ pub(super) fn restore_vault_from_backup(
     vault: &str,
     words: &str,
     pass: &str,
+    config: &super::Config,
 ) -> Result<(), String> {
     let key = crate::signer::recovery::RecoveryKey::from_words(words)?;
     let blob = std::fs::read(super::recovery::backup_file(&signer_dir(data, vault)?))
@@ -133,25 +134,51 @@ pub(super) fn restore_vault_from_backup(
     let vault_id = vault_bytes(vault)?;
     let material = crate::signer::backup::verify_recovery(&BackupArtifact(blob), &key, &vault_id)?;
 
-    let kp = frost::keys::KeyPackage::deserialize(&material.key_package).map_err(|e| e.to_string())?;
     let pp = frost::keys::PublicKeyPackage::deserialize(&material.public_package)
         .map_err(|e| e.to_string())?;
+    let kp = frost::keys::KeyPackage::deserialize(&material.key_package).map_err(|e| e.to_string())?;
+    let id = frost::Identifier::try_from(material.member_id).map_err(|e| e.to_string())?;
+    if kp.identifier() != &id || kp.verifying_key() != pp.verifying_key()
+        || pp.min_signers() != Some(material.threshold)
+        || pp.verifying_shares().len() != usize::from(material.members)
+        || pp.verifying_shares().get(&id) != Some(kp.verifying_share()) {
+        return Err("recovery share differs from its public vault metadata".into());
+    }
     let network = match material.network {
         Network::Regtest => VaultNetwork::Regtest,
         Network::Testnet => VaultNetwork::Testnet,
     };
+    let fvk = zip2005::frost_viewing_key(&pp.verifying_key().serialize().map_err(|e| e.to_string())?.try_into().map_err(|_| "group key length")?, &material.group_sk)
+        .map_err(|e| format!("group viewing key: {e:?}"))?;
     let bytes = vault_sealed_bytes(
         vault,
         material.member_id,
         material.threshold,
         material.members,
         &hex::encode(material.roster_fingerprint),
-        &kp,
         &pp,
-        &material.group_sk,
+        &fvk,
         material.birth_height.unwrap_or(0),
         network,
     )?;
+    let sdir = signer_dir(data, vault)?;
+    let se = config.open_secure_element(&sdir, pass)?;
+    let store = if sdir.join("signer.meta").exists() {
+        crate::signer::store::SignerStore::open(&sdir)?
+    } else {
+        crate::signer::store::SignerStore::create(&sdir, material.network, vault_id, material.member_id)?
+    };
+    if store.vault() != vault_id || store.member() != material.member_id || store.network() != material.network {
+        return Err("recovery backup belongs to another signer".into());
+    }
+    if dir(data, vault)?.exists("vault.sealed") {
+        return Err("vault already exists; restore into a fresh device profile".into());
+    }
+    let previous_epoch = store.read(&se, crate::signer::store::FileKind::Share)?
+        .map(|(epoch, _)| epoch).unwrap_or(0);
+    let epoch = material.backup_epoch.max(previous_epoch).checked_add(1).ok_or("backup epoch overflow")?;
+    store.write(&se, crate::signer::store::FileKind::Share, epoch,
+        &crate::signer::local::encode_share(&material.key_package, &material.public_package, &material.group_sk))?;
     dir(data, vault)?
         .write_sealed("vault.sealed", &bytes, pass)
         .map_err(|e| e.to_string())?;
@@ -1183,8 +1210,10 @@ fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result
                 dir: signer_dir.clone(),
                 member_data: data.to_path_buf(),
                 pass: Zeroizing::new(pass.to_owned()),
+                se: st.config.open_secure_element(&signer_dir, pass)?,
+                binding: crate::signer::secure_element::file_binding("backup", &roster.vault_id, c.my_slot),
             }),
-            approval: Box::new(|_| true),
+            approval: Box::new(|_| false),
         };
         let mut signer = if signer_dir.join("signer.meta").exists() {
             LocalSigner::open(&signer_dir, se, c.name.clone(), prompts)
@@ -1323,16 +1352,15 @@ fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result
             if log.active() { log.delete().map_err(|e| e.to_string())?; }
         }
         // Keep the frostd session open until the relay's TTL; peers may still be finishing.
-        let (key, public, vault_secret) = signer.hosted_material().map_err(|e| e.to_string())?;
+        let (public, fvk) = signer.hosted_metadata().map_err(|e| e.to_string())?;
         let sealed = vault_sealed_bytes(
             &c.vault,
             c.my_slot,
             c.threshold,
             c.members,
             c.fingerprint.as_deref().unwrap_or(""),
-            &key,
             &public,
-            &vault_secret,
+            &fvk,
             birth_height,
             network,
         )?;
@@ -1636,9 +1664,32 @@ mod tests {
     }
 
     #[test]
+    fn custody_real_dkg_exports_only_public_vault_metadata() {
+        let vault_id = [71; 32];
+        let vault = hex::encode(vault_id);
+        let members = crate::signer::local::setup_tests::completed_signers(vault_id);
+        for (index, (signer, path)) in members.iter().enumerate() {
+            let (public, fvk) = signer.hosted_metadata().unwrap();
+            let bytes = vault_sealed_bytes(&vault, index as u16 + 1, 2, 3, "", &public, &fvk, 2, VaultNetwork::Regtest).unwrap();
+            let store = MemberDir::open(path, "");
+            store.write_sealed("vault.sealed", &bytes, "password only").unwrap();
+            let raw = store.read_sealed("vault.sealed", "password only").unwrap();
+            let metadata: Value = serde_json::from_slice(&raw).unwrap();
+            assert!(metadata.get("key_package").is_none());
+            assert!(metadata.get("vault_secret").is_none());
+            assert!(store.read_sealed("share.sealed", "password only").is_err());
+            let sealed = crate::signer::secure_element::SealedShare::from_bytes(&std::fs::read(path.join("share.sealed")).unwrap()).unwrap();
+            let binding = crate::signer::secure_element::file_binding("share", &vault_id, index as u16 + 1);
+            assert!(sealed.open_bound(&crate::signer::secure_element::SoftwareSecureElement::generate(), &binding).is_err());
+        }
+        for (_, path) in members { std::fs::remove_dir_all(path).unwrap(); }
+    }
+
+    #[test]
     fn recovery_restore_rebuilds_the_sealed_vault_from_the_words() {
         use crate::signer::backup::{create_to_recovery, BackupMaterial};
         use crate::signer::recovery::RecoveryKey;
+        let (st, _) = dkg_fixture(false);
 
         let data = std::env::temp_dir().join(format!("loki-restore-{}", Uuid::new_v4()));
         let vault_id = [7u8; 32];
@@ -1673,6 +1724,17 @@ mod tests {
             birth_height: Some(100),
         };
 
+        let mut hosted_backup = HostedBackup {
+            dir: sdir.clone(), member_data: data.clone(), pass: Zeroizing::new("pass".into()),
+            se: st.config.open_secure_element(&sdir, "pass").unwrap(),
+            binding: crate::signer::secure_element::file_binding("backup", &vault_id, 1),
+        };
+        let password_backup = crate::signer::backup::create(&material, "pass").unwrap();
+        hosted_backup.save(&password_backup).unwrap();
+        assert!(MemberDir::open(&sdir, "").read_sealed("backup.sealed", "pass").is_err(),
+            "hosted backup is another password-only copy of the FROST share");
+        assert_eq!(hosted_backup.load().unwrap().0, password_backup.0);
+
         // First launch: a recovery identity backs the share up to its words.
         let (words, key) = RecoveryKey::generate().unwrap();
         let artifact = create_to_recovery(&material, &key.public_bytes()).unwrap();
@@ -1680,25 +1742,55 @@ mod tests {
 
         // The share is gone; restore rebuilds vault.sealed from the words.
         assert!(!dir(&data, &vault).unwrap().exists("vault.sealed"));
-        restore_vault_from_backup(&data, &vault, &words, "pass").unwrap();
+        restore_vault_from_backup(&data, &vault, &words, "pass", &st.config).unwrap();
 
         // The restored sealed vault carries exactly the backed-up share, and payment reads it.
         let raw = dir(&data, &vault).unwrap().read_sealed("vault.sealed", "pass").unwrap();
         let v: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(v["my_frost_id"].as_u64(), Some(1));
         assert_eq!(v["network"].as_str(), Some("regtest"));
-        assert_eq!(
-            hex::decode(v["key_package"].as_str().unwrap()).unwrap(),
-            *material.key_package,
-            "the restored vault holds the backed-up signing share"
-        );
+        assert!(v.get("key_package").is_none());
+        assert!(v.get("vault_secret").is_none());
+        let se = crate::signer::secure_element::SoftwareSecureElement::persistent(&sdir, "pass").unwrap();
+        let store = crate::signer::store::SignerStore::open(&sdir).unwrap();
+        let (epoch, raw) = store.read(&se, crate::signer::store::FileKind::Share).unwrap().unwrap();
+        assert_eq!(epoch, 1);
+        let (key, restored_public, secret) = crate::signer::local::decode_share(&raw).unwrap();
+        assert_eq!(*key, *material.key_package);
+        assert_eq!(restored_public, material.public_package);
+        assert_eq!(secret, material.group_sk);
+
+        // The recovered share produces a real, verifiable rerandomized FROST signature.
+        let candidate = crate::signer::CandidateRef { vault_id, payment_id: [8; 32], attempt_id: [9; 32] };
+        let approved = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let decision = approved.clone();
+        let fvk = zip2005::frost_viewing_key(&public.verifying_key().serialize().unwrap().try_into().unwrap(), &secret).unwrap();
+        let nonces = crate::signer::nonce::NonceStore::open_at_epoch(&sdir.join("restored-nonces"), epoch).unwrap();
+        let mut signer = LocalSigner::from_restored(1, 2, 3, vault_id, "restored".into(), Network::Regtest,
+            se, &key, restored_public, fvk.clone(), epoch, nonces,
+            Box::new(move |request| *decision.lock().unwrap() == Some((*request.candidate, request.sighash))), None).unwrap();
+        let session = signer.connect("restore test", Network::Regtest, b"restore").unwrap().session;
+        let own = signer.sign_commit(&session, &candidate).unwrap();
+        let peer = frost::keys::KeyPackage::try_from(shares[&frost::Identifier::try_from(2u16).unwrap()].clone()).unwrap();
+        let (peer_nonces, peer_commit) = frost::round1::commit(peer.signing_share(), &mut OsRng);
+        let (pczt, package, seed) = crate::signer::local::tests::candidate_and_package(
+            &fvk, &kp1, &public, *peer.identifier(), peer_commit, own, true);
+        *approved.lock().unwrap() = Some((candidate, package.message().as_slice().try_into().unwrap()));
+        let own_share = signer.sign_approve(&session, &candidate, &pczt, &package, &seed).unwrap();
+        let peer_share = frost_rerandomized::sign_with_randomizer_seed(&package, &peer_nonces, &peer, &seed).unwrap();
+        let params = frost_rerandomized::RandomizedParams::regenerate_from_seed_and_commitments(
+            public.verifying_key(), &seed, package.signing_commitments()).unwrap();
+        let signature = frost_rerandomized::aggregate(&package,
+            &BTreeMap::from([(id1, own_share), (*peer.identifier(), peer_share)]), &public, &params).unwrap();
+        params.randomized_verifying_key().verify(package.message(), &signature).unwrap();
 
         // Wrong words cannot restore.
         let _ = std::fs::remove_file(dir(&data, &vault).unwrap().path().join("vault.sealed"));
         let (other_words, _) = RecoveryKey::generate().unwrap();
-        assert!(restore_vault_from_backup(&data, &vault, &other_words, "pass").is_err());
+        assert!(restore_vault_from_backup(&data, &vault, &other_words, "pass", &st.config).is_err());
 
         let _ = std::fs::remove_dir_all(&data);
+        std::fs::remove_dir_all(&st.config.data).unwrap();
     }
 
     #[test]

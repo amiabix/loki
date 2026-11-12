@@ -20,6 +20,7 @@ use super::coordination::{drive_to_signed_pczt, PaymentIntent, QuorumMember};
 use super::local::{BackupDevice, DevicePrompts, LocalSigner, RosterDecision};
 use super::secure_element::SecureElement;
 use super::{CandidateRef, DkgInput, Network, Session, Signer};
+use super::wysiwys::PaymentView;
 use crate::setup_transport::{DkgWire, PublicIdentity};
 
 struct Member<SE: SecureElement> {
@@ -52,13 +53,21 @@ impl BackupDevice for MemBackup {
     }
 }
 
-fn prompts() -> DevicePrompts {
+fn prompts(reviewed: Arc<Mutex<Option<(CandidateRef, PaymentView)>>>) -> DevicePrompts {
+    let mut approved_sighash = None;
     DevicePrompts {
         connect: Box::new(|_origin, _net| true),
         roster: Box::new(|_code| RosterDecision::Match),
         roster_deadline: Duration::from_secs(30),
         backup: Box::new(MemBackup::default()),
-        approval: Box::new(|_view| true),
+        approval: Box::new(move |request| {
+            let Ok(reviewed) = reviewed.lock() else { return false; };
+            if reviewed.as_ref() != Some(&(*request.candidate, request.view.clone())) {
+                return false;
+            }
+            // The native selftest explicitly approves one intent and pins its first candidate.
+            *approved_sighash.get_or_insert(request.sighash) == request.sighash
+        }),
     }
 }
 
@@ -101,7 +110,10 @@ pub(crate) fn prove_dkg_member<SE: SecureElement>(
     let vault = [61u8; 32];
 
     let mut ms: Vec<Member<SE>> = Vec::new();
+    let mut approvals = Vec::new();
     for id in 1..=members {
+        let reviewed = Arc::new(Mutex::new(None));
+        approvals.push(reviewed.clone());
         let mut signer = LocalSigner::create(
             &tempdir(id),
             make_se(id),
@@ -109,7 +121,7 @@ pub(crate) fn prove_dkg_member<SE: SecureElement>(
             vault,
             id,
             "native vault".into(),
-            prompts(),
+            prompts(reviewed),
         )
         .map_err(|e| format!("create member {id}: {e:?}"))?;
         let conn = signer
@@ -212,6 +224,28 @@ pub(crate) fn prove_dkg_member<SE: SecureElement>(
         ms[0].signer.public_package_bytes().ok_or("no public package")?,
     )
     .map_err(|e| e.to_string())?;
+    let intent = PaymentIntent {
+        recipient,
+        amount: zcash_protocol::value::Zatoshis::const_from_u64(40_000_000),
+        memo: zcash_protocol::memo::MemoBytes::from_bytes(b"native member").unwrap(),
+        target_height: 700,
+        expiry_height: 1_152,
+    };
+    let cand = CandidateRef { vault_id: vault, payment_id: [7; 32], attempt_id: [9; 32] };
+    let (_, fvk) = ms[0].signer.hosted_metadata().map_err(|e| e.to_string())?;
+    let fee: u64 = crate::candidate::quote_fee(&crate::candidate::Regtest, &crate::candidate::CandidateInputs {
+        vault_fvk: &fvk, notes: vec![note], recipient, amount: intent.amount, memo: intent.memo.clone(),
+        change: zcash_protocol::value::Zatoshis::ZERO, target_height: intent.target_height, expiry_height: intent.expiry_height,
+    })?.into();
+    let view = PaymentView {
+        to: recipient.to_raw_address_bytes(), amount_zat: 40_000_000, fee_zat: fee,
+        change_zat: 625_000_000 - 40_000_000 - fee, memo: intent.memo.as_array().to_vec(),
+        network_branch_id: u32::from(zcash_protocol::consensus::BranchId::for_height(
+            &crate::candidate::Regtest, zcash_protocol::consensus::BlockHeight::from_u32(intent.target_height))), fee_verified: true,
+    };
+    for approval in &approvals {
+        *approval.lock().map_err(|e| e.to_string())? = Some((cand, view.clone()));
+    }
     let mut quorum: Vec<QuorumMember<'_, _>> = ms
         .iter_mut()
         .skip(usize::from(members - threshold))
@@ -224,15 +258,31 @@ pub(crate) fn prove_dkg_member<SE: SecureElement>(
             }
         })
         .collect();
-    let intent = PaymentIntent {
-        recipient,
-        amount: zcash_protocol::value::Zatoshis::const_from_u64(40_000_000),
-        memo: zcash_protocol::memo::MemoBytes::from_bytes(b"native member").unwrap(),
-        target_height: 700,
-        expiry_height: 1_152,
-    };
-    let cand = CandidateRef { vault_id: vault, payment_id: [7; 32], attempt_id: [9; 32] };
     drive_to_signed_pczt(&public, &intent, &cand, &mut quorum)
         .map_err(|e| format!("keyless signing: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_consent_requires_recorded_intent_and_pins_sighash() {
+        let reviewed = Arc::new(Mutex::new(None));
+        let mut device = prompts(reviewed.clone());
+        let candidate = CandidateRef { vault_id: [1; 32], payment_id: [2; 32], attempt_id: [3; 32] };
+        let view = PaymentView { to: [4; 43], amount_zat: 1, fee_zat: 1, change_zat: 1,
+            memo: vec![], network_branch_id: 1, fee_verified: true };
+        let request = super::super::local::ApprovalRequest { candidate: &candidate, sighash: [5; 32], view: &view };
+        assert!(!(device.approval)(&request));
+        *reviewed.lock().unwrap() = Some((candidate, view.clone()));
+        assert!((device.approval)(&request));
+        assert!(!(device.approval)(&super::super::local::ApprovalRequest { sighash: [6; 32], ..request }));
+    }
+
+    #[test]
+    fn software_native_member_runs_real_dkg_and_signs_reviewed_payment() {
+        prove_dkg_member(2, 3, |_| super::super::secure_element::SoftwareSecureElement::generate()).unwrap();
+    }
 }

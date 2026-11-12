@@ -258,8 +258,15 @@ fn wired_repair(threshold: u16, members: u16, lost: u16, fault: Option<Fault>) {
     let expected = keys[&frost::Identifier::try_from(lost).unwrap()]
         .serialize()
         .unwrap();
-    assert_eq!(stored["key_package"], hex::encode(expected));
-    assert_eq!(stored["vault_secret"], hex::encode([42; 32]));
+    assert!(stored.get("key_package").is_none());
+    assert!(stored.get("vault_secret").is_none());
+    let sdir = super::super::ceremony::signer_dir(&data, &hex::encode(vault)).unwrap();
+    let se = crate::signer::secure_element::SoftwareSecureElement::persistent(&sdir, "replacement pass").unwrap();
+    let (_, raw) = crate::signer::store::SignerStore::open(&sdir).unwrap()
+        .read(&se, crate::signer::store::FileKind::Share).unwrap().unwrap();
+    let (key, _, secret) = crate::signer::local::decode_share(&raw).unwrap();
+    assert_eq!(*key, expected);
+    assert_eq!(secret, [42; 32]);
     assert_eq!(stored["birth_height"], 100);
     assert_eq!(stored["network"], "regtest");
     for wire in wires.lock().unwrap().iter() {
@@ -484,14 +491,18 @@ async fn repair_handlers_require_unlock_consent_and_local_relay_and_original_vau
         2,
         3,
         &fingerprint,
-        &key,
         &public,
-        &[42; 32],
+        &crate::zip2005::frost_viewing_key(&public.verifying_key().serialize().unwrap().try_into().unwrap(), &[42; 32]).unwrap(),
         100,
         VaultNetwork::Regtest,
     )
     .unwrap();
     dir.write_sealed("vault.sealed", &bytes, "pass").unwrap();
+    let sdir = super::super::ceremony::signer_dir(&data, &invite.vault).unwrap();
+    let se = crate::signer::secure_element::SoftwareSecureElement::persistent(&sdir, "pass").unwrap();
+    let store = crate::signer::store::SignerStore::create(&sdir, crate::signer::Network::Regtest, hex32(&invite.vault).unwrap(), 1).unwrap();
+    store.write(&se, crate::signer::store::FileKind::Share, 0,
+        &crate::signer::local::encode_share(&key.serialize().unwrap(), &public.serialize().unwrap(), &[42; 32])).unwrap();
     let (identity, loaded, metadata) = load_helper(&data, "pass", &invite).unwrap();
     assert_eq!(identity.public(), identities[0].public());
     assert_eq!(loaded.serialize().unwrap(), key.serialize().unwrap());

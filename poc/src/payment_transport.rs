@@ -14,7 +14,7 @@ use crate::{
 
 /// Per-lane candidate id: lane 0 is the original ref (byte-identical to single-note), lanes 1..
 /// get a distinct `attempt_id`, hence a distinct single-use nonce, from the same signer.
-fn lane_cand(cand: &CandidateRef, lane: usize) -> CandidateRef {
+pub(crate) fn lane_cand(cand: &CandidateRef, lane: usize) -> CandidateRef {
     let mut c = *cand;
     c.attempt_id[0] ^= lane as u8;
     c

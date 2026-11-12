@@ -15,9 +15,9 @@
 //! The safety-critical signing method is [`LocalSigner::sign_approve`], which binds the
 //! WYSIWYS render to the exact bytes being signed (invariant #3 / threat §5.4):
 //!   1. independently parse the PCZT and render it ([`wysiwys::describe_pczt`]),
-//!   2. require an explicit approval decision over that render,
-//!   3. recompute the sighash from the SAME bytes ([`wysiwys::sighash_of_pczt`]) and
+//!   2. recompute the sighash from the SAME bytes ([`wysiwys::sighash_of_pczt`]) and
 //!      REFUSE unless `pkg.message()` equals it — BEFORE the nonce/share is touched,
+//!   3. require explicit approval of that render, attempt and sighash,
 //!   4. only then produce the rerandomized round-2 share under the single-use nonce rules.
 
 use crate::dkg_core::{DkgCore, DkgPhase, DkgState};
@@ -44,7 +44,14 @@ use zeroize::Zeroizing;
 /// is a full-screen confirmation + biometric prompt; here it is a policy callback so the
 /// tests can drive approve/refuse deterministically (ws1-signer §7: "a callback/policy is
 /// fine for tests").
-pub type ApprovalPolicy = Box<dyn FnMut(&PaymentView) -> bool + Send>;
+pub type ApprovalPolicy = Box<dyn FnMut(&ApprovalRequest<'_>) -> bool + Send>;
+
+/// The independently rendered candidate and its signing message, presented together.
+pub struct ApprovalRequest<'a> {
+    pub candidate: &'a CandidateRef,
+    pub sighash: [u8; 32],
+    pub view: &'a PaymentView,
+}
 
 /// The member's on-device decision on a coordinator connection, shown with the
 /// coordinator's origin and network. Only an approved session may receive the address.
@@ -299,7 +306,7 @@ impl SetupCheckpoint {
 }
 
 /// The share file: key package, group public package and `vs`.
-fn encode_share(key_package: &[u8], public_package: &[u8], vs: &[u8; 32]) -> Zeroizing<Vec<u8>> {
+pub(crate) fn encode_share(key_package: &[u8], public_package: &[u8], vs: &[u8; 32]) -> Zeroizing<Vec<u8>> {
     let mut out = Zeroizing::new(Vec::new());
     out.extend_from_slice(&(key_package.len() as u32).to_be_bytes());
     out.extend_from_slice(key_package);
@@ -310,7 +317,7 @@ fn encode_share(key_package: &[u8], public_package: &[u8], vs: &[u8; 32]) -> Zer
 }
 
 #[allow(clippy::type_complexity)]
-fn decode_share(raw: &[u8]) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>, [u8; 32]), String> {
+pub(crate) fn decode_share(raw: &[u8]) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>, [u8; 32]), String> {
     let mut reader = crate::dkg_core::Reader::new(raw);
     let key = Zeroizing::new(reader.field(64 * 1024)?.to_vec());
     let public = reader.field(64 * 1024)?.to_vec();
@@ -668,14 +675,13 @@ impl<SE: SecureElement> LocalSigner<SE> {
         self.public_package.as_deref()
     }
 
-    /// Material for the hosted vault's existing sealed file after every receipt arrived.
-    pub fn hosted_material(&self) -> Result<(frost::keys::KeyPackage, frost::keys::PublicKeyPackage, Zeroizing<[u8; 32]>), SignerError> {
+    /// Public package and view-only scanning key after every DKG receipt arrived.
+    pub fn hosted_metadata(&self) -> Result<(frost::keys::PublicKeyPackage, FullViewingKey), SignerError> {
         self.require_ready()?;
-        let setup = self.setup.as_ref().ok_or(SignerError::NotReady)?;
         let public = frost::keys::PublicKeyPackage::deserialize(
             self.public_package.as_deref().ok_or(SignerError::NoShare)?
         ).map_err(|e| SignerError::Other(e.to_string()))?;
-        Ok((self.open_key()?, public, Zeroizing::new(*setup.core.vault_secret())))
+        Ok((public, self.fvk()?.clone()))
     }
 
     /// The device-side "abandon this setup" action: wipe the setup's fresh key, FROST
@@ -1473,18 +1479,18 @@ impl<SE: SecureElement> Signer for LocalSigner<SE> {
         let view = wysiwys::describe_pczt(pczt, self.fvk()?).map_err(SignerError::Other)?;
         self.rendered.insert(cand.attempt_id, view.clone());
 
-        // 2. The member decides on THAT render (policy/biometric). Refusal is first-class.
-        if !(self.approval)(&view) {
-            return Err(SignerError::MemberRefused);
-        }
-
-        // 3. BINDING (the must-fix): recompute the sighash from the SAME bytes and require
+        // 2. Recompute the sighash from the SAME bytes and require
         //    the SigningPackage to name exactly it. Done BEFORE the nonce/share is touched,
         //    so a mismatched package can never consume a nonce or release a share.
         let local_sighash =
             wysiwys::sighash_of_pczt(pczt, self.fvk()?).map_err(SignerError::Other)?;
         if pkg.message().as_slice() != local_sighash {
             return Err(SignerError::SighashMismatch);
+        }
+
+        // Consent names this attempt and the sighash derived from the rendered bytes.
+        if !(self.approval)(&ApprovalRequest { candidate: cand, sighash: local_sighash, view: &view }) {
+            return Err(SignerError::MemberRefused);
         }
 
         // 4. Only now: unseal the share and produce the rerandomized partial under the
@@ -1529,7 +1535,7 @@ impl<SE: SecureElement> Signer for LocalSigner<SE> {
 
 #[cfg(test)]
 #[path = "local_setup_tests.rs"]
-mod setup_tests;
+pub(crate) mod setup_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
