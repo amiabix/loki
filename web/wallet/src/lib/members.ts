@@ -5,7 +5,8 @@ import { setTimeout as delay } from "node:timers/promises";
 
 export type Member = { slot: number; signing_pubkey: string; relay_pubkey: string; advertise_url: string };
 type Enrollment = Omit<Member, "slot"> & { slot?: number; device_pubkey: string; authorization: string };
-type Challenge = { challenge: string; origin: string; enrollment: Enrollment; expires: number };
+type Challenge = { challenge: string; origin: string; enrollment?: Enrollment; pairing_slot?: number; expires: number };
+type Device = { slot: number; signing_pubkey: string; device_pubkey: string };
 const enrollmentFields = ["slot", "signing_pubkey", "relay_pubkey", "advertise_url", "device_pubkey", "authorization"];
 
 function registryPath(): string {
@@ -109,31 +110,79 @@ function deviceKey(key: string) {
   if (!key.startsWith("04")) throw new Error("expected uncompressed P-256 key");
   return createPublicKey({ key: Buffer.concat([Buffer.from("3059301306072a8648ce3d020106082a8648ce3d030107034200", "hex"), Buffer.from(key, "hex")]), format: "der", type: "spki" });
 }
-function allocatedSlot(e: Enrollment, list: Member[]): number {
+function devices(file: string): Device[] {
+  const data = read(`${file}.devices`, []);
+  if (!Array.isArray(data)) throw new Error("invalid device registry");
+  return data as Device[];
+}
+function checkDevice(e: Enrollment, file: string) {
+  for (const d of devices(file)) {
+    if ((d.device_pubkey === e.device_pubkey && d.signing_pubkey !== e.signing_pubkey)
+      || (d.signing_pubkey === e.signing_pubkey && (d.device_pubkey !== e.device_pubkey || (e.slot !== undefined && d.slot !== e.slot)))) {
+      throw new Error("registered device cannot change identity or slot");
+    }
+  }
+}
+function allocatedSlot(e: Enrollment, list: Member[], challenges: Challenge[]): number {
+  const bindings = devices(registryPath());
+  const desired = e.slot ?? bindings.find((d) => d.signing_pubkey === e.signing_pubkey)?.slot;
   const existing = list.find((m) => m.signing_pubkey === e.signing_pubkey);
   if (existing) {
     if ((e.slot !== undefined && e.slot !== existing.slot) || existing.relay_pubkey !== e.relay_pubkey) throw new Error("registered identity cannot change slot or relay key");
     return existing.slot;
   }
-  if (e.slot !== undefined && list.some((m) => m.slot === e.slot)) throw new Error("slot already belongs to another identity");
+  if (desired !== undefined && (list.some((m) => m.slot === desired) || bindings.some((d) => d.slot === desired && d.signing_pubkey !== e.signing_pubkey))) throw new Error("slot already belongs to another identity");
+  const reserved = challenges.flatMap((c) => c.pairing_slot === undefined ? [] : [c.pairing_slot]);
+  if (desired !== undefined && reserved.includes(desired)) throw new Error("slot reserved for pairing");
   if (list.some((m) => m.relay_pubkey === e.relay_pubkey)) throw new Error("relay key already registered");
-  return slot(e.slot ?? list.reduce((max, m) => Math.max(max, m.slot), 0) + 1);
+  return slot(desired ?? Math.max(0, ...list.map((m) => m.slot), ...bindings.map((d) => d.slot), ...reserved) + 1);
 }
 function message(e: Enrollment, origin: string, challenge: string): Buffer {
   return Buffer.from(["loki-member-registration-v1", origin, e.slot ?? 0, e.signing_pubkey, e.relay_pubkey, e.advertise_url, e.device_pubkey, challenge].join("\n"));
 }
 
-export async function issueRegistrationChallenge(raw: unknown, origin: string): Promise<{ challenge: string }> {
-  const e = enrollment(raw);
+export async function issuePairingChallenge(raw: unknown, origin: string) {
+  const body = object(raw);
+  fields(body, ["slot"]);
   publicOrigin(origin);
   const file = registryPath();
   const unlock = await registrationLock(file);
   try {
-    allocatedSlot(e, slots());
     const challenges = pending(file);
     if (challenges.length >= 256) throw new Error("too many pending registrations");
+    const used = [...slots().map((m) => m.slot), ...devices(file).map((d) => d.slot), ...challenges.flatMap((c) => c.pairing_slot ?? c.enrollment?.slot ?? [])];
+    const id = slot(body.slot ?? Math.max(0, ...used) + 1);
+    if (used.includes(id)) throw new Error("slot already registered or reserved");
     const challenge = randomBytes(32).toString("hex");
-    challenges.push({ challenge, origin, enrollment: e, expires: Date.now() + 120_000 });
+    const expires = Date.now() + 120_000;
+    challenges.push({ challenge, origin, pairing_slot: id, expires });
+    write(`${file}.challenges`, challenges);
+    const query = new URLSearchParams({ origin, slot: String(id), challenge });
+    return { slot: id, challenge, expires, url: `loki://pair?${query}` };
+  } finally { unlock(); }
+}
+
+export async function issueRegistrationChallenge(raw: unknown, origin: string): Promise<{ challenge: string }> {
+  const { pairing_challenge, ...identity } = object(raw);
+  const e = enrollment(identity);
+  publicOrigin(origin);
+  const file = registryPath();
+  const unlock = await registrationLock(file);
+  try {
+    let challenges = pending(file);
+    let claimed: Challenge | undefined;
+    if (pairing_challenge !== undefined) {
+      const nonce = hex(pairing_challenge, 32);
+      claimed = challenges.find((c) => c.challenge === nonce && !c.enrollment);
+      challenges = challenges.filter((c) => c.challenge !== nonce);
+      write(`${file}.challenges`, challenges);
+      if (!claimed || claimed.origin !== origin || claimed.pairing_slot !== e.slot) throw new Error("unknown, expired or changed pairing challenge");
+    }
+    checkDevice(e, file);
+    allocatedSlot(e, slots(), challenges);
+    if (challenges.length >= 256) throw new Error("too many pending registrations");
+    const challenge = randomBytes(32).toString("hex");
+    challenges.push({ challenge, origin, enrollment: e, ...(claimed ? { pairing_slot: claimed.pairing_slot } : {}), expires: claimed?.expires ?? Date.now() + 120_000 });
     write(`${file}.challenges`, challenges);
     return { challenge };
   } finally { unlock(); }
@@ -158,8 +207,11 @@ export async function registerMember(raw: unknown, origin: string): Promise<Memb
     const key = deviceKey(e.device_pubkey);
     const bytes = message(e, origin, challenge);
     if (!verify("sha256", bytes, key, signature) && !(signature.length === 64 && verify("sha256", bytes, { key, dsaEncoding: "ieee-p1363" }, signature))) throw new Error("device signature does not verify");
+    checkDevice(e, file);
     const list = slots();
-    const member: Member = { slot: allocatedSlot(e, list), signing_pubkey: e.signing_pubkey, relay_pubkey: e.relay_pubkey, advertise_url: e.advertise_url };
+    const member: Member = { slot: allocatedSlot(e, list, challenges.filter((c) => c.challenge !== challenge)), signing_pubkey: e.signing_pubkey, relay_pubkey: e.relay_pubkey, advertise_url: e.advertise_url };
+    // Persist the public binding first: a crash cannot let a second identity reuse the device.
+    write(`${file}.devices`, [...devices(file).filter((d) => d.signing_pubkey !== e.signing_pubkey), { slot: member.slot, signing_pubkey: e.signing_pubkey, device_pubkey: e.device_pubkey }]);
     write(file, { access: [...list.filter((m) => m.slot !== member.slot), member] });
     return member;
   } finally { unlock(); }

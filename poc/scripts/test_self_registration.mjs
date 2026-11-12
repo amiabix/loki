@@ -15,6 +15,7 @@ const web = fileURLToPath(new URL('../../web/wallet/', import.meta.url));
 const root = mkdtempSync(join(tmpdir(), 'loki-self-registration-'));
 const registry = join(root, 'public-roster.json');
 const processes = new Set();
+const claimedPairing = process.argv.includes('--pairing');
 async function port() {
   const server = createServer();
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -58,15 +59,24 @@ function startWeb() {
 async function webReady() {
   await until('coordinator', async () => { try { return (await fetch(`${origin}/api/members`)).ok; } catch { return false; } }, next);
 }
-function startMember(slot, memberPort) {
+async function startMember(slot, memberPort, restart = false) {
   const data = join(root, `member-${slot}`);
   mkdirSync(data, { recursive: true, mode: 0o700 });
   const unlock = join(data, 'local.passphrase');
   writeFileSync(unlock, `independent-dev-unlock-${slot}`, { mode: 0o600 });
+  let registration = ['--coordinator-url', origin, '--registration-slot', String(slot)];
+  if (claimedPairing && !restart) {
+    const reply = await fetch(`${origin}/api/members/pairing`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify({ slot }) });
+    assert.equal(reply.status, 200);
+    const pairing = await reply.json();
+    assert.equal(pairing.slot, slot);
+    registration = ['--pairing-url', pairing.url];
+  }
   return launch(process.env.LOKI_MEMBER_APP_BIN ?? join(poc, 'target/debug/loki_member_app'), [
+    ...(process.env.LOKI_NATIVE_SIGNER === '1' ? ['serve'] : []),
     '--data', data, '--port', String(memberPort), '--advertise-url', `http://127.0.0.1:${memberPort}`,
     '--network', 'regtest', '--secure-element', 'software', '--development-http',
-    '--coordinator-url', origin, '--registration-slot', String(slot), '--local-passphrase-file', unlock,
+    ...registration, '--local-passphrase-file', unlock,
     '--profile-name', `Member ${slot}`,
   ]);
 }
@@ -78,8 +88,8 @@ try {
   origin = `http://127.0.0.1:${webPort}`;
   next = startWeb(); await webReady();
   const p1 = await port(), p2 = await port();
-  let first = startMember(1, p1);
-  const second = startMember(2, p2);
+  let first = await startMember(1, p1);
+  const second = await startMember(2, p2);
   for (const member of [first, second]) await until('self-registration', () => Boolean(member.pairing), member);
   const roster = (await (await fetch(`${origin}/api/members`)).json()).slots;
   assert.equal(roster.length, 2);
@@ -96,7 +106,7 @@ try {
   assert.equal((await direct(first, 'lock', 'POST', {})).status, 200);
   assert.equal((await (await direct(first, 'status')).json()).phase, 'locked');
   await stop(first);
-  first = startMember(1, p1);
+  first = await startMember(1, p1, true);
   await until('member restart and self-registration', () => Boolean(first.pairing), first);
   assert.deepEqual((await (await fetch(`${origin}/api/members`)).json()).slots, roster);
   await stop(next); next = startWeb(); await webReady();
@@ -109,7 +119,7 @@ try {
   const raw = readFileSync(registry, 'utf8');
   assert(!/token|passphrase|pid/.test(raw));
   for (const member of [first, second]) assert(!raw.includes(member.pairing.hash.slice(1)));
-  console.log('PASS: two independently started devices self-register; public-only roster; direct authenticated sessions; local lock/restart; coordinator restart; no hosted login/proxy routes.');
+  console.log(`PASS: two independently started devices ${claimedPairing ? 'claim pairing links and ' : ''}self-register; public-only roster; direct authenticated sessions; local lock/restart; coordinator restart; no hosted login/proxy routes.`);
 } finally {
   for (const child of [...processes]) await stop(child);
   rmSync(root, { recursive: true, force: true });

@@ -259,7 +259,7 @@ mod tests {
         let mut st = state(Path::new("/unused"));
         std::sync::Arc::get_mut(&mut st).unwrap().config.registration = Some(super::super::RegistrationConfig {
             coordinator: "http://localhost:3001".into(), slot: None,
-            passphrase_file: Path::new("/unused").into(), name: "Member".into(),
+            passphrase_file: Some(Path::new("/unused").into()), name: "Member".into(), pairing_challenge: None,
         });
         let mut app = router(st);
         for (origin, capability, expected) in [

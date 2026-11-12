@@ -16,7 +16,7 @@ test('a paired tab sends its capability only to its manually selected device', a
       assert(!init.headers, 'coordinator receives no member capability');
       return Response.json({ slots: [member] });
     }
-    assert(url.startsWith(member.advertise_url + '/api/'));
+    assert(url.startsWith('http://127.0.0.1:3601/api/'));
     assert.equal(init.headers['X-Loki-Token'], capability);
     assert.equal(init.redirect, 'error');
     assert.equal(init.credentials, 'omit');
@@ -26,6 +26,8 @@ test('a paired tab sends its capability only to its manually selected device', a
   try {
     await assert.rejects(pairDevice(`https://device.example/#${capability}`), /local pairing/);
     assert.deepEqual(await pairDevice(`${member.advertise_url}/#${capability}`), member);
+    member.advertise_url = 'https://signer.example';
+    assert.deepEqual(await pairDevice(`http://127.0.0.1:3601/#${capability}`), member);
     await api('payment-approve', { vault: 'public', review_token: 'device-review' });
     assert(calls.some((c) => c.url.endsWith('/api/payment-approve')));
     await assert.rejects(api('../api/members'), /invalid device API path/);

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 cd "$(dirname "$0")/.."
 : "${LIGHTWALLETD_URL:?set LIGHTWALLETD_URL to a Testnet lightwalletd endpoint}"
@@ -7,6 +8,11 @@ cd "$(dirname "$0")/.."
 : "${AMOUNT_ZAT:?set AMOUNT_ZAT to the amount in zat}"
 
 bin="${LOKI_MEMBER_APP_BIN:-$PWD/target/debug/loki_member_app}"
+coordinator="${LOKI_COORDINATOR:-}"
+prefix=()
+[[ "${LOKI_NATIVE_SIGNER:-0}" == 1 ]] && prefix=(serve)
+extra=()
+[[ -n "${LOKI_NONCE_WITNESSES:-}" ]] && extra+=(--nonce-witnesses "$LOKI_NONCE_WITNESSES" --development-http)
 frostd="${FROSTD_URL:-http://127.0.0.1:2744}"
 base_port="${BASE_PORT:-3300}"
 funding_timeout="${FUNDING_TIMEOUT:-3600}"
@@ -27,7 +33,15 @@ fail() {
 command -v jq >/dev/null || fail 'jq is required'
 for i in 1 2 3; do
   port=$((base_port+i))
-  "$bin" --data "$tmp/$i" --port "$port" --network testnet \
+  registration=()
+  if [[ -n "$coordinator" ]]; then
+    pairing="$(curl -fsS -X POST "$coordinator/api/members/pairing" -H 'Content-Type: application/json' -d '{}')" || fail "pairing challenge $i"
+    link="$(jq -er '.url' <<<"$pairing")" || fail "pairing link $i"
+    (umask 077; printf '%s' "testnet payment member $i" > "$tmp/$i.passphrase")
+    registration=(--pairing-url "$link" --local-passphrase-file "$tmp/$i.passphrase" --development-http)
+  fi
+  "$bin" "${prefix[@]}" --data "$tmp/$i" --port "$port" --network testnet \
+    "${extra[@]}" "${registration[@]}" \
     --lightwalletd-url "$LIGHTWALLETD_URL" --frostd-url "$frostd" \
     --peer "1=http://127.0.0.1:$((base_port+1))" \
     --peer "2=http://127.0.0.1:$((base_port+2))" \
@@ -37,7 +51,7 @@ done
 for i in 1 2 3; do
   token=''
   for _ in {1..100}; do
-    token="$(sed -n 's|.*Signer: http://127.0.0.1:[0-9]*/#||p' "$tmp/$i.log" | head -1)"
+    token="$(sed -n -e 's|.*Signer: http://127.0.0.1:[0-9]*/#||p' -e 's|.*Local pairing: http://127.0.0.1:[0-9]*/#||p' "$tmp/$i.log" | head -1)"
     [[ -n "$token" ]] && break
     sleep 0.1
   done
@@ -54,9 +68,16 @@ api() {
     curl -fsS -m 600 "http://127.0.0.1:$((base_port+i))$path" -H "X-Loki-Token: $token"
   fi
 }
-for i in 1 2 3; do
-  api "$i" POST /api/profile-create "$(jq -nc --arg name "Member $i" --arg passphrase "testnet payment member $i" '{name:$name,passphrase:$passphrase}')" | jq -e '.name' >/dev/null || fail "profile $i"
-done
+if [[ -z "$coordinator" ]]; then
+  for i in 1 2 3; do
+    api "$i" POST /api/profile-create "$(jq -nc --arg name "Member $i" --arg passphrase "testnet payment member $i" '{name:$name,passphrase:$passphrase}')" | jq -e '.name' >/dev/null || fail "profile $i"
+  done
+else
+  for i in 1 2 3; do
+    member="$(api "$i" GET /api/registration)" || fail "registration $i"
+    curl -fsS "$coordinator/api/members" | jq -e --argjson member "$member" '.slots | any(. == $member)' >/dev/null || fail "public roster $i"
+  done
+fi
 created="$(api 1 POST /api/create '{"name":"Testnet payment vault","members":3,"threshold":2}')" || fail create
 vault="$(jq -er '.vault' <<<"$created")" || fail vault
 for i in 2 3; do

@@ -482,8 +482,19 @@ function Splash({ sub }: { sub: string }) {
 
 function Login({ onLoggedIn, notice }: { onLoggedIn: () => void; notice: string | null }) {
   const [link, setLink] = useState("");
+  const [claim, setClaim] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const inviteDevice = async () => {
+    setBusy(true); setErr(null); setClaim(null);
+    try {
+      const reply = await fetch("/api/members/pairing", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const body = await reply.json();
+      if (!reply.ok) throw new Error(body.error);
+      setClaim(body.url);
+    } catch (e) { setErr((e as Error).message); }
+    finally { setBusy(false); }
+  };
   const connect = async () => {
     setBusy(true); setErr(null);
     try {
@@ -498,8 +509,16 @@ function Login({ onLoggedIn, notice }: { onLoggedIn: () => void; notice: string 
     <div className="panel w-full max-w-md px-6 py-8 sm:px-10">
       <div className="font-display text-center text-5xl font-semibold tracking-tight">Loki</div>
       <h1 className="mb-3 mt-8 text-xl font-semibold">Connect your member device</h1>
-      <p className="mb-4 text-sm text-muted">Start your signer locally, create or unlock its profile there, and let it register its public identity. Paste its local pairing link below. Each browser tab pairs with one member.</p>
-      <p className="mb-5 text-xs text-amber">S4a development pairing only. Use this with the local demo on your own machine. Cross-device pairing and the native app flow arrive in S4b. The web server holds only a public roster; this tab holds your device session.</p>
+      <p className="mb-4 text-sm text-muted">Pair a new device with LokiSigner. Create or unlock your profile in the native app, then paste its private local session link below. Each browser tab connects to one member.</p>
+      <Btn disabled={busy} onClick={inviteDevice}>Pair a new native signer</Btn>
+      {claim && <div className="my-4 text-sm">
+        <a className="text-mint underline" href={claim}>Open LokiSigner</a>
+        <p className="mt-2 text-xs text-muted">Single use; expires in two minutes. Open on the device you want to pair.</p>
+        <label className="block mt-2 text-xs text-muted">Pairing link
+          <input className="glass mt-2 w-full rounded px-3 py-2" readOnly value={claim} onFocus={(e) => e.target.select()} />
+        </label>
+      </div>}
+      <p className="my-4 text-xs text-muted">Already paired? Unlock LokiSigner again. Your passphrase and shares stay on your device; the coordinator receives only public registration data.</p>
       <label className="block text-xs text-muted">Local pairing link
         <input type="password" value={link} autoComplete="off" spellCheck={false}
           onChange={(e) => setLink(e.target.value)} onKeyDown={(e) => e.key === "Enter" && !busy && link && connect()}

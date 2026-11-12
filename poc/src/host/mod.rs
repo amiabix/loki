@@ -18,6 +18,9 @@ pub use state::Config;
 pub use registration::RegistrationConfig;
 pub use nonce_witness::WitnessConfig;
 
+/// Device-local UI notifications; never forwarded to the coordinator or a log.
+pub type LocalNotice = std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 /// Parse member-app CLI args into a `Config`. Shared by the `loki_member_app` bin and the native
 /// signer app's FFI `serve` entry point, so both build the member identically.
 pub fn config_from_args(args: &[String]) -> Result<Config, String> {
@@ -74,6 +77,10 @@ pub fn config_from_args(args: &[String]) -> Result<Config, String> {
 
 /// Build the axum app and serve on the configured bind IP and port. Blocks.
 pub fn run(config: Config) -> Result<(), String> {
+    run_local(config, None, None)
+}
+
+pub fn run_local(mut config: Config, pass: Option<zeroize::Zeroizing<String>>, notice: Option<LocalNotice>) -> Result<(), String> {
     // rustls has no default provider; install one before any relay/lightwalletd TLS.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -83,14 +90,18 @@ pub fn run(config: Config) -> Result<(), String> {
         .map_err(|e| format!("tokio runtime: {e}"))?;
 
     runtime.block_on(async move {
-        let state: state::Shared = std::sync::Arc::new(state::AppState::new(config));
-        let addr = std::net::SocketAddr::new(state.config.bind, state.config.port);
+        let addr = std::net::SocketAddr::new(config.bind, config.port);
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| format!("bind {addr}: {e}"))?;
-        registration::start(&state).await?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        config.port = addr.port();
+        let state: state::Shared = std::sync::Arc::new(state::AppState::new(config));
+        registration::start(&state, pass, notice.as_ref()).await?;
         // Member-local output only. Paste into a local browser tab; never send to the coordinator.
-        if let Some(launch) = &state.config.registration {
+        if let Some(notice) = notice {
+            notice("ready", &format!("http://{addr}/#{}", state.config.token));
+        } else if let Some(launch) = &state.config.registration {
             println!("{} ({}) — Local pairing: http://{addr}/#{}", launch.name, state.config.data.display(), state.config.token);
         } else {
             println!("Signer: http://{addr}/#{}", state.config.token);

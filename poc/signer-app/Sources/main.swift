@@ -8,7 +8,16 @@ import Security
 //   LokiSigner persist     -> create at init + reload (no biometric; headless-verifiable)
 //   LokiSigner biometric   -> create + unwrap gated by Touch ID (interactive)
 
-let mode = CommandLine.arguments.dropFirst().first ?? "persist"
+let mode = CommandLine.arguments.dropFirst().first ?? "native"
+if mode == "native" || mode == "pair" || mode.hasPrefix("loki://") {
+    let link = mode == "pair" ? CommandLine.arguments.dropFirst(2).first : mode.hasPrefix("loki://") ? mode : nil
+    let offset = mode == "pair" ? 3 : 2
+    runNativeSigner(arguments: Array(CommandLine.arguments.dropFirst(offset)), link: link)
+}
+if !["persist", "biometric", "rust", "member", "serve"].contains(mode) {
+    FileHandle.standardError.write("Unknown mode; use native, pair <link>, serve, rust, member, persist or biometric\n".data(using: .utf8)!)
+    exit(2)
+}
 let biometric = (mode == "biometric")
 let tag = "cash.loki.signer.kek.app".data(using: .utf8)!
 

@@ -51,7 +51,8 @@ export async function pairDevice(link: string): Promise<Slot> {
   try {
     const member = await api<Slot>("registration");
     const roster = await listSlots();
-    if (member.advertise_url !== url.origin || !roster.some((m) => m.slot === member.slot && m.signing_pubkey === member.signing_pubkey && m.relay_pubkey === member.relay_pubkey && m.advertise_url === member.advertise_url)) throw new Error("Device identity does not match the public roster; register the device first");
+    // The manually selected loopback session and the public peer endpoint serve different callers.
+    if (!roster.some((m) => m.slot === member.slot && m.signing_pubkey === member.signing_pubkey && m.relay_pubkey === member.relay_pubkey && m.advertise_url === member.advertise_url)) throw new Error("Device identity does not match the public roster; register the device first");
     const status = await api<{ phase: string }>("status");
     if (status.phase !== "home") throw new Error("Unlock the profile locally on your device, then pair again");
     return member;
