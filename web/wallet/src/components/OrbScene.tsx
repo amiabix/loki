@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { Group, Vector3 } from "three";
+import { useIsDark } from "@/lib/theme";
 
 type Ball = {
   group: Group;
@@ -101,6 +102,7 @@ export function OrbScene({ calm = false }: { calm?: boolean }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [animate, setAnimate] = useState(false);
   const [ready, setReady] = useState(false);
+  const dark = useIsDark();
 
   useEffect(() => {
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -139,7 +141,7 @@ export function OrbScene({ calm = false }: { calm?: boolean }) {
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
       renderer.setClearColor(0x000000, 0);
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.15;
+      renderer.toneMappingExposure = dark ? 0.92 : 1.15;
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
@@ -147,16 +149,18 @@ export function OrbScene({ calm = false }: { calm?: boolean }) {
       const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 100);
       camera.position.set(0, 0, 11);
       camera.updateMatrixWorld();
-      scene.add(new THREE.HemisphereLight(0xffffff, 0x2f69ff, 1.6));
-      const key = new THREE.DirectionalLight(0xffffff, 1.4);
+      scene.add(dark
+        ? new THREE.HemisphereLight(0x8aa0e0, 0x0a1026, 0.8)
+        : new THREE.HemisphereLight(0xffffff, 0x2f69ff, 1.6));
+      const key = new THREE.DirectionalLight(dark ? 0xdfe8ff : 0xffffff, dark ? 0.85 : 1.4);
       key.position.set(-6, 10, 8);
       key.castShadow = true;
       key.shadow.mapSize.set(2048, 2048);
       key.shadow.bias = -0.0003;
       disposers.push(() => key.shadow.dispose());
-      const rim = new THREE.DirectionalLight(0xffffff, 1.25);
+      const rim = new THREE.DirectionalLight(dark ? 0x6f8cff : 0xffffff, dark ? 0.9 : 1.25);
       rim.position.set(8, 7, -8);
-      const front = new THREE.DirectionalLight(0xffffff, 0.4);
+      const front = new THREE.DirectionalLight(dark ? 0xaabbff : 0xffffff, dark ? 0.25 : 0.4);
       front.position.set(0, 0, 11);
       scene.add(key, rim, front);
 
@@ -193,13 +197,15 @@ export function OrbScene({ calm = false }: { calm?: boolean }) {
 
       const geometry = new THREE.SphereGeometry(1, 48, 48);
       disposers.push(() => geometry.dispose());
-      const palette = [0xecefff, 0xa8c1ff, 0x2f69ff, 0x0a33bf];
+      const palette = dark ? [0x3a4680, 0x2b3a7a, 0x2f69ff, 0x101c52] : [0xecefff, 0xa8c1ff, 0x2f69ff, 0x0a33bf];
+      const envMapIntensity = dark ? 0.4 : 1;
       const materials = palette.map(color => new THREE.MeshPhysicalMaterial({
-        color, roughness: 0.44, metalness: 0, clearcoat: 0.24, emissive: color, emissiveIntensity: 0.08,
+        color, roughness: 0.44, metalness: 0, clearcoat: 0.24, emissive: color,
+        emissiveIntensity: dark ? 0.05 : 0.08, envMapIntensity,
       }));
       const glass = new THREE.MeshPhysicalMaterial({
-        color: 0x4d80ff, roughness: 0.08, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.03,
-        transmission: 0.95, ior: 1.485, thickness: 2.2, transparent: true,
+        color: dark ? 0x2b48a8 : 0x4d80ff, roughness: 0.08, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.03,
+        transmission: 0.95, ior: 1.485, thickness: 2.2, transparent: true, envMapIntensity,
       });
       disposers.push(() => { for (const material of [...materials, glass]) material.dispose(); });
       const balls: Ball[] = [];
@@ -309,13 +315,13 @@ export function OrbScene({ calm = false }: { calm?: boolean }) {
       if (!cancelled) setReady(false);
     });
     return () => { cancelled = true; dispose(); };
-  }, [animate, calm]);
+  }, [animate, calm, dark]);
 
   return (
     <div ref={containerRef} className={`orb-field ${calm ? "orb-field-calm" : ""}`} aria-hidden="true" style={{ position: "fixed", inset: 0, zIndex: -5, pointerEvents: "none" }}>
       {(calm || !animate || !ready) && <FloatingOrbs />}
       {!calm && <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" style={{
-        opacity: animate && ready ? 0.92 : 0,
+        opacity: animate && ready ? (dark ? 0.8 : 0.92) : 0,
         maskImage: "radial-gradient(ellipse at 50% 45%, transparent 12%, rgba(0,0,0,0.18) 38%, #000 78%)",
       }} />}
     </div>

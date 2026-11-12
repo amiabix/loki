@@ -18,6 +18,7 @@ import {
 } from "@/lib/api";
 import { invitePreview, paymentLabel, rememberedVaultSlot, rememberVaultSlot } from "@/lib/wallet-ui";
 import * as passkey from "@/lib/passkey";
+import { toggleTheme, useIsDark } from "@/lib/theme";
 import { useCeremonyStatus, usePayments, useStatus } from "@/lib/hooks";
 import type {
   CeremonyStatus,
@@ -171,6 +172,7 @@ export default function App() {
           <span className="eyebrow shrink-0 rounded-full border px-3 py-1" style={{ borderColor: "var(--border)" }}>
             {network}
           </span>
+          <ThemeToggle />
           <button onClick={signOut} className="min-h-11 shrink-0 px-1 text-muted transition hover:text-danger">
             Log out
           </button>
@@ -421,6 +423,34 @@ function MemberAvatar({ slot, name, size = 28 }: { slot: number; name?: string; 
     >
       {label}
     </span>
+  );
+}
+
+// Light/dark toggle. Shows the current theme's glyph (sun in light, moon in dark); a click
+// pins the opposite and persists it. Reads on both themes via --muted / --ink tokens.
+function ThemeToggle() {
+  const dark = useIsDark();
+  return (
+    <button
+      type="button"
+      onClick={toggleTheme}
+      aria-label={dark ? "Switch to light theme" : "Switch to dark theme"}
+      title={dark ? "Switch to light theme" : "Switch to dark theme"}
+      className="grid h-11 w-11 shrink-0 place-items-center rounded-full text-muted transition hover:text-[var(--ink)]"
+    >
+      {dark ? (
+        // moon
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+        </svg>
+      ) : (
+        // sun
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+        </svg>
+      )}
+    </button>
   );
 }
 
@@ -2150,26 +2180,16 @@ function History({
                   </button>
                 )}
                 {txid && (
-                  <>
-                    <button
-                      onClick={() => { navigator.clipboard?.writeText(txid).catch(() => {}); }}
-                      title={`Copy transaction id: ${txid}`}
-                      aria-label={`Copy transaction ID ${txid}`}
-                      className="btn-glass min-w-0 flex-1 rounded-2xl px-3 py-2 text-center font-mono text-xs leading-relaxed text-mint [overflow-wrap:anywhere]"
-                    >
-                      {verified[p.attempt] || p.phase === "confirmed"
-                        ? `✓ Confirmed${p.mined_height ? ` · block ${p.mined_height.toLocaleString()}` : ""}`
-                        : "Awaiting confirmation"} · {short(txid, 8, 6)} ⧉
-                    </button>
-                    <a
-                      href={`https://testnet.zcashexplorer.app/transactions/${txid}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn-glass shrink-0 rounded-full px-4 py-2 text-center text-sm font-medium text-mint"
-                    >
-                      View on explorer ↗
-                    </a>
-                  </>
+                  <button
+                    onClick={() => { navigator.clipboard?.writeText(txid).catch(() => {}); }}
+                    title={`Copy transaction id: ${txid}`}
+                    aria-label={`Copy transaction ID ${txid}`}
+                    className="btn-glass min-w-0 flex-1 rounded-2xl px-3 py-2 text-center font-mono text-xs leading-relaxed text-mint [overflow-wrap:anywhere]"
+                  >
+                    {verified[p.attempt] || p.phase === "confirmed"
+                      ? `✓ Confirmed${p.mined_height ? ` · block ${p.mined_height.toLocaleString()}` : ""}`
+                      : "Awaiting confirmation"} · {short(txid, 8, 6)} ⧉
+                  </button>
                 )}
               </div>
               {confirming === p.attempt && <BroadcastConfirmation key={p.attempt} vault={vault.vault} attempt={p.attempt}
@@ -2178,7 +2198,7 @@ function History({
                 onCancel={() => { setConfirming(null); setErr(null); requestAnimationFrame(() => sendButtonRef.current?.focus()); }} />}
               {txid && (verified[p.attempt] || p.phase === "confirmed") && (
                 <p className="mt-1.5 text-center text-[11px] text-muted">
-                  Verified on-chain by your wallet scan — tap the id to copy
+                  Confirmed on-chain by your wallet{p.mined_height ? ` at block ${p.mined_height.toLocaleString()}` : ""}. This network (Ironwood testnet) has no public explorer yet, so the wallet scan is the proof. Tap the id to copy.
                 </p>
               )}
             </GlassCard>
