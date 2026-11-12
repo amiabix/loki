@@ -203,7 +203,7 @@ export function OrbScene({ calm = false }: { calm?: boolean }) {
       });
       disposers.push(() => { for (const material of [...materials, glass]) material.dispose(); });
       const balls: Ball[] = [];
-      const count = window.innerWidth < 768 ? 12 : 24;
+      const count = window.innerWidth < 768 ? 38 : 70;
       for (let i = 0; i < count; i++) {
         const size = i / count;
         const radius = size < 0.3 ? 0.27 + Math.random() * 0.12 : size < 0.8 ? 0.42 + Math.random() * 0.18 : 0.66 + Math.random() * 0.21;
@@ -315,7 +315,7 @@ export function OrbScene({ calm = false }: { calm?: boolean }) {
     <div ref={containerRef} className={`orb-field ${calm ? "orb-field-calm" : ""}`} aria-hidden="true" style={{ position: "fixed", inset: 0, zIndex: -5, pointerEvents: "none" }}>
       {(calm || !animate || !ready) && <FloatingOrbs />}
       {!calm && <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" style={{
-        opacity: animate && ready ? 0.32 : 0,
+        opacity: animate && ready ? 0.92 : 0,
         maskImage: "radial-gradient(ellipse at 50% 45%, transparent 12%, rgba(0,0,0,0.18) 38%, #000 78%)",
       }} />}
     </div>

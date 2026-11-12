@@ -152,7 +152,7 @@ export default function App() {
 
   return (
     <>
-      <OrbScene calm={["send", "review", "ceremony", "overview", "history"].includes(view.id)} />
+      <OrbScene calm={["send", "review"].includes(view.id)} />
       <header className="glass fixed inset-x-0 top-0 z-30 flex h-20 items-center justify-between gap-3 px-5 sm:px-10">
         <button
           aria-label="Loki home"
@@ -1496,34 +1496,46 @@ function VaultOverview({
       {loadErr && <div className="mb-4"><ErrMsg msg={loadErr} /></div>}
       {(loadErr || balanceErr) && <Btn variant="ghost" className="mb-4" onClick={() => setLoadVersion((v) => v + 1)}>Retry wallet details</Btn>}
 
-      <div className="mb-4">
-        {pendingError ? <><ErrMsg msg={`Approval inbox unavailable: ${pendingError}${pending ? " Showing the last loaded requests." : ""}`} /><Btn variant="ghost" onClick={() => { setPending(null); setPendingError(null); setPendingVersion((v) => v + 1); }}>Retry approval inbox</Btn></>
-          : pending === null ? <p role="status" className="text-sm text-muted">Loading approval inbox…</p>
-          : pending.length === 0 ? <p role="status" className="text-sm text-muted">No payments awaiting your approval.</p> : null}
-      </div>
-
-      {pending && pending.length > 0 && (
-        <GlassCard className="mb-4 border border-amber/40 bg-amber/5">
-          <h3 className="eyebrow mb-3">Awaiting your approval</h3>
-          <div className="space-y-2">
-            {pending.map((p) => (
-              <div key={p.attempt} className="flex flex-col gap-3 border-b border-[var(--border)] pb-3 last:border-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between">
-                <div className="min-w-0">
-                  <p className="font-mono text-sm">{zatToTaz(p.amount_zat)} TAZ</p>
-                  <p className="truncate font-mono text-[11px] text-muted">to {short(p.recipient, 12, 8)}</p>
-                  <p className="mt-1 flex items-center gap-2 text-[11px] text-muted"><MemberAvatar slot={p.proposer} size={22} /> Proposed by Member {p.proposer}</p>
+      <div className="mb-5">
+        <div className="mb-2 flex items-center gap-2">
+          <h3 className="eyebrow">Approvals</h3>
+          {pending && pending.length > 0 && (
+            <span className="rounded-full bg-amber px-2 py-0.5 text-[11px] font-bold leading-none text-white">{pending.length}</span>
+          )}
+        </div>
+        {pendingError ? (
+          <GlassCard>
+            <ErrMsg msg={`Approval inbox unavailable: ${pendingError}${pending ? " Showing the last loaded requests." : ""}`} />
+            <Btn variant="ghost" className="mt-3" onClick={() => { setPending(null); setPendingError(null); setPendingVersion((v) => v + 1); }}>Retry approval inbox</Btn>
+          </GlassCard>
+        ) : pending === null ? (
+          <GlassCard className="py-6 text-center text-sm text-muted"><span role="status">Loading approval inbox…</span></GlassCard>
+        ) : pending.length === 0 ? (
+          <GlassCard className="flex items-center justify-center gap-2 py-6 text-center text-sm text-muted">
+            <span className="text-mint">✓</span> No payments awaiting your approval
+          </GlassCard>
+        ) : (
+          <GlassCard className="border-2 border-amber/60 bg-amber/10 ring-4 ring-amber/15">
+            <div className="space-y-3">
+              {pending.map((p) => (
+                <div key={p.attempt} className="flex flex-col gap-3 border-b border-[var(--border)] pb-3 last:border-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0">
+                    <p className="font-mono text-base font-semibold">{zatToTaz(p.amount_zat)} TAZ</p>
+                    <p className="truncate font-mono text-[11px] text-muted">to {short(p.recipient, 12, 8)}</p>
+                    <p className="mt-1 flex items-center gap-2 text-[11px] text-muted"><MemberAvatar slot={p.proposer} size={22} /> Proposed by Member {p.proposer}</p>
+                  </div>
+                  <button
+                    onClick={() => onApprove(p.attempt)}
+                    className="btn-primary shrink-0 rounded-full px-5 py-2.5 text-sm font-semibold"
+                  >
+                    Review &amp; approve →
+                  </button>
                 </div>
-                <button
-                  onClick={() => onApprove(p.attempt)}
-                  className="btn-glass shrink-0 rounded-full px-4 py-2 text-sm text-amber"
-                >
-                  Review &amp; approve
-                </button>
-              </div>
-            ))}
-          </div>
-        </GlassCard>
-      )}
+              ))}
+            </div>
+          </GlassCard>
+        )}
+      </div>
 
       <GlassCard className="mb-4">
         <Row label="Policy" value={`${vault.threshold} of ${vault.members}`} mono />
@@ -2138,16 +2150,26 @@ function History({
                   </button>
                 )}
                 {txid && (
-                  <button
-                    onClick={() => { navigator.clipboard?.writeText(txid).catch(() => {}); }}
-                    title={`Copy transaction id: ${txid}`}
-                    aria-label={`Copy transaction ID ${txid}`}
-                    className="btn-glass min-w-0 flex-1 rounded-2xl px-3 py-2 text-center font-mono text-xs leading-relaxed text-mint [overflow-wrap:anywhere]"
-                  >
-                    {verified[p.attempt] || p.phase === "confirmed"
-                      ? `✓ Confirmed${p.mined_height ? ` · block ${p.mined_height.toLocaleString()}` : ""}`
-                      : "Awaiting confirmation"} · {short(txid, 8, 6)} ⧉
-                  </button>
+                  <>
+                    <button
+                      onClick={() => { navigator.clipboard?.writeText(txid).catch(() => {}); }}
+                      title={`Copy transaction id: ${txid}`}
+                      aria-label={`Copy transaction ID ${txid}`}
+                      className="btn-glass min-w-0 flex-1 rounded-2xl px-3 py-2 text-center font-mono text-xs leading-relaxed text-mint [overflow-wrap:anywhere]"
+                    >
+                      {verified[p.attempt] || p.phase === "confirmed"
+                        ? `✓ Confirmed${p.mined_height ? ` · block ${p.mined_height.toLocaleString()}` : ""}`
+                        : "Awaiting confirmation"} · {short(txid, 8, 6)} ⧉
+                    </button>
+                    <a
+                      href={`https://testnet.zcashexplorer.app/transactions/${txid}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn-glass shrink-0 rounded-full px-4 py-2 text-center text-sm font-medium text-mint"
+                    >
+                      View on explorer ↗
+                    </a>
+                  </>
                 )}
               </div>
               {confirming === p.attempt && <BroadcastConfirmation key={p.attempt} vault={vault.vault} attempt={p.attempt}
