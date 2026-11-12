@@ -2,8 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
+import { OrbScene } from "@/components/OrbScene";
 import {
   api,
+  ApiError,
   fund,
   login,
   logout,
@@ -14,6 +16,7 @@ import {
   signup,
   type PendingApproval,
 } from "@/lib/api";
+import { invitePreview, paymentLabel, rememberedVaultSlot, rememberVaultSlot } from "@/lib/wallet-ui";
 import * as passkey from "@/lib/passkey";
 import { useCeremonyStatus, usePayments, useStatus } from "@/lib/hooks";
 import type {
@@ -21,6 +24,7 @@ import type {
   InviteSlot,
   Payment,
   PaymentReview,
+  PaymentSession,
   StatusResponse,
   VaultSummary,
 } from "@/lib/types";
@@ -59,7 +63,7 @@ type View =
   | { id: "ceremony"; vault: string }
   | { id: "overview"; vault: VaultSummary }
   | { id: "send"; vault: VaultSummary }
-  | { id: "review"; vault: VaultSummary; attempt: string }
+  | { id: "review"; vault: VaultSummary; attempt: string; proposedHere?: boolean }
   | { id: "history"; vault: VaultSummary };
 
 // ─── root ─────────────────────────────────────────────────────────────────────
@@ -67,6 +71,7 @@ type View =
 export default function App() {
   // null = still checking the session cookie; false = show login; true = signed in.
   const [authed, setAuthed] = useState<boolean | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [view, setView] = useState<View>({ id: "home" });
   const [pendingInvite, setPendingInvite] = useState<string | null>(null);
   const { data: status, error: statusError, refresh: refreshStatus } = useStatus(authed === true);
@@ -88,28 +93,28 @@ export default function App() {
     }
   }, [authed, pendingInvite]);
 
-  useEffect(() => {
-    // The signed cookie only proves WHICH member this browser is — not that that member's host
-    // is unlocked. The host keeps its session in memory and can restart, desyncing from the
-    // (stateless) cookie. So gate on the host's real phase: only "home" is signed-in-and-
-    // unlocked; "locked"/"new_profile" must go through Login, whose /api/unlock restores the
-    // host session. Never treat the cookie alone as "unlocked".
-    api<StatusResponse>("status")
-      .then((s) => setAuthed(s.phase !== "locked" && s.phase !== "new_profile"))
-      .catch(() => setAuthed(false));
+  const checkSession = useCallback(async () => {
+    setAuthed(null); setSessionError(null);
+    try {
+      const s = await api<StatusResponse>("status");
+      setAuthed(s.phase === "home");
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) setAuthed(false);
+      else setSessionError((e as Error).message);
+    }
   }, []);
+  useEffect(() => { void checkSession(); }, [checkSession]);
 
   // Same desync can bite mid-use (the host restarts after sign-in): a later status comes back
   // "locked", or an action 401s with "profile is locked"/"not signed in". Bounce to Login
   // rather than surface a cryptic error — re-entering the passphrase unlocks the host again.
   useEffect(() => {
-    const lockedError = statusError && /not signed in|locked/i.test(statusError);
     const lockedPhase = status?.phase === "locked" || status?.phase === "new_profile";
-    if (authed === true && (lockedError || lockedPhase)) {
+    if (authed === true && lockedPhase) {
       setView({ id: "home" });
       setAuthed(false);
     }
-  }, [authed, statusError, status]);
+  }, [authed, status]);
 
   // Any action (Join, Create, …) that hits a locked/expired host fires `loki:auth-lost` from
   // the api() helper — route straight to Login so the user never sees a dead "profile is
@@ -132,7 +137,14 @@ export default function App() {
     setAuthed(false);
   };
 
-  if (authed === null) return <FullScreen><Splash sub="Connecting…" /></FullScreen>;
+  if (authed === null) return <FullScreen>{sessionError ? (
+    <GlassCard className="w-full max-w-md">
+      <h1 className="text-2xl font-semibold">Unable to connect</h1>
+      <p className="mt-3 text-sm text-muted">We couldn’t check your session. Your account may still be signed in.</p>
+      <ErrMsg msg={sessionError} />
+      <Btn className="mt-4" onClick={checkSession}>Retry connection</Btn>
+    </GlassCard>
+  ) : <Splash sub="Connecting…" />}</FullScreen>;
   if (!authed) return <Login onLoggedIn={() => { setAuthed(true); refreshStatus(); }} />;
 
   const network = status?.network ?? "testnet";
@@ -140,7 +152,7 @@ export default function App() {
 
   return (
     <>
-      <FloatingOrbs />
+      <OrbScene calm={["send", "review", "ceremony", "overview", "history"].includes(view.id)} />
       <header className="glass fixed inset-x-0 top-0 z-30 flex h-20 items-center justify-between gap-3 px-5 sm:px-10">
         <button
           aria-label="Loki home"
@@ -165,7 +177,7 @@ export default function App() {
         </div>
       </header>
       <main className="flex min-h-dvh w-full items-center justify-center overflow-y-auto px-5 py-24 sm:px-6">
-        <Screen key={view.id}>
+        <Screen key={`${view.id}:${"vault" in view ? (typeof view.vault === "string" ? view.vault : view.vault.vault) : ""}:${"attempt" in view ? view.attempt : ""}`}>
           <ViewRouter
             view={view}
             status={status}
@@ -182,14 +194,43 @@ export default function App() {
 
 // ─── screen wrapper ───────────────────────────────────────────────────────────
 
+function useScreenFocus() {
+  const ref = useRef<HTMLDivElement>(null);
+  const [announcement, setAnnouncement] = useState("");
+  useEffect(() => {
+    const root = ref.current;
+    if (!root) return;
+    let last: Element | null = null;
+    let lastTitle = "";
+    const update = () => {
+      const heading = root.querySelector<HTMLElement>("[data-screen-heading]") ?? root.querySelector<HTMLElement>("h1, h2");
+      const title = heading?.textContent ?? "Wallet";
+      if (heading === last && title === lastTitle) return;
+      last = heading; lastTitle = title;
+      const target = heading ?? root;
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      setAnnouncement(title);
+    };
+    update();
+    const observer = new MutationObserver(update);
+    observer.observe(root, { childList: true, subtree: true, characterData: true });
+    return () => observer.disconnect();
+  }, []);
+  return { ref, announcement };
+}
+
 function Screen({ children }: { children: React.ReactNode }) {
+  const { ref, announcement } = useScreenFocus();
   return (
     <motion.div
+      ref={ref}
       initial={{ opacity: 0, y: 20 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.4, ease: "easeOut" }}
       className="screen-transition w-full min-w-0 max-w-xl [overflow-wrap:anywhere]"
     >
+      <p className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</p>
       {children}
     </motion.div>
   );
@@ -218,6 +259,7 @@ function ViewRouter({
         <h2 className="text-2xl font-semibold">Unable to load wallet</h2>
         <ErrMsg msg={statusError} />
         <p className="mt-3 text-sm text-muted">We’ll keep trying to reconnect.</p>
+        <Btn className="mt-4" onClick={onStatusRefresh}>Retry</Btn>
       </GlassCard>
     );
   }
@@ -227,7 +269,7 @@ function ViewRouter({
       if (!status) return <Splash sub="Loading your wallet…" />;
       return (
         <>
-          {statusError && <div className="mb-4"><ErrMsg msg={statusError} /></div>}
+          {statusError && <div className="mb-4"><ErrMsg msg={statusError} /><Btn variant="ghost" onClick={onStatusRefresh}>Retry refresh</Btn></div>}
           <Home
             profile={profile}
             vaults={status?.vaults ?? []}
@@ -240,6 +282,7 @@ function ViewRouter({
     case "create-vault":
       return (
         <CreateVault
+          profileId={profile?.id}
           onBack={() => onNavigate({ id: "home" })}
           onCreated={(vault) => onNavigate({ id: "ceremony", vault })}
         />
@@ -247,6 +290,7 @@ function ViewRouter({
     case "join-vault":
       return (
         <JoinVault
+          profileId={profile?.id}
           initialInvite={view.invite}
           onBack={() => onNavigate({ id: "home" })}
           onJoined={(vault) => onNavigate({ id: "ceremony", vault })}
@@ -255,6 +299,7 @@ function ViewRouter({
     case "ceremony":
       return (
         <CeremonyView
+          profileId={profile?.id}
           vault={view.vault}
           secureElement={status?.secure_element}
           onDone={() => { onNavigate({ id: "home" }); onStatusRefresh(); }}
@@ -266,7 +311,7 @@ function ViewRouter({
           vault={view.vault}
           onSend={() => onNavigate({ id: "send", vault: view.vault })}
           onHistory={() => onNavigate({ id: "history", vault: view.vault })}
-          onApprove={(attempt) => onNavigate({ id: "review", vault: view.vault, attempt })}
+          onApprove={(attempt) => onNavigate({ id: "review", vault: view.vault, attempt, proposedHere: false })}
           onBack={() => onNavigate({ id: "home" })}
         />
       );
@@ -275,12 +320,14 @@ function ViewRouter({
         <Send
           vault={view.vault}
           onBack={() => onNavigate({ id: "overview", vault: view.vault })}
-          onDraft={(attempt) => onNavigate({ id: "review", vault: view.vault, attempt })}
+          onDraft={(attempt) => onNavigate({ id: "review", vault: view.vault, attempt, proposedHere: true })}
         />
       );
     case "review":
       return (
         <ReviewApprove
+          profileId={profile?.id}
+          proposedHere={view.proposedHere}
           vault={view.vault}
           attempt={view.attempt}
           onBack={() => onNavigate({ id: "history", vault: view.vault })}
@@ -303,7 +350,7 @@ function Row({ label, value, mono }: { label: string; value: React.ReactNode; mo
   return (
     <div className="flex flex-col gap-1 border-b border-[var(--border)] py-3 last:border-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
       <span className="shrink-0 text-sm text-muted">{label}</span>
-      <span className={`min-w-0 text-sm [overflow-wrap:anywhere] sm:text-right ${mono ? "font-mono break-all" : ""}`}>{value}</span>
+      <div className={`min-w-0 text-sm [overflow-wrap:anywhere] sm:text-right ${mono ? "font-mono break-all" : ""}`}>{value}</div>
     </div>
   );
 }
@@ -356,40 +403,38 @@ function ErrMsg({ msg }: { msg: string | null }) {
   return <p role="alert" className="mt-3 rounded-xl border border-danger/25 bg-white/70 px-4 py-3 text-left text-sm leading-relaxed text-danger [overflow-wrap:anywhere]">{msg}</p>;
 }
 
-// ─── sign in ──────────────────────────────────────────────────────────────────
-
-function FloatingOrbs() {
-  const field = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const el = field.current;
-    if (!el) return;
-    const onMove = (e: PointerEvent) => {
-      const x = (e.clientX / window.innerWidth - 0.5) * 2; // -1..1
-      const y = (e.clientY / window.innerHeight - 0.5) * 2;
-      el.style.setProperty("--px", `${x * 30}px`);
-      el.style.setProperty("--py", `${y * 30}px`);
-    };
-    window.addEventListener("pointermove", onMove, { passive: true });
-    return () => window.removeEventListener("pointermove", onMove);
-  }, []);
-  // --d is each orb's parallax depth (bigger = moves more with the cursor)
-  const orb = (d: number) => ({ ["--d" as string]: d } as React.CSSProperties);
+// Every member gets a stable colour from their slot, so everyone sees the same person in the
+// same colour across the ceremony, approvals, and history.
+const MEMBER_COLORS = ["#2f69ff", "#e24d78", "#17b890", "#9b51e0", "#f29e0a", "#00b4d8", "#ff6b3d", "#4c6ef5"];
+function memberColor(slot: number) {
+  return MEMBER_COLORS[(Math.max(1, slot) - 1) % MEMBER_COLORS.length];
+}
+function MemberAvatar({ slot, name, size = 28 }: { slot: number; name?: string; size?: number }) {
+  const c = memberColor(slot);
+  const label = (name?.trim()?.[0] ?? String(slot)).toUpperCase();
   return (
-    <div className="orb-field" aria-hidden ref={field}>
-      <span className="orb-float" style={{ width: 190, height: 190, left: "7%", top: "16%", ...orb(1.5) }} />
-      <span className="orb-float" style={{ width: 104, height: 104, right: "11%", top: "22%", ...orb(0.8) }} />
-      <span className="orb-float" style={{ width: 150, height: 150, left: "18%", bottom: "12%", opacity: 0.6, ...orb(1.1) }} />
-      <span className="orb-float" style={{ width: 240, height: 240, right: "-5%", bottom: "6%", opacity: 0.55, ...orb(1.9) }} />
-    </div>
+    <span
+      className="inline-grid shrink-0 place-items-center rounded-full font-semibold text-white"
+      style={{ width: size, height: size, fontSize: Math.round(size * 0.42), background: c, boxShadow: `0 3px 10px -3px ${c}` }}
+      title={name ?? `Member ${slot}`}
+      aria-hidden
+    >
+      {label}
+    </span>
   );
 }
 
-function FullScreen({ children }: { children: React.ReactNode }) {
+// ─── sign in ──────────────────────────────────────────────────────────────────
+
+function FullScreen({ children, calm = false }: { children: React.ReactNode; calm?: boolean }) {
+  const { ref, announcement } = useScreenFocus();
   return (
     <main className="flex min-h-dvh w-full items-center justify-center p-5">
-      <FloatingOrbs />
-      {children}
+      <OrbScene calm={calm} />
+      <div ref={ref} className="flex w-full justify-center">
+        <p className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</p>
+        {children}
+      </div>
     </main>
   );
 }
@@ -418,15 +463,19 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [usePass, setUsePass] = useState(false);
   const [recoveryWords, setRecoveryWords] = useState<string[] | null>(null);
   const [copiedWords, setCopiedWords] = useState(false);
-  // New account: hold the key on the hosted demo signer, or on your own device's Secure Enclave.
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const [returning, setReturning] = useState(false);
+  const [accountId, setAccountId] = useState("");
+  // Device setup is informational; hosted signup still uses the existing server signer.
   const [signerChoice, setSignerChoice] = useState<"hosted" | "device">("hosted");
   const copyWords = async () => {
     try {
+      setCopyError(null);
       await navigator.clipboard.writeText(recoveryWords?.join(" ") ?? "");
       setCopiedWords(true);
       setTimeout(() => setCopiedWords(false), 1500);
     } catch {
-      /* clipboard denied (e.g. non-HTTPS) — the words are still shown to copy manually */
+      setCopyError("Copy failed. Select the words above to copy manually, or write them down in order.");
     }
   };
 
@@ -438,8 +487,9 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
     } catch {}
   }, []);
 
-  const claiming = !me;
-  const member = me?.slot ?? null;
+  const claiming = !me && !returning;
+  const enteredId = Number(accountId);
+  const member = me?.slot ?? (returning && Number.isSafeInteger(enteredId) && enteredId > 0 ? enteredId : null);
   const hasKey = bio && member !== null && !claiming && passkey.hasPasskey(member);
   const touchId = hasKey && !usePass;
 
@@ -449,7 +499,7 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   };
   const forget = () => {
     try { localStorage.removeItem("loki_me"); } catch {}
-    setMe(null); setUsePass(false); setPassphrase(""); setName("");
+    setMe(null); setUsePass(false); setPassphrase(""); setName(""); setReturning(false); setErr(null);
   };
 
   const done = (fn: () => Promise<string[] | null | undefined | void>) => async () => {
@@ -478,6 +528,7 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
       remember(res.member, name);
     } else if (member !== null) {
       await login(member, passphrase);
+      if (!me) remember(member, `Account ${member}`);
     }
     if (bio && enableBio && !hasKey && registeredMember !== null) {
       await passkey.enable(registeredMember, passphrase, claiming ? name : me?.name).catch(() => {});
@@ -487,24 +538,27 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   const bioSignIn = done(async () => {
     if (member === null) throw new Error("signer unavailable");
     await login(member, await passkey.unlock(member));
+    if (!me) remember(member, `Account ${member}`);
   });
 
   if (recoveryWords) {
     return (
-      <FullScreen>
+      <FullScreen calm>
         <div className="panel max-h-[calc(100dvh-3rem)] w-full max-w-lg overflow-y-auto px-6 py-8 text-center">
           <h1 className="text-2xl font-semibold">Save your recovery phrase</h1>
           <p className="mt-3 text-sm text-muted">
             Write these 24 words down in order and keep them somewhere private. They restore
-            your account on a new device. They are shown only once — save them before leaving
-            this screen and never share them with anyone.
+            your vault shares from stored backups after signing in. Phrase-only account recovery
+            is not available here. They are shown only once — save them and never share them.
           </p>
+          <p className="mt-3 text-sm">Account number: <strong className="select-all font-mono">{me?.slot}</strong>. Save this with your login details for another browser.</p>
           <div className="mb-3 mt-6 rounded-xl border border-[var(--border)] bg-white/60 p-3">
             <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-left font-mono text-xs sm:grid-cols-3">
               {recoveryWords.map((word, i) => (
                 <span key={i}><span className="text-muted">{i + 1}.</span> {word}</span>
               ))}
             </div>
+            <p className="mt-3 text-left text-xs text-amber">Clipboard apps, browser extensions, or synced devices may read copied words. Writing them down offline is safer.</p>
             <button
               onClick={copyWords}
               className="btn-glass mt-3 w-full rounded-full px-3 py-2 text-sm"
@@ -512,6 +566,7 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
               {copiedWords ? "✓ Copied to clipboard" : "Copy phrase"}
             </button>
           </div>
+          <ErrMsg msg={copyError} />
           <Btn onClick={() => { setRecoveryWords(null); onLoggedIn(); }}>
             I&apos;ve written them down
           </Btn>
@@ -521,24 +576,24 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   }
 
   return (
-    <FullScreen>
+    <FullScreen calm={returning}>
       <div className="panel w-full max-w-md px-6 py-8 text-center [overflow-wrap:anywhere] sm:px-10 sm:py-10">
         <div className="mb-8">
-          <h1 className="text-5xl font-semibold tracking-tight">Loki</h1>
+          <div className="font-display text-5xl font-semibold tracking-tight">Loki</div>
           <p className="eyebrow mt-2.5">
             Shielded multisig
           </p>
         </div>
 
-        <p className="mb-3 text-base text-foreground/90">
+        <h1 className="mb-3 text-xl font-semibold text-foreground/90">
           {claiming ? (
             "Create your account"
-          ) : (
+          ) : returning && !me ? "Recover account access" : (
             <>
               Welcome back, <span className="text-mint">{me?.name}</span>
             </>
           )}
-        </p>
+        </h1>
         {claiming && (
           <div className="mb-5 grid grid-cols-2 gap-2 text-left">
             <button
@@ -548,7 +603,7 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
               className={`glass rounded-2xl p-3 text-left transition ${signerChoice === "hosted" ? "border-mint/60 ring-1 ring-mint/30" : "hover:border-mint/30"}`}
             >
               <div className="text-xs font-medium text-foreground">Hosted signer</div>
-              <div className="mt-0.5 text-[11px] text-muted">Zero install · this browser</div>
+              <div className="mt-0.5 text-[11px] text-muted">Server-hosted · no install</div>
             </button>
             <button
               type="button"
@@ -557,30 +612,33 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
               className={`glass rounded-2xl p-3 text-left transition ${signerChoice === "device" ? "border-mint/60 ring-1 ring-mint/30" : "hover:border-mint/30"}`}
             >
               <div className="text-xs font-medium text-foreground">My device 🔒</div>
-              <div className="mt-0.5 text-[11px] text-muted">Secure Enclave · Face ID</div>
+              <div className="mt-0.5 text-[11px] text-muted">Unavailable here</div>
             </button>
           </div>
         )}
         {claiming && signerChoice === "hosted" && (
           <p className="mb-6 text-xs leading-relaxed text-muted">
-            Testnet demo — <span className="text-amber">not real funds</span>. This browser becomes your
-            signer; your passphrase unlocks it on this device and never leaves it in the clear.
+            Testnet demo — <span className="text-amber">not real funds</span>. A server-launched signer
+            process holds your FROST share. The host operator can access it. Your passphrase is sent
+            to that server to unlock the signer; this browser does not hold the share.
           </p>
         )}
 
+        {returning && !me && (
+          <div className="mb-5 space-y-3 text-left text-sm text-muted">
+            <p>Sign in with your account number and passphrase. Find the number in your saved login details or a browser where you are still signed in. If you cannot find it, ask the operator who provided this Loki instance to identify your existing account.</p>
+            <p>To restore a share after signing in, open its vault → Recovery → Restore access. You need your original 24 words and that account’s stored vault backup. This app cannot reset a lost passphrase or recover an account from words alone. Do not send your words or passphrase to the operator.</p>
+            <label className="block text-xs">Account number
+              <input inputMode="numeric" autoComplete="username" value={accountId} onChange={(e) => setAccountId(e.target.value)} className="glass mt-1.5 w-full rounded-full px-5 py-3" />
+            </label>
+          </div>
+        )}
         <div className="space-y-4">
           {claiming && signerChoice === "device" ? (
             <div className="rounded-2xl border border-mint/30 bg-mint/5 p-4 text-left text-xs leading-relaxed text-muted">
-              <p className="mb-2 text-sm font-medium text-foreground">Your keys, in your Secure Enclave</p>
-              <p>
-                Your FROST share is generated and sealed inside <span className="text-foreground">this device&apos;s Secure Enclave</span>,
-                unlocked by Face&nbsp;ID. It never leaves the hardware, and no server ever holds it —
-                you run your own signer and join vaults over the relay.
-              </p>
-              <p className="mt-2 text-[11px]">
-                Runs the native signer app on your Mac or phone. Ask the Loki operator for your one-command
-                setup; you&apos;ll then onboard here and see the <span className="text-mint">🔒 Secure Enclave</span> badge.
-              </p>
+              <p className="mb-2 text-sm font-medium text-foreground">Device signer setup is unavailable here</p>
+              <p>The native Secure Enclave option protects the key that unwraps your share, with Face ID / Touch ID when biometric protection is configured. The FROST share is decrypted into signer process memory during signing. FROST signing does not happen inside the Enclave.</p>
+              <p className="mt-3">This web app cannot connect a signer on your own device. Select Hosted signer to continue with the server-hosted testnet demo.</p>
             </div>
           ) : touchId ? (
             <Btn onClick={bioSignIn} disabled={busy}>
@@ -592,7 +650,6 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
                 <label className="block text-left text-xs text-muted">
                   Your name
                   <input
-                    autoFocus
                     placeholder="Your name"
                     value={name}
                     onChange={(e) => setName(e.target.value)}
@@ -628,7 +685,9 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
 
         <ErrMsg msg={err} />
 
-        {(touchId || !claiming) && (
+        {claiming && <button onClick={() => { setReturning(true); setErr(null); setPassphrase(""); }} className="mt-5 min-h-11 text-sm text-mint">Already have an account? Recover</button>}
+        {returning && !me && <button onClick={forget} className="mt-3 min-h-11 text-sm text-muted">Back to create account</button>}
+        {(touchId || me) && (
           <div className="mt-7 flex flex-col items-center gap-1 border-t border-[var(--border)] pt-4 text-sm text-muted">
             {touchId && (
               <button onClick={() => setUsePass(true)} className="min-h-11 px-2 transition hover:text-mint">
@@ -647,21 +706,28 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
   );
 }
 
-// Where this signer keeps its keys. On a device running the Secure Enclave the share never leaves
-// the hardware; the hosted demo seals it with a passphrase instead.
+// Describe protection on the signer host, not custody inside this browser.
 function SecureStorageBadge({ se }: { se?: string }) {
   const enclave = se === "apple";
   return (
     <span
       className="pill text-[11px] text-muted"
       title={enclave
-        ? "Your share is sealed inside this device's Secure Enclave and never leaves the hardware."
-        : "Your share is sealed by your passphrase on this device."}
+        ? "The signer host’s Secure Enclave protects the unwrapping key. The share enters process memory during signing; the host operator can access it."
+        : "Your share is passphrase-sealed on the signer host. The host operator can access it."}
     >
       <span className={`dot ${enclave ? "bg-mint text-mint" : "bg-amber text-amber"}`} />
-      {enclave ? "🔒 Secure Enclave · Face ID" : "Passphrase-secured"}
+      {enclave ? "Enclave-protected wrapping key" : "Passphrase-sealed on host"}
     </span>
   );
+}
+
+function AccountNumber() {
+  const [id, setId] = useState<number | null>(null);
+  useEffect(() => {
+    try { setId(JSON.parse(localStorage.getItem("loki_me") ?? "null")?.slot ?? null); } catch {}
+  }, []);
+  return id ? <p className="mb-5 text-xs text-muted">Account number: <span className="select-all font-mono">{id}</span> · Save this for sign-in on another browser.</p> : null;
 }
 
 // ─── home ─────────────────────────────────────────────────────────────────────
@@ -686,37 +752,30 @@ function Home({
         <SecureStorageBadge se={secureElement} />
       </div>
 
-      {vaults.length > 0 ? (
-        <div className="mb-6">
-          <h3 className="eyebrow mb-3">Active vaults</h3>
-          <div className="space-y-2.5">
-            {vaults.map((v) => (
-              <button
-                key={v.vault}
-                onClick={() => onNavigate(v.active === false ? { id: "ceremony", vault: v.vault } : { id: "overview", vault: v })}
-                className="glass w-full rounded-2xl p-5 text-left transition hover:-translate-y-0.5 hover:border-mint/30"
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <span className="min-w-0 font-medium">{v.name}</span>
-                  <span className="shrink-0 rounded-full bg-mint/10 px-2.5 py-0.5 font-mono text-xs text-mint">{v.threshold}/{v.members}</span>
-                </div>
-                <div className="mt-1 flex items-center justify-between gap-2">
-                  <span className="font-mono text-xs text-muted">{short(v.vault)}</span>
-                  {v.active === false && <span className="shrink-0 text-xs text-amber">Finish setup →</span>}
-                </div>
-              </button>
-            ))}
-          </div>
-        </div>
-      ) : (
-        <div className="mb-6">
-          <h3 className="eyebrow mb-3">Active vaults</h3>
-          <GlassCard className="text-center text-muted text-sm py-10">
-            <p className="mb-2 font-display text-lg font-semibold text-foreground">No vaults yet</p>
-            <p>Create one or join with an invite link.</p>
-          </GlassCard>
-        </div>
-      )}
+      <AccountNumber />
+      {[{ title: "Active vaults", items: vaults.filter((v) => v.active !== false) },
+        { title: "Setting up", items: vaults.filter((v) => v.active === false) }].map(({ title, items }) => (
+        (title === "Active vaults" || items.length > 0) && <section key={title} className="mb-6">
+          <h3 className="eyebrow mb-3">{title}</h3>
+          {items.length === 0 ? <GlassCard className="py-8 text-center text-sm text-muted">
+            <p className="mb-2 font-display text-lg font-semibold text-foreground">No active vaults yet</p>
+            <p>{vaults.length ? "Finish setup below to activate your vault." : "Create one or join with an invite link."}</p>
+          </GlassCard> : <div className="space-y-2.5">{items.map((v) => (
+            <button key={v.vault}
+              onClick={() => onNavigate(v.active === false ? { id: "ceremony", vault: v.vault } : { id: "overview", vault: v })}
+              className="glass w-full rounded-2xl p-5 text-left transition hover:-translate-y-0.5 hover:border-mint/30">
+              <div className="flex items-start justify-between gap-3">
+                <span className="min-w-0 font-medium">{v.name}</span>
+                <span className="shrink-0 rounded-full bg-mint/10 px-2.5 py-0.5 text-xs text-mint">{v.threshold} of {v.members} approvals</span>
+              </div>
+              <div className="mt-1 flex items-center justify-between gap-2">
+                <span className="font-mono text-xs text-muted">{short(v.vault)}</span>
+                {v.active === false && <span className="shrink-0 text-xs text-amber">Finish setup →</span>}
+              </div>
+            </button>
+          ))}</div>}
+        </section>
+      ))}
 
       <div className="grid gap-3 sm:grid-cols-2">
         <Btn variant="mint" onClick={() => onNavigate({ id: "create-vault" })}>
@@ -733,9 +792,11 @@ function Home({
 // ─── create vault ─────────────────────────────────────────────────────────────
 
 function CreateVault({
+  profileId,
   onBack,
   onCreated,
 }: {
+  profileId?: string;
   onBack: () => void;
   onCreated: (vault: string) => void;
 }) {
@@ -751,6 +812,7 @@ function CreateVault({
     setBusy(true); setErr(null);
     try {
       const res = await api<{ vault: string }>("create", { name, members, threshold: t });
+      rememberVaultSlot(profileId, res.vault, 1);
       onCreated(res.vault);
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
@@ -761,16 +823,19 @@ function CreateVault({
   return (
     <div>
       <BackLink onClick={onBack} />
-      <h2 className="mb-6 text-2xl font-semibold">Create vault</h2>
+      <h2 className="mb-6 text-2xl font-semibold">Set up vault</h2>
       <GlassCard className="space-y-3">
+        <div className="rounded-xl border border-mint/25 bg-mint/10 p-4">
+          <p className="text-2xl font-semibold text-mint">{t} of {members} approvals</p>
+          <p className="mt-1 text-sm text-muted">Required for every payment</p>
+        </div>
         <p className="text-sm text-muted">
           {members} people hold a share; any {t} of them must approve each payment. Share an
-          invite link with each of the others to run the ceremony together.
+          invite link with each of the others, then verify the members together.
         </p>
         <label className="block text-left text-xs text-muted">
           Vault name
           <input
-            autoFocus
             placeholder="Vault name"
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -807,7 +872,7 @@ function CreateVault({
       </GlassCard>
       <div className="mt-4">
         <Btn onClick={submit} disabled={!name || busy}>
-          {busy ? "Starting…" : "Start ceremony →"}
+          {busy ? "Starting…" : "Set up vault"}
         </Btn>
       </div>
       <ErrMsg msg={err} />
@@ -818,15 +883,18 @@ function CreateVault({
 // ─── join vault ───────────────────────────────────────────────────────────────
 
 function JoinVault({
+  profileId,
   initialInvite,
   onBack,
   onJoined,
 }: {
+  profileId?: string;
   initialInvite?: string;
   onBack: () => void;
   onJoined: (vault: string) => void;
 }) {
   const [invite, setInvite] = useState(initialInvite ?? "");
+  const preview = invitePreview(extractInvite(invite));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -835,6 +903,8 @@ function JoinVault({
     try {
       // Accept a full invite link or a raw code — pull the code out of a pasted URL.
       const res = await api<{ vault: string }>("join", { invite: extractInvite(invite) });
+      const preview = invitePreview(extractInvite(invite));
+      if (preview?.vault === res.vault) rememberVaultSlot(profileId, res.vault, preview.slot);
       onJoined(res.vault);
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
@@ -846,13 +916,12 @@ function JoinVault({
       <h2 className="mb-2 text-2xl font-semibold">Join a vault</h2>
       <p className="mb-5 text-sm text-muted">
         Paste the invite link the creator sent you (or just open their link). You join their vault,
-        then everyone verifies the roster together and the keys are created.
+        then everyone verifies the members together and the keys are created.
       </p>
       <GlassCard>
         <label className="block text-xs text-muted">
           Invite link or code
           <input
-            autoFocus
             placeholder="Paste invite link"
             value={invite}
             onChange={(e) => setInvite(e.target.value)}
@@ -860,6 +929,14 @@ function JoinVault({
             className="glass mt-1.5 w-full rounded-full px-5 py-3 font-mono outline-none"
           />
         </label>
+      </GlassCard>
+      <GlassCard className="mt-4">
+        <h3 className="eyebrow mb-2">Invite preview</h3>
+        {preview ? <>
+          <p className="text-lg font-semibold">{preview.name}</p>
+          <p className="mt-1 text-mint">{preview.threshold} of {preview.members} approvals</p>
+          <p className="mt-2 text-xs text-muted">These details come from the invite. Confirm the vault name and approval requirement with the creator before joining.</p>
+        </> : <p className="text-sm text-muted">{invite ? "Preview unavailable for this invite. Ask the creator for the vault name and approval requirement before joining." : "Paste an invite to see its vault name and approval requirement."}</p>}
       </GlassCard>
       <div className="mt-4">
         <Btn onClick={submit} disabled={!invite || busy}>
@@ -884,7 +961,7 @@ const CEREMONY_PHASES: CeremonyStatus["phase"][] = [
 
 const PHASE_LABEL: Record<CeremonyStatus["phase"], string> = {
   waiting_for_members: "Waiting for members",
-  compare_roster: "Compare roster",
+  compare_roster: "Verify members",
   creating_keys: "Creating keys",
   back_up: "Back up",
   waiting_for_backups: "Waiting for backups",
@@ -895,28 +972,31 @@ const PHASE_LABEL: Record<CeremonyStatus["phase"], string> = {
 };
 
 function CeremonyView({
+  profileId,
   vault,
   secureElement,
   onDone,
 }: {
+  profileId?: string;
   vault: string;
   secureElement?: string;
   onDone: () => void;
 }) {
-  const { data: cs, error } = useCeremonyStatus(vault, true);
+  const { data: cs, error, refresh } = useCeremonyStatus(vault, true);
 
   if (error) {
     return (
       <GlassCard>
-        <h2 className="text-2xl font-semibold">Ceremony unavailable</h2>
+        <h2 className="text-2xl font-semibold">Vault setup unavailable</h2>
         <ErrMsg msg={error} />
         <p className="mt-3 text-sm text-muted">We’ll keep trying to reconnect.</p>
+        <Btn className="mt-4" onClick={refresh}>Retry</Btn>
       </GlassCard>
     );
   }
 
   if (!cs) {
-    return <GlassCard><p role="status" className="py-5 text-center text-sm text-muted">Loading ceremony…</p></GlassCard>;
+    return <GlassCard><p role="status" className="py-5 text-center text-sm text-muted">Loading vault setup…</p></GlassCard>;
   }
 
   if (cs.phase === "active") {
@@ -924,11 +1004,11 @@ function CeremonyView({
       <GlassCard className="text-center">
         <div aria-hidden="true" className="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-full bg-mint/10 text-3xl text-mint">✓</div>
         <h2 className="text-2xl font-semibold text-mint mb-2">Vault ready</h2>
-        <p className="text-muted text-sm mb-4">The ceremony is complete and the vault is active.</p>
+        <p className="text-muted text-sm mb-4">Setup is complete and the vault is active.</p>
         <p className="mb-6 text-sm text-foreground/90">
           {secureElement === "apple"
-            ? "Your share for this vault is sealed in this device's Secure Enclave — Face ID unlocks it, and it never leaves the hardware."
-            : "Your share for this vault is sealed with your passphrase on this device."}
+            ? "The signer host’s Secure Enclave protects the unwrapping key. Your share enters process memory during signing; it is not hardware-contained FROST signing."
+            : "Your share is passphrase-sealed on the signer host. The host operator can access it."}
         </p>
         <div className="mb-8 flex justify-center"><SecureStorageBadge se={secureElement} /></div>
         <Btn onClick={onDone}>Go to vault →</Btn>
@@ -938,7 +1018,7 @@ function CeremonyView({
 
   return (
     <div>
-      <h2 className="mb-4 text-2xl font-semibold">Ceremony</h2>
+      <h2 className="mb-4 text-2xl font-semibold">Set up vault</h2>
       <PhaseLadder current={cs.phase} />
 
       <div className="mt-6">
@@ -947,6 +1027,8 @@ function CeremonyView({
         )}
         {cs.phase === "compare_roster" && (
           <CompareRoster
+            profileId={profileId}
+            creator={cs.invites !== undefined}
             vault={vault}
             fingerprint={cs.fingerprint}
             confirmations={cs.confirmations ?? []}
@@ -1002,7 +1084,7 @@ function ResumeCeremony({ vault }: { vault: string }) {
     <GlassCard className="text-center">
       <p className="mb-1 text-sm text-amber">Setup was interrupted (a relay/network blip).</p>
       <p className="mb-4 text-xs text-muted">
-        {busy ? "Reconnecting and resuming the ceremony…" : "Resuming from where it stopped — your keys are not regenerated."}
+        {busy ? "Reconnecting and resuming setup…" : "Resuming from where it stopped — your keys are not regenerated."}
       </p>
       {err && (
         <div className="mb-3"><ErrMsg msg={`${err}${fails >= 2 ? " — if this keeps failing, start a fresh vault from the LOKI menu." : ""}`} /></div>
@@ -1037,15 +1119,24 @@ function PhaseLadder({ current }: { current: CeremonyStatus["phase"] }) {
   );
 }
 
+function FullValue({ value, label, expanded = false }: { value: string; label: string; expanded?: boolean }) {
+  return <details open={expanded || undefined} className="min-w-0 text-left text-xs">
+    <summary className="min-h-11 cursor-pointer py-2 font-mono text-muted">{short(value, 16, 10)} · Full {label}</summary>
+    <p tabIndex={0} className="select-all break-all rounded-xl border border-[var(--border)] bg-white/60 p-3 font-mono">{value}</p>
+  </details>;
+}
+
 function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
   const [copied, setCopied] = useState<number | null>(null);
+  const [copyFailed, setCopyFailed] = useState<number | null>(null);
   const copy = async (slot: number, code: string) => {
     try {
+      setCopyFailed(null);
       await navigator.clipboard.writeText(inviteLink(code));
       setCopied(slot);
       setTimeout(() => setCopied(null), 1500);
     } catch {
-      /* clipboard denied (e.g. non-HTTPS) — the link is still shown to copy manually */
+      setCopyFailed(slot);
     }
   };
   // A joiner's status carries no invite list (only the creator holds it), so an empty
@@ -1054,7 +1145,7 @@ function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
     return (
       <GlassCard>
         <p role="status" className="text-sm leading-relaxed text-muted">
-          You&apos;re in. Waiting for the other members to join — the ceremony advances
+          You&apos;re in. Waiting for the other members to join — setup advances
           automatically once everyone has joined.
         </p>
       </GlassCard>
@@ -1065,7 +1156,7 @@ function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
     <div className="space-y-3">
       <p className="text-sm text-muted">
         Send <span className="text-foreground">one link to each person</span>. They open it, create
-        their account, and they&apos;re in — the ceremony advances automatically once everyone has
+        their account, and they&apos;re in — setup advances automatically once everyone has
         joined.
       </p>
       <p className="pill text-muted">
@@ -1074,11 +1165,13 @@ function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
       </p>
       {invites.map((inv, i) => (
         <div key={inv.slot} className="glass flex items-center justify-between gap-3 rounded-2xl p-4">
-          <div className="min-w-0">
-            <p className="mb-1 text-xs text-muted">Invite {i + 1}</p>
-            <p className="font-mono text-xs break-all text-muted">
-              {inv.joined ? "joined ✓" : short(inviteLink(inv.code), 22, 10)}
-            </p>
+          <div className="flex min-w-0 items-center gap-3">
+            <MemberAvatar slot={inv.slot} />
+            <div className="min-w-0">
+              <p className="mb-1 text-xs text-muted">Invite {i + 1}</p>
+              {inv.joined ? <p className="text-xs text-muted">Joined ✓</p> : <FullValue value={inviteLink(inv.code)} label="invite link" expanded={copyFailed === inv.slot} />}
+              {copyFailed === inv.slot && <p role="alert" className="text-xs text-danger">Copy failed. Select the full link above and copy manually.</p>}
+            </div>
           </div>
           {inv.joined ? (
             <span className="shrink-0 text-xs text-mint">✓ in</span>
@@ -1098,10 +1191,14 @@ function WaitingForMembers({ invites }: { invites: InviteSlot[] }) {
 }
 
 function CompareRoster({
+  profileId,
+  creator = false,
   vault,
   fingerprint,
   confirmations,
 }: {
+  profileId?: string;
+  creator?: boolean;
   vault: string;
   fingerprint: string | undefined;
   confirmations: { slot: number; confirmed: boolean; matches: boolean }[];
@@ -1109,16 +1206,28 @@ function CompareRoster({
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
+  // shortcut: older joins lack an exposed own slot; use the acknowledged action until status exposes it.
+  const [confirmedHere, setConfirmedHere] = useState(false);
+  const [ownSlot, setOwnSlot] = useState<number | null>(null);
+  const confirmationKey = profileId && fingerprint ? `loki_confirmed:${profileId}:${vault}:${fingerprint}` : null;
+  useEffect(() => {
+    setOwnSlot(creator ? 1 : rememberedVaultSlot(profileId, vault));
+    try { setConfirmedHere(!!confirmationKey && localStorage.getItem(confirmationKey) === "yes"); } catch {}
+  }, [profileId, vault, confirmationKey, creator]);
+
   const agree = async () => {
     setBusy(true); setErr(null);
     try {
       await api("agree", { vault, fingerprint });
+      setConfirmedHere(true);
+      try { if (confirmationKey) localStorage.setItem(confirmationKey, "yes"); } catch {}
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
   };
 
-  const mySlot = confirmations.find((c) => !c.confirmed);
-  const alreadyConfirmed = confirmations.every((c) => c.confirmed);
+  const mySlot = confirmations.find((c) => c.slot === ownSlot);
+  const alreadyConfirmed = confirmedHere || mySlot?.confirmed === true;
+  const allConfirmed = confirmations.length > 0 && confirmations.every((c) => c.confirmed);
 
   return (
     <div>
@@ -1135,21 +1244,21 @@ function CompareRoster({
       )}
       <div className="space-y-1 mb-4">
         {confirmations.map((c) => (
-          <div key={c.slot} className="flex justify-between text-sm">
-            <span className="text-muted">Member {c.slot}</span>
+          <div key={c.slot} className="flex items-center justify-between gap-3 py-1 text-sm">
+            <span className="flex items-center gap-2.5"><MemberAvatar slot={c.slot} /> Member {c.slot}{c.slot === ownSlot ? " (you)" : ""}</span>
             <span className={c.confirmed ? (c.matches ? "text-mint" : "text-danger") : "text-muted"}>
               {c.confirmed ? (c.matches ? "✓ confirmed" : "✗ mismatch") : "waiting"}
             </span>
           </div>
         ))}
       </div>
-      {!alreadyConfirmed && mySlot !== undefined && (
-        <Btn variant="amber" onClick={agree} disabled={busy}>
-          {busy ? "Confirming…" : "Confirm roster"}
+      {!alreadyConfirmed && !allConfirmed && (
+        <Btn variant="amber" onClick={agree} disabled={busy || !fingerprint}>
+          {busy ? "Confirming…" : "Confirm members"}
         </Btn>
       )}
-      {alreadyConfirmed && (
-        <p role="status" className="glass rounded-2xl p-4 text-center text-sm text-mint">All members confirmed — advancing…</p>
+      {(alreadyConfirmed || allConfirmed) && (
+        <p role="status" className="glass rounded-2xl p-4 text-center text-sm text-mint">{allConfirmed ? "All members confirmed — advancing…" : "You confirmed — waiting for others."}</p>
       )}
       <ErrMsg msg={err} />
     </div>
@@ -1215,7 +1324,7 @@ function BackupPhase({
         <p className="text-sm text-muted mb-4">
           {finalStep
             ? "Final check — confirm your backup is safe, then the vault goes live."
-            : "This recovery phrase restores your share if you ever lose this device. Save the 24 words somewhere private — never share them with anyone, including the other members."}
+            : "Save the 24 words privately. Restoring a share here also requires signing in and a stored vault backup. Never share these words, including with other members."}
         </p>
         <Btn variant="amber" onClick={finalStep ? fetchFinalCard : fetchWords} disabled={busy}>
           {busy ? "Loading…" : finalStep ? "Show final backup" : "Show my recovery phrase"}
@@ -1227,7 +1336,7 @@ function BackupPhase({
 
   return (
     <div>
-      <h3 className="eyebrow mb-3">
+      <h3 data-screen-heading className="eyebrow mb-3">
         {finalStep ? "Final backup words" : "Recovery phrase — write these down"}
       </h3>
       <GlassCard className="mb-4">
@@ -1298,10 +1407,14 @@ function VaultOverview({
   const [address, setAddress] = useState<string | null>(null);
   const [balance, setBalance] = useState<{ balance_zat: number } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const [loadVersion, setLoadVersion] = useState(0);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [balanceErr, setBalanceErr] = useState(false);
   const [funding, setFunding] = useState(false);
-  const [pending, setPending] = useState<PendingApproval[]>([]);
+  const [pending, setPending] = useState<PendingApproval[] | null>(null);
+  const [pendingError, setPendingError] = useState<string | null>(null);
+  const [pendingVersion, setPendingVersion] = useState(0);
 
   // Poll for payments another member proposed that need THIS member's approval — the co-signer's
   // inbox. Without this a co-signer has no way to discover a pending payment to approve.
@@ -1309,22 +1422,23 @@ function VaultOverview({
     let active = true;
     const load = () =>
       pendingApprovals(vault.vault)
-        .then((r) => active && setPending(r.pending))
-        .catch(() => {});
+        .then((r) => { if (active) { setPending(r.pending); setPendingError(null); } })
+        .catch((e) => active && setPendingError((e as Error).message));
     load();
     const timer = setInterval(load, 3000);
     return () => {
       active = false;
       clearInterval(timer);
     };
-  }, [vault.vault]);
+  }, [vault.vault, pendingVersion]);
 
   useEffect(() => {
     let active = true;
+    setLoadErr(null);
     // Load independently: a hosted vault's balance can be unavailable (needs a scan /
     // roster the signer can't open), but the address must still render.
     api<{ address: string }>(`address?vault=${vault.vault}`)
-      .then((r) => active && setAddress(r.address))
+      .then((r) => { if (active) { setAddress(r.address); setLoadErr(null); } })
       .catch((e) => active && setLoadErr((e as Error).message));
     // Poll the balance so a deposit (or a still-scanning signer) shows up without a reload.
     const loadBalance = () =>
@@ -1337,13 +1451,16 @@ function VaultOverview({
       active = false;
       clearInterval(timer);
     };
-  }, [vault.vault]);
+  }, [vault.vault, loadVersion]);
 
   const copy = async () => {
     if (!address) return;
-    await navigator.clipboard.writeText(address);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    try {
+      setCopyFailed(false);
+      await navigator.clipboard.writeText(address);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch { setCopyFailed(true); }
   };
 
   const requestFunds = async () => {
@@ -1377,8 +1494,15 @@ function VaultOverview({
         <div className="mb-4"><ErrMsg msg={balance ? "Balance could not refresh. The amount shown may be out of date. Retrying automatically." : "Balance is unavailable. Retrying automatically."} /></div>
       )}
       {loadErr && <div className="mb-4"><ErrMsg msg={loadErr} /></div>}
+      {(loadErr || balanceErr) && <Btn variant="ghost" className="mb-4" onClick={() => setLoadVersion((v) => v + 1)}>Retry wallet details</Btn>}
 
-      {pending.length > 0 && (
+      <div className="mb-4">
+        {pendingError ? <><ErrMsg msg={`Approval inbox unavailable: ${pendingError}${pending ? " Showing the last loaded requests." : ""}`} /><Btn variant="ghost" onClick={() => { setPending(null); setPendingError(null); setPendingVersion((v) => v + 1); }}>Retry approval inbox</Btn></>
+          : pending === null ? <p role="status" className="text-sm text-muted">Loading approval inbox…</p>
+          : pending.length === 0 ? <p role="status" className="text-sm text-muted">No payments awaiting your approval.</p> : null}
+      </div>
+
+      {pending && pending.length > 0 && (
         <GlassCard className="mb-4 border border-amber/40 bg-amber/5">
           <h3 className="eyebrow mb-3">Awaiting your approval</h3>
           <div className="space-y-2">
@@ -1387,7 +1511,7 @@ function VaultOverview({
                 <div className="min-w-0">
                   <p className="font-mono text-sm">{zatToTaz(p.amount_zat)} TAZ</p>
                   <p className="truncate font-mono text-[11px] text-muted">to {short(p.recipient, 12, 8)}</p>
-                  <p className="text-[11px] text-muted">proposed by Member {p.proposer}</p>
+                  <p className="mt-1 flex items-center gap-2 text-[11px] text-muted"><MemberAvatar slot={p.proposer} size={22} /> Proposed by Member {p.proposer}</p>
                 </div>
                 <button
                   onClick={() => onApprove(p.attempt)}
@@ -1408,13 +1532,14 @@ function VaultOverview({
           <Row
             label="Address"
             value={
-              <span className="font-mono text-xs break-all">{short(address, 16, 10)}</span>
+              <FullValue value={address} label="receive address" expanded={copyFailed} />
             }
           />
         )}
         {!address && !loadErr && <p role="status" className="mt-3 text-sm text-muted">Loading receive address…</p>}
       </GlassCard>
 
+      {copyFailed && <ErrMsg msg="Copy failed. Expand and select the full receive address above to copy it manually." />}
       {address && (
         <div className={`mb-3 grid gap-3 ${address.startsWith("uregtest1") ? "sm:grid-cols-2" : "grid-cols-1"}`}>
           <button
@@ -1474,10 +1599,15 @@ function RecoveryCard({ vault }: { vault: string }) {
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
-  const refresh = useCallback(() => {
-    recoveryStatus(vault).then(setStatus).catch(() => {});
+  const [statusError, setStatusError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(true);
+  const refresh = useCallback(async () => {
+    setChecking(true); setStatusError(null);
+    try { setStatus(await recoveryStatus(vault)); }
+    catch (e) { setStatusError((e as Error).message); }
+    finally { setChecking(false); }
   }, [vault]);
-  useEffect(refresh, [refresh]);
+  useEffect(() => { void refresh(); }, [refresh]);
 
   const setup = async () => {
     setBusy(true); setErr(null);
@@ -1494,7 +1624,7 @@ function RecoveryCard({ vault }: { vault: string }) {
     try {
       await recoveryRestore(vault, entry.trim());
       setMsg("Access restored — your share is rebuilt.");
-      setMode("idle"); setEntry("");
+      setMode("idle"); setEntry(""); refresh();
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
   };
@@ -1502,17 +1632,19 @@ function RecoveryCard({ vault }: { vault: string }) {
   return (
     <GlassCard>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <h3 className="eyebrow">Recovery</h3>
+        <h3 data-screen-heading={words || mode === "restoring" ? true : undefined} className="eyebrow">{words ? "Save your recovery phrase" : mode === "restoring" ? "Restore your share" : "Recovery"}</h3>
         <span className="text-xs text-muted">
-          {!status ? "Checking recovery…" : status.recovery_identity ? (status.recovery_backup ? "backed up" : "no vault backup yet") : "not set up"}
+          {checking ? "Checking recovery…" : statusError ? "Status unavailable" : status?.recovery_identity ? (status.recovery_backup ? "backed up" : "no vault backup yet") : "not set up"}
         </span>
       </div>
 
+      {statusError && <div className="mb-3"><ErrMsg msg={`Could not check recovery: ${statusError}`} /><Btn variant="ghost" onClick={refresh}>Retry recovery status</Btn></div>}
+      {checking && <p role="status" className="mb-3 text-sm text-muted">Loading recovery status…</p>}
       {words ? (
         <div>
           <p className="mb-2 text-xs text-amber">
-            Write these 24 words down and keep them offline. They are shown once and are the only
-            way to recover this vault — the login password cannot.
+            Write these 24 words down and keep them offline. They are shown once. Restoring your
+            share also requires signing in to this account and a stored backup for this vault.
           </p>
           <div className="mb-3 grid grid-cols-2 gap-x-3 gap-y-2 rounded-xl border border-[var(--border)] bg-white/60 p-3 font-mono text-xs sm:grid-cols-3">
             {words.split(/\s+/).map((w, i) => (
@@ -1541,17 +1673,18 @@ function RecoveryCard({ vault }: { vault: string }) {
         </div>
       ) : (
         <div className="grid gap-3 sm:grid-cols-2">
-          {!status?.recovery_identity && (
-            <Btn variant="mint" onClick={setup} disabled={busy}>
+          {status && !statusError && !status.recovery_identity && (
+            <Btn variant="mint" onClick={setup} disabled={busy || checking}>
               {busy ? "Setting up…" : "Set up recovery"}
             </Btn>
           )}
-          <Btn variant="ghost" onClick={() => { setMode("restoring"); setMsg(null); }}>
+          <Btn variant="ghost" disabled={checking || !!statusError || !status?.recovery_backup} onClick={() => { setMode("restoring"); setMsg(null); }}>
             Restore access
           </Btn>
         </div>
       )}
 
+      {!words && mode === "idle" && status && !statusError && !checking && !status.recovery_backup && <p className="mt-3 text-xs text-muted">No stored backup is available for this vault. A phrase alone cannot restore it here.</p>}
       {msg && <p role="status" className="mt-3 rounded-xl bg-mint/5 p-3 text-sm text-mint">{msg}</p>}
       <ErrMsg msg={err} />
     </GlassCard>
@@ -1666,23 +1799,56 @@ function Send({
   );
 }
 
+function SignerList({ signers, threshold, ready = false, complete = false }: { signers: number[]; threshold: number; ready?: boolean; complete?: boolean }) {
+  return <div className="my-3">
+    <p className="text-xs text-muted">{ready ? `${threshold} approvals ready · proposer can send` : complete ? "Your signer finished · awaiting proposer" : `${threshold} approvals required · waiting for signer readiness`}</p>
+    <p className="mt-1 text-xs text-muted">{signers.length} of {threshold} signing places filled. Selected members are not a count of completed approvals.</p>
+    <div className="mt-2 flex flex-wrap gap-2">
+      {signers.map((slot) => <span key={slot} className="pill"><MemberAvatar slot={slot} size={24} /> Member {slot}</span>)}
+    </div>
+  </div>;
+}
+
 // ─── review / approve ─────────────────────────────────────────────────────────
 
 function ReviewApprove({
+  profileId,
+  proposedHere,
   vault,
   attempt,
   onBack,
 }: {
+  profileId?: string;
+  proposedHere?: boolean;
   vault: VaultSummary;
   attempt: string;
   onBack: () => void;
 }) {
   const [review, setReview] = useState<PaymentReview | null>(null);
   const [approved, setApproved] = useState(false);
+  const [session, setSession] = useState<PaymentSession | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [ownSlot, setOwnSlot] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const triesRef = useRef(0);
+
+  const fetchSession = useCallback(async () => {
+    try {
+      setSession(await api<PaymentSession>(`payment-session?vault=${vault.vault}&attempt=${attempt}`));
+      setSessionError(null);
+    } catch (e) { setSessionError((e as Error).message); }
+  }, [vault.vault, attempt]);
+  useEffect(() => {
+    setOwnSlot(rememberedVaultSlot(profileId, vault.vault));
+  }, [profileId, vault.vault]);
+  useEffect(() => {
+    if (!review) return;
+    void fetchSession();
+    const timer = setInterval(fetchSession, 3000);
+    return () => clearInterval(timer);
+  }, [review, fetchSession]);
 
   const fetchReview = useCallback(async () => {
     try {
@@ -1699,19 +1865,17 @@ function ReviewApprove({
 
   useEffect(() => {
     if (approved) return;
-    // This component is reused across attempts (keyed only by view id), so reset the per-attempt
-    // failure counter and any stale error when the attempt/vault changes — else a prior attempt's
-    // exhausted counter would flash this one's error on its first poll.
+    let active = true;
     triesRef.current = 0;
     setErr(null);
     fetchReview();
     const tick = () => {
       fetchReview().finally(() => {
-        timerRef.current = setTimeout(tick, 1500);
+        if (active) timerRef.current = setTimeout(tick, 1500);
       });
     };
     timerRef.current = setTimeout(tick, 1500);
-    return () => { if (timerRef.current) clearTimeout(timerRef.current); };
+    return () => { active = false; if (timerRef.current) clearTimeout(timerRef.current); };
   }, [approved, fetchReview]);
 
   const approve = async () => {
@@ -1720,9 +1884,12 @@ function ReviewApprove({
     try {
       await api("payment-approve", { vault: vault.vault, attempt, review_token: review.review_token });
       setApproved(true);
+      void fetchSession();
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
   };
+
+  const isProposer = proposedHere ?? (session && ownSlot !== null ? session.intent.proposer === ownSlot : null);
 
   if (approved) {
     return (
@@ -1730,9 +1897,14 @@ function ReviewApprove({
         <div aria-hidden="true" className="mx-auto mb-4 grid h-14 w-14 place-items-center rounded-full bg-mint/10 text-3xl text-mint">✓</div>
         <h2 className="mb-2 text-2xl font-semibold text-mint">You approved this payment</h2>
         <p className="text-sm text-muted mb-8">
-          It needs {vault.threshold} of {vault.members} members. Once enough have approved, any
-          member can send it from History — no need to coordinate the exact order.
+          It needs {vault.threshold} of {vault.members} members. Once enough have approved, the proposer broadcasts it.
+          {isProposer !== null ? (isProposer
+            ? " You proposed this payment. Open History, wait for Ready to send, then review and confirm the send."
+            : " Your approval is recorded. Wait for the proposer to send; follow its progress in History.")
+            : " If you proposed it, open History to review and confirm the send when it is ready. Otherwise, wait for the proposer."}
         </p>
+        {session && <SignerList signers={session.intent.signers} threshold={vault.threshold} complete={session.signatures_received} />}
+        {sessionError && <><ErrMsg msg={`Could not refresh signer status: ${sessionError}`} /><Btn variant="ghost" onClick={fetchSession}>Retry signer status</Btn></>}
         <Btn variant="ghost" onClick={onBack}>Back to History</Btn>
       </GlassCard>
     );
@@ -1748,6 +1920,7 @@ function ReviewApprove({
             <>
               <ErrMsg msg={`Couldn’t load this payment: ${err}`} />
               <p className="mt-3 text-sm text-muted">It may not exist yet, or the signer is unreachable. We’ll keep checking.</p>
+              <Btn className="mt-3" variant="ghost" onClick={fetchReview}>Retry payment</Btn>
             </>
           ) : (
             <p role="status" className="mt-3 text-sm text-muted">Loading the payment to review…</p>
@@ -1777,6 +1950,9 @@ function ReviewApprove({
           {review.memo && <Row label="Memo" value={review.memo} />}
         </div>
       </GlassCard>
+      {session ? <SignerList signers={session.intent.signers} threshold={vault.threshold} complete={session.signatures_received} />
+        : !sessionError && <p role="status" className="mb-3 text-xs text-muted">Loading signer approvals…</p>}
+      {sessionError && <div className="mb-3"><ErrMsg msg={`Signer approvals unavailable: ${sessionError}`} /><Btn variant="ghost" onClick={fetchSession}>Retry signer list</Btn></div>}
       <p className="mb-3 text-center text-xs text-muted">
         Approving signs <span className="text-foreground">this exact payment</span> with your share.
         Check the amount and address first.
@@ -1798,6 +1974,49 @@ const PHASE_PILL: Record<string, string> = {
   confirmed: "bg-mint text-white",
 };
 
+function BroadcastConfirmation({ vault, attempt, busy, error, onConfirm, onCancel }: {
+  vault: string; attempt: string; busy: boolean; error: string | null;
+  onConfirm: () => void; onCancel: () => void;
+}) {
+  const [details, setDetails] = useState<PaymentSession | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [version, setVersion] = useState(0);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { headingRef.current?.focus(); }, []);
+  useEffect(() => {
+    let active = true;
+    setDetails(null); setLoadError(null);
+    api<PaymentSession>(`payment-session?vault=${vault}&attempt=${attempt}`)
+      .then((value) => {
+        const intent = value.intent;
+        if (!intent.recipient || !Number.isFinite(intent.amount_zat) || intent.amount_zat <= 0
+          || !Number.isFinite(intent.fee_zat) || intent.fee_zat < 0) throw new Error("Payment details are incomplete.");
+        if (active) setDetails(value);
+      })
+      .catch((e) => active && setLoadError((e as Error).message));
+    return () => { active = false; };
+  }, [vault, attempt, version]);
+  const ready = details && ["signing", "approved"].includes(details.phase) && !details.finish_requested;
+  return <section aria-label="Confirm send" className="mt-4 rounded-xl border border-mint/30 bg-white/80 p-4">
+    <h3 data-screen-heading ref={headingRef} tabIndex={-1} className="text-lg font-semibold">Confirm irreversible send</h3>
+    {!details && !loadError && <p role="status" className="mt-3 text-sm text-muted">Loading full payment details…</p>}
+    {loadError && <><ErrMsg msg={loadError} /><Btn variant="ghost" className="mt-3" onClick={() => setVersion((v) => v + 1)}>Retry payment details</Btn></>}
+    {details && <>
+      <Row label="Full recipient address" value={<span className="select-all">{details.intent.recipient}</span>} mono />
+      <Row label="Amount" value={`${zatToTaz(details.intent.amount_zat)} TAZ`} mono />
+      <Row label="Network fee" value={`${zatToTaz(details.intent.fee_zat)} TAZ`} mono />
+      <Row label="Total leaving the vault" value={`${zatToTaz(details.intent.amount_zat + details.intent.fee_zat)} TAZ`} mono />
+      <p className="my-4 text-sm text-danger">Sending broadcasts this payment to the network. It cannot be undone. Check the full recipient address, amount, and fee before confirming.</p>
+      {!ready && <p role="status" className="mb-3 text-sm text-muted">This payment is no longer awaiting a send. Check its latest status in History.</p>}
+    </>}
+    <ErrMsg msg={error} />
+    <div className="mt-3 grid gap-2 sm:grid-cols-2">
+      <Btn onClick={onConfirm} disabled={!ready || busy}>{busy ? "Sending…" : "Confirm and send"}</Btn>
+      <Btn variant="ghost" onClick={onCancel} disabled={busy}>Cancel</Btn>
+    </div>
+  </section>;
+}
+
 function History({
   vault,
   onReview,
@@ -1807,7 +2026,10 @@ function History({
   onReview: (attempt: string) => void;
   onBack: () => void;
 }) {
-  const { data, error } = usePayments(vault.vault, true);
+  const { data, error, refresh } = usePayments(vault.vault, true);
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const [requested, setRequested] = useState<Record<string, boolean>>({});
+  const sendButtonRef = useRef<HTMLButtonElement | null>(null);
   const [finishing, setFinishing] = useState<string | null>(null);
   const [verifying, setVerifying] = useState<string | null>(null);
   const [txids, setTxids] = useState<Record<string, string>>({});
@@ -1818,6 +2040,10 @@ function History({
     setFinishing(attempt); setErr(null);
     try {
       const res = await api<{ phase: string; txid: string | null }>("payment-finish", { vault: vault.vault, attempt });
+      setRequested((p) => ({ ...p, [attempt]: true }));
+      setConfirming(null);
+      sendButtonRef.current?.focus();
+      refresh();
       const txid = res.txid;
       if (txid) {
         setTxids((p) => ({ ...p, [attempt]: txid }));
@@ -1862,7 +2088,7 @@ function History({
       <BackLink onClick={onBack} />
       <h2 className="mb-4 text-2xl font-semibold">History</h2>
 
-      {error && <div className="mb-4"><ErrMsg msg={error} /></div>}
+      {error && <div className="mb-4"><ErrMsg msg={error} /><Btn variant="ghost" onClick={refresh}>Retry history</Btn></div>}
 
       {!data ? (
         <GlassCard className="py-10 text-center text-sm text-muted">
@@ -1877,19 +2103,23 @@ function History({
         <div className="space-y-3">
           {payments.map((p) => {
             const txid = p.txid ?? txids[p.attempt];
+            const confirmed = !!verified[p.attempt] || p.phase === "confirmed";
+            const sending = !!p.finish_requested || !!requested[p.attempt] || finishing === p.attempt;
             return (
             <GlassCard key={p.attempt}>
-              <div className="flex items-start justify-between gap-3 mb-2">
+              <div className="mb-2 flex flex-col items-start gap-3 sm:flex-row sm:justify-between">
                 <div className="min-w-0">
-                  <p className="eyebrow mb-1">{p.direction === "received" ? "Received" : p.amount_is_net ? "Net outflow" : "Sent"}</p>
+                  <p className="eyebrow mb-1">{p.direction === "received" ? "Received" : p.amount_is_net ? "Net outflow" : txid ? "Sent" : "Payment proposal"}</p>
                   {p.recipient && <p className="font-mono text-xs text-muted break-all">{short(p.recipient, 14, 8)}</p>}
                   <p className="font-mono text-sm mt-0.5">{zatToTaz(p.amount_zat)} TAZ</p>
                   {p.fee_zat && <p className="mt-0.5 font-mono text-xs text-muted">+ fee {zatToTaz(p.fee_zat)} TAZ</p>}
                 </div>
                 <span className={`rounded-full px-2.5 py-0.5 text-xs font-medium shrink-0 ${PHASE_PILL[p.phase] ?? "border border-[var(--border)] bg-white/50 text-muted"}`}>
-                  {verified[p.attempt] ? "confirmed" : p.phase}
+                  {paymentLabel(confirmed ? "confirmed" : txid ? "broadcast" : p.phase, p.ready_to_send, sending)}
                 </span>
               </div>
+              {p.signers && !txid && <SignerList signers={p.signers} threshold={vault.threshold} ready={p.ready_to_send} />}
+              {txid && <p className="text-xs text-muted">{p.mined_height != null ? `Included in block ${p.mined_height.toLocaleString()}. ` : confirmed ? "Confirmed on-chain. " : "Awaiting a block. "}Confirmation count is not available from this wallet.</p>}
               <ErrMsg msg={p.error ?? null} />
               <div className="mt-3 flex flex-col gap-2 sm:flex-row">
                 {p.phase === "signing" && !txid && <button
@@ -1900,11 +2130,11 @@ function History({
                 </button>}
                 {p.ready_to_send && !txid && (
                   <button
-                    onClick={() => finish(p.attempt)}
-                    disabled={finishing === p.attempt || p.finish_requested}
+                    onClick={(event) => { sendButtonRef.current = event.currentTarget; setConfirming(p.attempt); setErr(null); }}
+                    disabled={sending || confirming === p.attempt}
                     className="btn-primary flex-1 rounded-full px-4 py-2 text-sm disabled:opacity-60"
                   >
-                    {finishing === p.attempt || p.finish_requested ? "Sending…" : "Broadcast →"}
+                    {sending ? "Sending…" : "Review & send"}
                   </button>
                 )}
                 {txid && (
@@ -1916,10 +2146,14 @@ function History({
                   >
                     {verified[p.attempt] || p.phase === "confirmed"
                       ? `✓ Confirmed${p.mined_height ? ` · block ${p.mined_height.toLocaleString()}` : ""}`
-                      : "Broadcast · awaiting block"} · {short(txid, 8, 6)} ⧉
+                      : "Awaiting confirmation"} · {short(txid, 8, 6)} ⧉
                   </button>
                 )}
               </div>
+              {confirming === p.attempt && <BroadcastConfirmation key={p.attempt} vault={vault.vault} attempt={p.attempt}
+                busy={finishing === p.attempt} error={err}
+                onConfirm={() => finish(p.attempt)}
+                onCancel={() => { setConfirming(null); setErr(null); requestAnimationFrame(() => sendButtonRef.current?.focus()); }} />}
               {txid && (verified[p.attempt] || p.phase === "confirmed") && (
                 <p className="mt-1.5 text-center text-[11px] text-muted">
                   Verified on-chain by your wallet scan — tap the id to copy

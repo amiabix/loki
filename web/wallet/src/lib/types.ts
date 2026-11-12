@@ -13,8 +13,7 @@ export type VaultSummary = {
 export type StatusResponse = {
   phase: "new_profile" | "locked" | "home";
   network?: string;
-  // Where this signer keeps its keys: "apple" = the device's Secure Enclave, "software" = a
-  // passphrase-sealed file on this device.
+  // Share encryption on the signer host: Enclave wrapping key or software sealing.
   secure_element?: "apple" | "software" | string;
   profile?: { name: string; id: string };
   vaults?: VaultSummary[];
@@ -54,6 +53,21 @@ export type Payment = {
   amount_is_net?: boolean;
   mined_height?: number | null;
   fee_zat?: string | null;
+  signers?: number[];
+};
+
+export type PaymentSession = {
+  phase: string;
+  finish_requested: boolean;
+  signatures_received: boolean;
+  intent: {
+    proposer: number;
+    signers: number[];
+    recipient: string;
+    amount_zat: number;
+    fee_zat: number;
+    open_approval: boolean;
+  };
 };
 
 export type PaymentReview = {

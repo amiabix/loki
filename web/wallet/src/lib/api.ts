@@ -3,6 +3,10 @@
  * session cookie (automatically, same-origin); the proxy resolves the member and injects the
  * token. No member id, slug, or token is ever handled client-side.
  */
+export class ApiError extends Error {
+  constructor(message: string, public status: number) { super(message); }
+}
+
 export async function api<T = unknown>(path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -21,7 +25,7 @@ export async function api<T = unknown>(path: string, body?: unknown): Promise<T>
     if (res.status === 401 && /locked|not signed in/i.test(message) && typeof window !== "undefined") {
       window.dispatchEvent(new Event("loki:auth-lost"));
     }
-    throw new Error(message);
+    throw new ApiError(message, res.status);
   }
   return data as T;
 }

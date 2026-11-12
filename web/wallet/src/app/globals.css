@@ -204,3 +204,8 @@ a { color: var(--blue); }
   button, a, input, textarea, select { transition: none !important; }
   button:hover, a:hover { transform: none !important; translate: none !important; }
 }
+
+/* Static decoration for payment and recovery tasks. */
+.orb-field { opacity: 0.65; }
+.orb-field-calm { opacity: 0.16; }
+.orb-field-calm .orb-float { animation: none; transition: none; transform: none; will-change: auto; }
