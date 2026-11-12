@@ -52,6 +52,7 @@ export type Payment = {
   txid?: string | null;
   direction?: "sent" | "received";
   amount_is_net?: boolean;
+  mined_height?: number | null;
 };
 
 export type PaymentReview = {

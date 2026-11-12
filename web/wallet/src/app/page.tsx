@@ -1820,13 +1820,20 @@ function History({
                 {txid && (
                   <button
                     onClick={() => { navigator.clipboard?.writeText(txid).catch(() => {}); }}
-                    title={`Copy full txid: ${txid}`}
+                    title={`Copy transaction id: ${txid}`}
                     className="flex-1 truncate py-1.5 text-center text-xs text-mint hover:underline"
                   >
-                    {verified[p.attempt] || p.phase === "confirmed" ? "✓ Confirmed" : "Broadcast"} · {short(txid, 8, 6)} ⧉
+                    {verified[p.attempt] || p.phase === "confirmed"
+                      ? `✓ Confirmed${p.mined_height ? ` · block ${p.mined_height.toLocaleString()}` : ""}`
+                      : "Broadcast · awaiting block"} · {short(txid, 8, 6)} ⧉
                   </button>
                 )}
               </div>
+              {txid && (verified[p.attempt] || p.phase === "confirmed") && (
+                <p className="mt-1.5 text-center text-[11px] text-muted">
+                  Verified on-chain by your wallet scan — tap the id to copy
+                </p>
+              )}
             </GlassCard>
             );
           })}

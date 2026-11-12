@@ -1296,7 +1296,7 @@ fn history_view(history: &[crate::wallet_store::WalletTransaction], local: Vec<(
         "attempt":tx.txid,"phase":if tx.mined_height.is_some() { "confirmed" } else { "broadcast" },
         "recipient":tx.recipient,"amount_zat":tx.amount_zat.to_string(),"ready_to_send":false,
         "txid":tx.txid,"signers":[],"direction":if tx.received { "received" } else { "sent" },
-        "amount_is_net":tx.amount_is_net
+        "amount_is_net":tx.amount_is_net,"mined_height":tx.mined_height
     })).collect();
     for (p, ready) in local {
         if history.iter().any(|tx| p.txid.as_ref() == Some(&tx.txid)
