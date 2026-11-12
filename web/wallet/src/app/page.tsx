@@ -1974,7 +1974,8 @@ function History({
                 onCancel={() => { setConfirming(null); setErr(null); requestAnimationFrame(() => sendButtonRef.current?.focus()); }} />}
               {txid && (verified[p.attempt] || p.phase === "confirmed") && (
                 <p className="mt-1.5 text-center text-[11px] text-muted">
-                  Confirmed on-chain by your wallet{p.mined_height ? ` at block ${p.mined_height.toLocaleString()}` : ""}. This network (Ironwood testnet) has no public explorer yet, so the wallet scan is the proof. Tap the id to copy.
+                  Confirmed on-chain by your wallet{p.mined_height ? ` at block ${p.mined_height.toLocaleString()}` : ""}.{" "}
+                  <a href={`https://testnet.zecblock.com/tx/${txid}`} target="_blank" rel="noreferrer" className="text-mint underline">View on ZecBlock ↗</a>. Tap the id to copy.
                 </p>
               )}
             </GlassCard>
