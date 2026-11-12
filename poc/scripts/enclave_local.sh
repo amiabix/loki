@@ -40,7 +40,7 @@ else
   echo "  $NETWORK: lightwalletd = $LWD (public, no tunnel); frostd over Tailscale"
 fi
 
-echo "[2/3] signer registry (each signup spawns an Enclave signer on demand)"
+echo "[2/3] signer registry (restore existing signers; signup spawns new ones)"
 pkill -f "LokiSigner serve" 2>/dev/null || true
 pkill -f "next dev -p 3001" 2>/dev/null || true
 pkill -f "next-server" 2>/dev/null || true
@@ -48,15 +48,17 @@ sleep 1
 REG="$DATA/registry.json"
 [[ -e "$REG" ]] || { printf '{"access":[]}' > "$REG"; chmod 600 "$REG"; }
 
-echo "[3/3] web wallet (localhost:3001)"
 cd "$WEB"
 [[ -d node_modules/next ]] || npm install --no-audit --no-fund --silent
-# Signup spawns the signed Enclave app ($APP serve --secure-element apple) on $NETWORK, so every
+# Signup and restart spawn the signed Enclave app ($APP serve --secure-element apple) on $NETWORK, so every
 # member's FROST share is sealed in this Mac's Secure Enclave. Loopback peers are allowed off-regtest.
-LOKI_MEMBER_APP_BIN="$APP" LOKI_SIGNER_SERVE=1 LOKI_SECURE_ELEMENT=apple \
-  LOKI_NETWORK="$NETWORK" LOKI_LOOPBACK_PEERS=1 LOKI_DATA="$DATA" LOKI_REGISTRY="$REG" \
-  LIGHTWALLETD_URL="$LWD" FROSTD_URL="$FROSTD" \
-  nohup npx next dev -p 3001 >"$LOG/web.log" 2>&1 & disown
+export LOKI_MEMBER_APP_BIN="$APP" LOKI_SIGNER_SERVE=1 LOKI_SECURE_ELEMENT=apple
+export LOKI_NETWORK="$NETWORK" LOKI_LOOPBACK_PEERS=1 LOKI_DATA="$DATA" LOKI_REGISTRY="$REG"
+export LIGHTWALLETD_URL="$LWD" FROSTD_URL="$FROSTD"
+node --experimental-strip-types scripts/respawn-signers.mjs
+
+echo "[3/3] web wallet (localhost:3001)"
+nohup npx next dev -p 3001 >"$LOG/web.log" 2>&1 & disown
 sleep 10
 curl -s -m6 -o /dev/null -w "  web http %{http_code}\n" http://127.0.0.1:3001/ || true
 

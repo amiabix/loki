@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { accessSync, constants, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
@@ -10,7 +10,7 @@ function registryPath(): string {
   return process.env.LOKI_REGISTRY ?? join(process.cwd(), ".access.json");
 }
 
-/** Read the append-on-registration registry fresh; tokens stay on the server. */
+/** Read the registry fresh; tokens stay on the server. */
 function accessList(): Member[] {
   try {
     return JSON.parse(readFileSync(registryPath(), "utf8")).access as Member[];
@@ -50,7 +50,70 @@ async function freePort(start: number): Promise<number> {
     });
     if (available) return port;
   }
+  if (start > 3601) return freePort(3601);
   throw new Error("no free signer port");
+}
+
+function signerBinary(): string {
+  const binary = process.env.LOKI_MEMBER_APP_BIN ?? resolve(process.cwd(), "../../poc/target/debug/loki_member_app");
+  accessSync(binary, constants.X_OK);
+  return binary;
+}
+
+async function stopSigner(child: ChildProcess): Promise<void> {
+  if (child.pid && child.exitCode === null && child.signalCode === null) {
+    await new Promise<void>((resolve) => {
+      child.once("exit", () => resolve());
+      child.kill("SIGKILL");
+    });
+  }
+}
+
+async function spawnSigner(dir: string, port: number): Promise<{ child: ChildProcess; token: string }> {
+  const binary = signerBinary();
+  const log = join(dir, "member.log");
+  // Discard the previous launch's token before waiting for this process's token.
+  const fd = openSync(log, "w", 0o600);
+  const child = spawn(binary, [
+    // The signed Enclave app runs under a `serve` subcommand and seals shares in the Secure Enclave.
+    ...(process.env.LOKI_SIGNER_SERVE ? ["serve"] : []),
+    "--data", dir, "--port", String(port), "--advertise-url", `http://127.0.0.1:${port}`,
+    "--network", process.env.LOKI_NETWORK ?? "regtest",
+    ...(process.env.LOKI_LOOPBACK_PEERS ? ["--allow-loopback-peers"] : []),
+    ...(process.env.LOKI_SECURE_ELEMENT ? ["--secure-element", process.env.LOKI_SECURE_ELEMENT] : []),
+    "--lightwalletd-url", process.env.LIGHTWALLETD_URL ?? "http://127.0.0.1:9067",
+    "--frostd-url", process.env.FROSTD_URL ?? "http://127.0.0.1:2744",
+  ], { detached: true, stdio: ["ignore", fd, fd] });
+  closeSync(fd);
+  let launchError: Error | undefined;
+  child.on("error", (error) => { launchError = error; });
+  try {
+    let token: string | undefined;
+    const deadline = Date.now() + 15_000;
+    while (!token) {
+      if (launchError) throw launchError;
+      if (child.exitCode !== null || child.signalCode !== null || Date.now() >= deadline) {
+        throw new Error("signer did not start");
+      }
+      token = readFileSync(log, "utf8").match(new RegExp(`^Signer: http://127\\.0\\.0\\.1:${port}/#([A-Za-z0-9_-]+)$`, "m"))?.[1];
+      if (!token) await delay(50);
+    }
+    return { child, token };
+  } catch (error) {
+    await stopSigner(child);
+    throw error;
+  }
+}
+
+/** Caller holds registrationLock while publishing the registry. */
+function writeRegistry(file: string, list: Member[]): void {
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify({ access: list }), { mode: 0o600, flag: "wx" });
+    renameSync(temp, file);
+  } finally {
+    rmSync(temp, { force: true });
+  }
 }
 
 /** Create one signer and profile, then publish its registry entry before issuing a session. */
@@ -58,8 +121,7 @@ export async function registerMember(name: string, passphrase: string): Promise<
   const file = registryPath();
   const unlock = await registrationLock(file);
   try {
-    const binary = process.env.LOKI_MEMBER_APP_BIN ?? resolve(process.cwd(), "../../poc/target/debug/loki_member_app");
-    accessSync(binary, constants.X_OK);
+    signerBinary();
     const list = accessList();
     const root = process.env.LOKI_DATA ?? join(process.cwd(), ".signers");
     mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -68,32 +130,11 @@ export async function registerMember(name: string, passphrase: string): Promise<
     const dir = join(root, String(id));
     const port = await freePort(list.reduce((max, member) => Math.max(max, member.port), 3600) + 1);
     mkdirSync(dir, { mode: 0o700 });
-    const log = join(dir, "member.log");
-    const fd = openSync(log, "wx", 0o600);
-    const child = spawn(binary, [
-      // The signed Enclave app runs under a `serve` subcommand and seals shares in the Secure Enclave.
-      ...(process.env.LOKI_SIGNER_SERVE ? ["serve"] : []),
-      "--data", dir, "--port", String(port), "--advertise-url", `http://127.0.0.1:${port}`,
-      "--network", process.env.LOKI_NETWORK ?? "regtest",
-      ...(process.env.LOKI_LOOPBACK_PEERS ? ["--allow-loopback-peers"] : []),
-      ...(process.env.LOKI_SECURE_ELEMENT ? ["--secure-element", process.env.LOKI_SECURE_ELEMENT] : []),
-      "--lightwalletd-url", process.env.LIGHTWALLETD_URL ?? "http://127.0.0.1:9067",
-      "--frostd-url", process.env.FROSTD_URL ?? "http://127.0.0.1:2744",
-    ], { detached: true, stdio: ["ignore", fd, fd] });
-    closeSync(fd);
-    let launchError: Error | undefined;
-    child.on("error", (error) => { launchError = error; });
+    let child: ChildProcess | undefined;
     try {
-      let token: string | undefined;
-      const deadline = Date.now() + 15_000;
-      while (!token) {
-        if (launchError) throw launchError;
-        if (child.exitCode !== null || child.signalCode !== null || Date.now() >= deadline) {
-          throw new Error("signer did not start");
-        }
-        token = readFileSync(log, "utf8").match(new RegExp(`^Signer: http://127\\.0\\.0\\.1:${port}/#([A-Za-z0-9_-]+)$`, "m"))?.[1];
-        if (!token) await delay(50);
-      }
+      const signer = await spawnSigner(dir, port);
+      child = signer.child;
+      const token = signer.token;
       const response = await fetch(`http://127.0.0.1:${port}/api/profile-create`, {
         method: "POST",
         headers: { "X-Loki-Token": token, "Content-Type": "application/json" },
@@ -103,24 +144,39 @@ export async function registerMember(name: string, passphrase: string): Promise<
       if (!response.ok) throw new Error("could not create signer profile");
       const profile = await response.json();
       const member = { id, port, token, pid: child.pid };
-      const temp = `${file}.${process.pid}.tmp`;
-      try {
-        writeFileSync(temp, JSON.stringify({ access: [...list, member] }), { mode: 0o600, flag: "wx" });
-        renameSync(temp, file);
-      } finally {
-        rmSync(temp, { force: true });
-      }
+      writeRegistry(file, [...list, member]);
       child.unref();
       return { member, recovery_words: profile.recovery_words ?? null };
     } catch (error) {
-      if (child.pid && child.exitCode === null && child.signalCode === null) {
-        await new Promise<void>((resolve) => {
-          child.once("exit", () => resolve());
-          child.kill("SIGKILL");
-        });
-      }
+      if (child) await stopSigner(child);
       rmSync(dir, { recursive: true, force: true });
       throw error;
+    }
+  } finally {
+    unlock();
+  }
+}
+
+/** Restore existing, locked profiles once at startup, before accepting web requests. */
+export async function respawnSigners(): Promise<void> {
+  const file = registryPath();
+  const unlock = await registrationLock(file);
+  try {
+    const list = accessList();
+    const root = process.env.LOKI_DATA ?? join(process.cwd(), ".signers");
+    for (const [index, member] of list.entries()) {
+      const dir = join(root, String(member.id));
+      accessSync(join(dir, "profile", "profile.sealed"), constants.R_OK);
+      const port = await freePort(member.port);
+      const { child, token } = await spawnSigner(dir, port);
+      try {
+        list[index] = { ...member, port, token, pid: child.pid };
+        writeRegistry(file, list);
+        child.unref();
+      } catch (error) {
+        await stopSigner(child);
+        throw error;
+      }
     }
   } finally {
     unlock();
