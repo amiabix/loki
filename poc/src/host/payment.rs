@@ -1022,6 +1022,22 @@ fn payment_approval(data: PathBuf, pass: Zeroizing<String>, payment: Payment) ->
     })
 }
 
+fn open_payment_nonces(
+    config: &super::Config, data: &Path, pass: &str, vault: &str, epoch: u64,
+) -> Result<(super::state::HostedSecureElement, crate::signer::nonce::NonceStore), String> {
+    let sdir = super::ceremony::signer_dir(data, vault)?;
+    let store = crate::signer::store::SignerStore::open(&sdir)?;
+    let se = config.open_secure_element(&sdir, pass)?;
+    let (share_epoch, _) = store.read(&se, crate::signer::store::FileKind::Share)?
+        .ok_or("missing secure-element share; restore from recovery backup")?;
+    if store.vault() != hex32(vault)? || share_epoch != epoch {
+        return Err("nonce store and secure-element share differ; reload the vault".into());
+    }
+    // Nonces belong beside the device share/KEK, never in the host's payment state or backups.
+    let nonces = crate::signer::nonce::NonceStore::open_at_epoch(&store.nonce_dir(), share_epoch).map_err(|e| e.to_string())?;
+    Ok((se, nonces))
+}
+
 fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<(), String> {
     if p.signers.len() != usize::from(v.threshold) || !p.signers.contains(&v.slot) {
         return Err("signing quorum is not ready".into());
@@ -1081,9 +1097,7 @@ fn sign(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault) -> Result<
         VaultNetwork::Regtest => Network::Regtest,
         VaultNetwork::Testnet => Network::Testnet,
     };
-    let nonce_dir = member_dir(data, &p.vault)?.path().join("signer-nonces");
-    let se = st.config.open_secure_element(&nonce_dir, pass)?;
-    let nonces = crate::signer::nonce::NonceStore::open_at_epoch(&nonce_dir, v.share_epoch).map_err(|e| e.to_string())?;
+    let (se, nonces) = open_payment_nonces(&st.config, data, pass, &p.vault, v.share_epoch)?;
     let mut signer = LocalSigner::from_restored(
         v.slot, v.threshold, v.peers.len() as u16, hex32(&p.vault)?,
         p.vault.clone(), signer_network, se,
@@ -1563,6 +1577,130 @@ mod tests {
     }
 
     #[test]
+    fn custody_nonces_live_with_the_share_and_use_its_element() {
+        use crate::signer::secure_element::{SealedShare, SoftwareSecureElement};
+        let (data, _, p) = hosted_payment_fixture();
+        let st = test_state();
+        let v = load_vault(&data, "pass", &p.vault, &st.config).unwrap();
+        let sdir = super::super::ceremony::signer_dir(&data, &p.vault).unwrap();
+        let (se, nonces) = open_payment_nonces(&st.config, &data, "pass", &p.vault, v.share_epoch).unwrap();
+        let commitment = nonces.commit("locality", &se, v.key.signing_share()).unwrap();
+        let path = data.join("vaults").join(&p.vault).join("signer/nonces/locality.nonce");
+        assert!(path.is_file(), "nonce was not persisted in the device signer store");
+        assert!(!member_dir(&data, &p.vault).unwrap().path().join("signer-nonces").exists());
+        let sealed = SealedShare::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        let share_se = st.config.open_secure_element(&sdir, "pass").unwrap();
+        assert!(sealed.open(&share_se).is_ok(), "nonce used a different SE from the share");
+        assert!(sealed.open(&SoftwareSecureElement::generate()).is_err());
+        drop((se, nonces));
+        let (se, nonces) = open_payment_nonces(&st.config, &data, "pass", &p.vault, v.share_epoch).unwrap();
+        assert_eq!(nonces.commit("locality", &se, v.key.signing_share()).unwrap(), commitment);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in [&sdir, path.parent().unwrap()] {
+                assert_eq!(std::fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700);
+            }
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn custody_nonces_require_the_current_share_element_and_epoch() {
+        let (data, _, p) = hosted_payment_fixture();
+        let st = test_state();
+        let sdir = super::super::ceremony::signer_dir(&data, &p.vault).unwrap();
+        assert!(open_payment_nonces(&st.config, &data, "pass", &p.vault, 1).is_err(),
+            "host-selected epoch overrode the share's epoch");
+        std::fs::rename(sdir.join("share.sealed"), sdir.join("offline-share")).unwrap();
+        assert!(open_payment_nonces(&st.config, &data, "pass", &p.vault, 0).is_err(),
+            "opened nonces without the device share");
+        std::fs::rename(sdir.join("offline-share"), sdir.join("share.sealed")).unwrap();
+        std::fs::rename(sdir.join("kek.sealed"), sdir.join("offline-kek")).unwrap();
+        assert!(open_payment_nonces(&st.config, &data, "pass", &p.vault, 0).is_err(),
+            "replacement element opened the device nonce store");
+        assert!(!sdir.join("nonces").exists());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn custody_nonces_sign_and_refuse_reuse_snapshot_and_stale_epoch() {
+        use crate::signer::{local::tests::{candidate_and_package, DurableWitness, UnavailableWitness}, store::{FileKind, SignerStore}};
+        let data = std::env::temp_dir().join(format!("loki-device-nonces-{}", Uuid::new_v4()));
+        let witnesses = std::env::temp_dir().join(format!("loki-device-witnesses-{}", Uuid::new_v4()));
+        let st = test_state();
+        let vault = hex::encode([2; 32]);
+        let sdir = super::super::ceremony::signer_dir(&data, &vault).unwrap();
+        let se = st.config.open_secure_element(&sdir, "pass").unwrap();
+        let store = SignerStore::create(&sdir, Network::Regtest, [2; 32], 1).unwrap();
+        let (shares, public) = frost::keys::generate_with_dealer(2, 2, frost::keys::IdentifierList::Default, &mut OsRng).unwrap();
+        let key = frost::keys::KeyPackage::try_from(shares[&frost::Identifier::try_from(1u16).unwrap()].clone()).unwrap();
+        let peer = frost::keys::KeyPackage::try_from(shares[&frost::Identifier::try_from(2u16).unwrap()].clone()).unwrap();
+        let fvk = zip2005::frost_viewing_key(&public.verifying_key().serialize().unwrap().try_into().unwrap(), &[42; 32]).unwrap();
+        let material = crate::signer::local::encode_share(&key.serialize().unwrap(), &public.serialize().unwrap(), &[42; 32]);
+        store.write(&se, FileKind::Share, 0, &material).unwrap();
+        let reopen = |epoch| {
+            let (se, nonces) = open_payment_nonces(&st.config, &data, "pass", &vault, epoch).unwrap();
+            LocalSigner::from_restored(1, 2, 2, [2; 32], "device".into(), Network::Regtest,
+                se, &key.serialize().unwrap(), public.serialize().unwrap(), fvk.clone(), epoch,
+                nonces, Box::new(|_| true), None).unwrap()
+                .with_nonce_witness(Box::new(DurableWitness(witnesses.clone()))).unwrap()
+        };
+        let mut signer = reopen(0);
+        let session = signer.connect("test", Network::Regtest, b"nonce locality").unwrap().session;
+        let cand = CandidateRef { vault_id: [2; 32], payment_id: [7; 32], attempt_id: [9; 32] };
+        let commitment = signer.sign_commit(&session, &cand).unwrap();
+        let nonce_path = std::fs::read_dir(sdir.join("nonces")).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(nonce_path.extension().unwrap(), "nonce");
+        let snapshot = std::fs::read(&nonce_path).unwrap();
+        let (peer_nonces, peer_commitment) = frost::round1::commit(peer.signing_share(), &mut OsRng);
+        let (pczt, package, seed) = candidate_and_package(&fvk, &key, &public, *peer.identifier(), peer_commitment, commitment, true);
+        signer = signer.with_nonce_witness(Box::new(UnavailableWitness)).unwrap();
+        let error = signer.sign_approve(&session, &cand, &pczt, &package, &seed).unwrap_err();
+        assert!(error.to_string().contains("external witness unavailable"), "{error}");
+        assert!(!nonce_path.with_extension("burn").exists());
+        signer = signer.with_nonce_witness(Box::new(DurableWitness(witnesses.clone()))).unwrap();
+        let first = signer.sign_approve(&session, &cand, &pczt, &package, &seed).unwrap();
+        let second = frost_rerandomized::sign_with_randomizer_seed(&package, &peer_nonces, &peer, &seed).unwrap();
+        let params = frost_rerandomized::RandomizedParams::regenerate_from_seed_and_commitments(
+            public.verifying_key(), &seed, package.signing_commitments()).unwrap();
+        let signature = frost_rerandomized::aggregate(&package,
+            &BTreeMap::from([(*key.identifier(), first), (*peer.identifier(), second)]), &public, &params).unwrap();
+        params.randomized_verifying_key().verify(package.message(), &signature).unwrap();
+        assert_eq!(signer.sign_approve(&session, &cand, &pczt, &package, &seed).unwrap(), first);
+        let (other_pczt, other_package, other_seed) = candidate_and_package(&fvk, &key, &public,
+            *peer.identifier(), peer_commitment, commitment, true);
+        assert_ne!(package.message(), other_package.message());
+        let error = signer.sign_approve(&session, &cand, &other_pczt, &other_package, &other_seed).unwrap_err();
+        assert!(error.to_string().contains("nonce reuse"), "{error}");
+        drop(signer);
+
+        // Restoring every local nonce byte cannot restore an external witness claim.
+        std::fs::remove_file(nonce_path.with_extension("burn")).unwrap();
+        std::fs::write(&nonce_path, &snapshot).unwrap();
+        let mut signer = reopen(0);
+        let session = signer.connect("test", Network::Regtest, b"restored snapshot").unwrap().session;
+        assert_eq!(signer.sign_commit(&session, &cand).unwrap(), commitment);
+        let error = signer.sign_approve(&session, &cand, &other_pczt, &other_package, &other_seed).unwrap_err();
+        assert!(error.to_string().contains("nonce already claimed"), "{error}");
+        assert!(!nonce_path.with_extension("burn").exists());
+        drop(signer);
+
+        store.write(&se, FileKind::Share, 1, &material).unwrap();
+        assert!(open_payment_nonces(&st.config, &data, "pass", &vault, 0).is_err());
+        let mut signer = reopen(1);
+        let session = signer.connect("test", Network::Regtest, b"new epoch").unwrap().session;
+        let error = signer.sign_commit(&session, &cand).unwrap_err();
+        assert!(error.to_string().contains("pre-restore epoch"), "{error}");
+        let error = signer.sign_approve(&session, &cand, &pczt, &package, &seed).unwrap_err();
+        assert!(error.to_string().contains("pre-restore epoch"), "{error}");
+        assert_eq!(std::fs::read(&nonce_path).unwrap(), snapshot);
+        std::fs::remove_dir_all(data).unwrap();
+        std::fs::remove_dir_all(witnesses).unwrap();
+    }
+
+    #[test]
     fn custody_metadata_does_not_contain_spend_material() {
         let (data, _, p) = hosted_payment_fixture();
         let raw = member_dir(&data, &p.vault).unwrap().read_sealed("vault.sealed", "pass").unwrap();
@@ -1598,6 +1736,10 @@ mod tests {
         let (data, _, p) = hosted_payment_fixture();
         let st = test_state();
         let original = load_vault(&data, "pass", &p.vault, &st.config).unwrap();
+        let (se, nonces) = open_payment_nonces(&st.config, &data, "pass", &p.vault, original.share_epoch).unwrap();
+        nonces.commit("before-recovery", &se, original.key.signing_share()).unwrap();
+        let nonce_path = super::super::ceremony::signer_dir(&data, &p.vault).unwrap().join("nonces/before-recovery.nonce");
+        let nonce_snapshot = std::fs::read(&nonce_path).unwrap();
         let roster = serde_json::to_vec(&json!({
             "vault": p.vault, "threshold": 2, "setup_version": 2,
             "members": original.roster.values().map(|member| json!({
@@ -1625,6 +1767,14 @@ mod tests {
         assert_eq!(restored.key.serialize().unwrap(), *material.key_package);
         assert_eq!(restored.fvk.to_bytes(), original.fvk.to_bytes());
         assert_eq!(restored.share_epoch, 1);
+        let (se, nonces) = open_payment_nonces(&st.config, &data, "pass", &p.vault, restored.share_epoch).unwrap();
+        assert_eq!(nonces.commit("before-recovery", &se, restored.key.signing_share()).unwrap_err(),
+            crate::signer::nonce::NonceError::StaleEpoch);
+        assert_eq!(std::fs::read(&nonce_path).unwrap(), nonce_snapshot, "profile recovery rewrote device nonce state");
+        std::fs::remove_file(member_dir(&data, &p.vault).unwrap().path().join("vault.sealed")).unwrap();
+        super::super::ceremony::restore_vault_from_backup(&data, &p.vault, &words, "pass", &st.config).unwrap();
+        assert_eq!(load_vault(&data, "pass", &p.vault, &st.config).unwrap().share_epoch, 2,
+            "restoring the same backup rolled back the device epoch");
         std::fs::remove_dir_all(data).unwrap();
     }
 

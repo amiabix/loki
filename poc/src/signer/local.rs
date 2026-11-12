@@ -1696,7 +1696,7 @@ pub(crate) mod tests {
     }
 
     // Independent durable witness state deliberately excluded from the profile snapshot.
-    struct DurableWitness(PathBuf);
+    pub(crate) struct DurableWitness(pub(crate) PathBuf);
     impl crate::signing_session::NonceWitness for DurableWitness {
         fn pins(&self) -> crate::signing_session::WitnessPins {
             [([1; 32], [2; 32], [3; 32]), ([4; 32], [5; 32], [6; 32])]
@@ -1710,7 +1710,7 @@ pub(crate) mod tests {
         }
     }
 
-    struct UnavailableWitness;
+    pub(crate) struct UnavailableWitness;
     impl crate::signing_session::NonceWitness for UnavailableWitness {
         fn pins(&self) -> crate::signing_session::WitnessPins {
             DurableWitness(PathBuf::new()).pins()

@@ -96,7 +96,21 @@ impl NonceStore {
     /// (fresh) nonce dir at that same epoch, so nonces stamped with any lower epoch are
     /// refused by [`NonceStore::sign_and_burn`].
     pub fn open_at_epoch(dir: &Path, epoch: u64) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        #[cfg(not(unix))]
         fs::create_dir_all(dir)?;
+        if !fs::symlink_metadata(dir)?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "nonce directory must not be a symlink"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
         Ok(Self {
             dir: dir.to_path_buf(),
             epoch,
@@ -335,6 +349,33 @@ mod tests {
         commitments.insert(*se_share.identifier(), *committed);
         commitments.insert(frost::Identifier::try_from(2u16).unwrap(), *peer);
         frost::SigningPackage::new(commitments, &msg)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonce_directory_is_owner_only_even_when_reopened() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempdir("permissions");
+        let dir = root.join("nonces");
+        NonceStore::open(&dir).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        NonceStore::open(&dir).unwrap();
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonce_directory_cannot_redirect_to_host_storage() {
+        let root = tempdir("symlink");
+        let host = root.join("host");
+        fs::create_dir_all(&host).unwrap();
+        let dir = root.join("nonces");
+        std::os::unix::fs::symlink(&host, &dir).unwrap();
+        assert!(NonceStore::open(&dir).is_err());
+        assert_eq!(fs::read_dir(&host).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

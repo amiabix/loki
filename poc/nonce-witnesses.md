@@ -25,6 +25,26 @@ share can still be resent. Pre-upgrade nonces lack the witness binding and are
 refused; start a fresh attempt. Do not reset a witness ledger while old nonce
 snapshots may exist.
 
+## Device-owned nonce storage
+
+Hosted payments keep nonces in `<data>/vaults/<vault>/signer/nonces`, beside the
+device's share and secure element, using that share's element and current epoch.
+The nonce directory is mode 0700 (files 0600); symlinked nonce directories are
+refused. In the co-located demo, `<data>` belongs to that member's signer process.
+These permissions do not isolate processes running as the same OS user. Software
+SE storage retains its existing reduced guarantee: the KEK is passphrase-sealed.
+
+Recovery artifacts contain share material, never nonce or burn files. Exclude
+`signer/nonces` from coordinator profile archives; do not restore it with profile
+state. External witnesses remain mandatory even for device-local nonces, including
+when an entire device filesystem snapshot is restored.
+
+The old `<data>/vaults/<vault>/signer-nonces` directory is no longer read or written.
+Before upgrading, stop or abandon in-flight signing attempts. Start fresh attempts
+after upgrading, then remove the retired directory, including its separate KEK,
+nonce and burn files. Do not copy its files into `signer/nonces` or replace the
+share's KEK. Keep the existing witness configuration and ledgers intact.
+
 ## Local Enclave demo
 
 Nonce witnesses use the Loki relay (`communication/relay`), whose `/v1/mailboxes`
