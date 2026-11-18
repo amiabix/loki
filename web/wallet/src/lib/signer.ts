@@ -145,6 +145,11 @@ function browserSigner(origin: string): SignerModule {
       // and the roster code on the signer page; the relay is the signer origin's own config.
       if (path === "join") return call<T>("join", body);
       if (path === "payment-review" || path === "payment-approve") return call<T>(path, body);
+      // Recovery words are shown, typed and checked on the signer page; only the opaque
+      // backup ciphertext ({backup} from recovery-export) and public results come back.
+      if (path === "recovery-setup" || path === "recovery-export") return call<T>(path, body);
+      if (path === "restore") { const r = await call<T>(path, body); try { localStorage.setItem(SEALED, "1"); } catch {} return r; }
+      if (path === "remove") { const r = await call<T>(path, body); try { localStorage.removeItem(SEALED); } catch {} return r; }
       throw new SignerPending(path);
     },
     approvePayment: ({ vault, attempt }) => call("payment-approve", { vaultHex: vault, attemptHex: attempt }),
