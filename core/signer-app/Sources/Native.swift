@@ -305,7 +305,7 @@ private struct PaymentReview: Decodable {
         let r = SignerReview.self
         let full = r.label(recipient, size: 13, weight: .semibold, mono: true, selectable: true)
         let destination = r.card("Destination", [r.label("Shielded recipient", weight: .semibold), full] +
-            (memo.isEmpty ? [] : [r.label("Memo · sender’s text", size: 12, tone: r.muted), r.quote(memo)]))
+            (memo.isEmpty ? [] : [r.label("Memo · sender’s text", size: 12, tone: r.muted, mono: true), r.quote(memo)]))
         let breakdown = r.card("Transaction breakdown", [
             r.row("Network fee", zec(fee_zat)),
             r.label("✓  Fee checked on this Mac", size: 11, weight: .semibold, tone: r.mint),
@@ -315,7 +315,7 @@ private struct PaymentReview: Decodable {
         let amountValue = zec(amount_zat)
         let amountText = r.label(amountValue, size: 31, weight: .semibold, tone: r.gold, mono: true, wrap: false)
         let styled = NSMutableAttributedString(string: amountValue, attributes: [.font: amountText.font!, .foregroundColor: r.gold])
-        styled.addAttributes([.font: NSFont.monospacedSystemFont(ofSize: 16, weight: .medium), .foregroundColor: r.muted],
+        styled.addAttributes([.font: SignerReview.font(16, .medium, mono: true), .foregroundColor: r.muted],
                              range: NSRange(location: styled.length - 3, length: 3))
         amountText.attributedStringValue = styled
         let amount = r.column([r.caption("Amount to recipient"), amountText], spacing: 4)
@@ -384,7 +384,7 @@ private func nativeApprove(_ summary: UnsafePointer<CChar>?, _ context: UnsafeRa
             memoText.isVerticallyResizable = true
             memoText.autoresizingMask = [.width]
             memoText.textContainer?.widthTracksTextView = true
-            memoText.font = .systemFont(ofSize: NSFont.systemFontSize)
+            memoText.font = SignerReview.font(NSFont.systemFontSize)
             box.documentView = memoText
             box.widthAnchor.constraint(equalToConstant: width).isActive = true
             box.heightAnchor.constraint(equalToConstant: 84).isActive = true
@@ -542,13 +542,13 @@ private func nativeConfirmRoster(_ summary: UnsafePointer<CChar>?) -> Int32 {
             r.label("Choose Codes match only if everyone reads back the same code.", tone: r.muted),
         ], emphasized: true)
         let policyNumber = r.column([r.label("\(threshold) of \(members)", size: 26, weight: .semibold, mono: true),
-                                     r.label("Approvals needed", size: 12, tone: r.muted)], spacing: 4)
+                                     r.label("Approvals needed", size: 12, tone: r.muted, mono: true)], spacing: 4)
         let slotNumber = r.column([r.label(String(format: "%02d", member), size: 26, weight: .semibold, mono: true),
-                                   r.label("Your member number", size: 12, tone: r.muted)], spacing: 4)
+                                   r.label("Your member number", size: 12, tone: r.muted, mono: true)], spacing: 4)
         let facts = NSStackView(views: [policyNumber, slotNumber])
         facts.distribution = .fillEqually
         let policy = r.card("Vault rules", [facts,
-            r.label("Vault name · set by creator", size: 12, tone: r.muted), r.quote(name)])
+            r.label("Vault name · set by creator", size: 12, tone: r.muted, mono: true), r.quote(name)])
         let mismatch = r.card("If one group differs", [r.label("Stop the setup", weight: .semibold),
             r.label("A different code may mean someone was swapped into this vault. Choose Codes differ and check the member list together.", tone: r.muted),
             r.row("Network", "Testnet")])
@@ -571,12 +571,12 @@ private func nativeConfirmRoster(_ summary: UnsafePointer<CChar>?) -> Int32 {
             Unanswered requests are refused after \(Int(rosterTimeout / 60)) minutes.
             """
         let codeLabel = NSTextField(labelWithString: "Roster code")
-        codeLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        codeLabel.font = SignerReview.font(NSFont.smallSystemFontSize, mono: true)
         let codeField = NSTextField(labelWithString: code)
-        codeField.font = .monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
+        codeField.font = SignerReview.font(20, .semibold, mono: true)
         codeField.isSelectable = true
         let nameLabel = NSTextField(labelWithString: "Vault name (set by creator):")
-        nameLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        nameLabel.font = SignerReview.font(NSFont.smallSystemFontSize, mono: true)
         let nameField = untrustedLine(name)
         let stack = NSStackView(views: [codeLabel, codeField, nameLabel, nameField])
         stack.orientation = .vertical
@@ -618,7 +618,7 @@ func showConnectDialog(origin: String, code: String, cancelled: @escaping () -> 
         Unanswered requests are refused in under two minutes.
         """
     let comparison = NSTextField(labelWithString: code)
-    comparison.font = .monospacedDigitSystemFont(ofSize: 24, weight: .semibold)
+    comparison.font = SignerReview.font(24, .semibold, mono: true)
     comparison.frame = NSRect(x: 0, y: 0, width: 230, height: 30)
     alert.accessoryView = comparison
     alert.addButton(withTitle: "Refuse")
@@ -1451,7 +1451,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         alert.messageText = title
         alert.informativeText = "Coordinator: \(coordinator)\nCurrent: \(saved.map(shortFingerprint) ?? none)\nNew: \(shortFingerprint(offered))\n\n\(warning)"
         let full = NSTextField(wrappingLabelWithString: "Current: \(saved ?? none)\nNew: \(offered)")
-        full.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+        full.font = SignerReview.font(10, mono: true)
         full.isSelectable = true
         full.frame = NSRect(x: 0, y: 0, width: 420, height: 56)
         alert.accessoryView = full

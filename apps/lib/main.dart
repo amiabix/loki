@@ -785,7 +785,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       child: SegmentedButton<ThemeMode>(
         showSelectedIcon: false,
         style: SegmentedButton.styleFrom(
-          textStyle: lokiSans(10),
+          textStyle: lokiMono(10),
           visualDensity: VisualDensity.compact,
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         ),
@@ -877,7 +877,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                     title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: lokiSans(12, weight: selected ? 600 : 500),
+                    style: lokiMono(12, weight: selected ? 600 : 500),
                   ),
                 ),
                 if (count > 0)
@@ -1462,7 +1462,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                 children: [
                   Text(
                     balance == null ? '—' : amountTaz(balance),
-                    style: lokiMono(40, bold: true, spacing: -2.7),
+                    style: lokiMono(40, weight: 600, spacing: -2.7),
                   ),
                   const SizedBox(width: 9),
                   Text('TAZ', style: lokiMono(16, color: c.muted)),
@@ -1619,7 +1619,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
           ),
           Text(
             '${amountTaz(p['amount_zat'])} TAZ',
-            style: lokiMono(13, bold: true, color: c.gold),
+            style: lokiMono(13, weight: 600, color: c.gold),
           ),
           const SizedBox(width: 15),
           ActionChipButton(

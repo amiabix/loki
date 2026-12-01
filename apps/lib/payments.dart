@@ -272,7 +272,7 @@ class _AmountHeading extends StatelessWidget {
             text: value,
             style: lokiMono(
               size,
-              bold: true,
+              weight: 600,
               color: pending ? context.colors.gold : context.colors.ink,
               spacing: -0.7,
             ),
@@ -589,7 +589,7 @@ class _SendPageState extends State<SendPage> {
       children: [
         Text(
           label,
-          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+          style: lokiMono(12, weight: 500),
         ),
         Semantics(
           label: label,
@@ -1416,7 +1416,7 @@ class _HistoryPageState extends State<HistoryPage> {
                         textAlign: TextAlign.right,
                         style: lokiMono(
                           12,
-                          bold: true,
+                          weight: 600,
                           color: confirmed ? colors.ink : colors.gold,
                         ),
                       ),
