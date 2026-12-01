@@ -85,6 +85,8 @@ void main() {
         () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
       );
       await start(tester, api);
+      expect(find.text('Abix'), findsOneWidget);
+      expect(find.text('This Mac'), findsOneWidget);
       await tap(tester, find.text('History').first);
       await tap(tester, find.text('Awaiting confirmation'));
       expect(find.text('TRANSACTIONS'), findsOneWidget);
