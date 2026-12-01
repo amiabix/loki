@@ -115,7 +115,8 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       scanError,
       nativeStatus,
       coordinator,
-      connectCode;
+      connectCode,
+      profileName;
   DateTime nextScan = DateTime.fromMillisecondsSinceEpoch(0);
   final verifyUntil = <String, DateTime>{};
   bool scanning = false, enteringLink = false;
@@ -199,7 +200,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     recovery = {};
     balance = null;
     vaultId = selection = dataError = scanError = coordinator = connectCode =
-        null;
+        profileName = null;
     joinInvite = joinPrefill = null;
     pairingLink = '';
     enteringLink = false;
@@ -259,6 +260,10 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
         loadError = null;
         coordinator = status['paired_coordinator'] as String?;
         connectCode = status['connect_code'] as String?;
+        profileName = switch (status['profile']) {
+          {'name': final String name} when name.trim().isNotEmpty => name,
+          _ => null,
+        };
         vaults = list;
         vaultId ??=
             (list.where((v) => v['active'] == true).firstOrNull ??
@@ -1047,12 +1052,9 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  setup
-                                      ? 'Loki'
-                                      : profile['slot'] == null
-                                      ? 'Member'
-                                      : 'Coordinator member #${profile['slot']}',
+                                  setup ? 'Loki' : profileName ?? 'Loki',
                                   style: lokiSans(12, weight: 600),
+                                  overflow: TextOverflow.ellipsis,
                                 ),
                                 Text(
                                   'This Mac',

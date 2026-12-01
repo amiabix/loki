@@ -90,7 +90,7 @@ pub(crate) fn run_native(
         let answer = roster_confirmation(summary);
         if *roster_stop.borrow() { super::RosterAnswer::NoAnswer } else { answer }
     });
-    super::run_local_with(config, Some(pass), Some(notice.clone()), Some(approval), Some(roster_confirmation),
+    super::run_local_with(config, Some(pass), Some(notice.clone()), Some(approval), Some(roster_confirmation), None,
         fetched, false, Some(stop), connect, |state| NativeScope::install(state, Some(notice)))
 }
 
