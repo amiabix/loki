@@ -1381,9 +1381,10 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
     private func endpointRows(_ config: [String: Any]) -> [NSView] {
         let r = SignerReview.self
         let field = { (key: String) in config[key] as? String ?? "None" }
-        let rows = [r.row("Signing server", field("frostd_url")), r.row("Blockchain server", field("lightwalletd_url"))]
+        let rows = [r.row("Relay", field("frostd_url"), note: "Carries messages between members"),
+                    r.row("Zcash network", field("lightwalletd_url"), note: "Balance, history and sending")]
         return rows + (config["nonce_witnesses"] as? [String] ?? []).enumerated().map {
-            r.row("Signing safety server \($0.offset + 1)", $0.element)
+            r.row("Witness \($0.offset + 1)", $0.element, note: "Stops a signature being reused")
         }
     }
 
@@ -1416,13 +1417,13 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
     private func confirmWitnessChange(saved: String?, offered: String, coordinator: String, unsolicited: Bool = false,
                                       then: @escaping (Bool) -> Void) {
         let none = "None saved on this Mac"
-        let title = "Your coordinator changed its signing safety servers"
-        let warning = "Only trust the new safety servers if the person who runs your coordinator told you they changed. If you weren’t expecting this, your coordinator may be compromised: keep the current safety servers and contact the person who runs it."
+        let title = "Your coordinator changed its witnesses"
+        let warning = "Only trust the new witnesses if the person who runs your coordinator told you they changed. If you weren’t expecting this, your coordinator may be compromised: keep the current witnesses and contact the person who runs it."
         let decided: (Bool) -> Void = { trust in
             guard trust else { loki_member_app_keep_witnesses(); then(false); return }
             let context = LAContext()
             context.evaluatePolicy(.deviceOwnerAuthentication,
-                                   localizedReason: "Trust the new signing safety servers for \(coordinator)") { success, _ in
+                                   localizedReason: "Trust the new witnesses for \(coordinator)") { success, _ in
                 DispatchQueue.main.async {
                     if !success { loki_member_app_keep_witnesses() }
                     then(success)
@@ -1437,12 +1438,12 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
                                  r.label(value, size: 11, tone: r.muted, mono: true, selectable: true)], spacing: 4)
             }
             presentPrompt(SignerReview(section: "Coordinator settings", title: title,
-                intro: "Loki keeps signing with the current safety servers unless you trust the new ones with Touch ID or your Mac password.", content: [
-                    r.origin("Coordinator", coordinator, "It now lists different signing safety servers."),
-                    r.card("Safety server fingerprints", [pair("Current", saved), pair("New", offered)]),
+                intro: "Loki keeps signing with the current witnesses unless you trust the new ones with Touch ID or your Mac password.", content: [
+                    r.origin("Coordinator", coordinator, "It now lists different witnesses."),
+                    r.card("Witness fingerprints", [pair("Current", saved), pair("New", offered)]),
                     r.info("Check with whoever runs the coordinator first", warning, warning: true),
-                ], hint: "Keeping the current safety servers changes nothing.",
-                actions: ["Keep current safety servers", "Trust new safety servers"], primary: 0),
+                ], hint: "Keeping the current witnesses changes nothing.",
+                actions: ["Keep current witnesses", "Trust new witnesses"], primary: 0),
                 escape: .alertFirstButtonReturn) { decided($0 == .alertSecondButtonReturn) }
             return
         }
@@ -1455,8 +1456,8 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         full.isSelectable = true
         full.frame = NSRect(x: 0, y: 0, width: 420, height: 56)
         alert.accessoryView = full
-        alert.addButton(withTitle: "Keep current safety servers")
-        alert.addButton(withTitle: "Trust new safety servers")
+        alert.addButton(withTitle: "Keep current witnesses")
+        alert.addButton(withTitle: "Trust new witnesses")
         var attention: Int?
         if unsolicited && !NSApp.isActive { attention = NSApp.requestUserAttention(.informationalRequest) }
         let answer = runDecisionAlert(alert, escape: .alertFirstButtonReturn, activate: !unsolicited)
@@ -1498,7 +1499,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         confirmWitnessChange(saved: change.saved, offered: change.offered, coordinator: coordinator, unsolicited: true) { trusted in
             guard trusted else { finish(nil); return }
             guard self.ready, self.running, !self.stopping, !self.startingOver, !self.lockingForAbsence else {
-                finish("Loki was locked, so it kept the current signing safety servers.")
+                finish("Loki was locked, so it kept the current witnesses.")
                 return
             }
             let launch: [String: Any] = ["args": self.args, "offered_fingerprint": change.offered]
@@ -1508,12 +1509,12 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
                 DispatchQueue.main.async {
                     defer { self.walletWork.leave() }
                     if reply["trusted"] as? Bool == true, reply["unsynced"] as? Bool == true {
-                        finish("Loki replaced the saved signing safety servers, but couldn’t confirm the save finished. The next unlock will most likely use the new ones. If Loki asks about them again, review them again.")
+                        finish("Loki replaced the saved witnesses, but couldn’t confirm the save finished. The next unlock will most likely use the new ones. If Loki asks about them again, review them again.")
                     } else if reply["trusted"] as? Bool == true {
-                        finish("Loki saved the new signing safety servers. Signing uses them after you lock and unlock Loki again.")
+                        finish("Loki saved the new witnesses. Signing uses them after you lock and unlock Loki again.")
                     } else {
                         let reason = reply["error"] as? String ?? "Loki couldn’t save them."
-                        finish("Loki kept the current signing safety servers: \(reason)")
+                        finish("Loki kept the current witnesses: \(reason)")
                     }
                 }
             }
@@ -1523,7 +1524,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
     private func reportWitnessChange(_ message: String) {
         if embedded { walletNotice = message; return }
         let alert = NSAlert()
-        alert.messageText = "Signing safety servers"
+        alert.messageText = "Witnesses"
         alert.informativeText = message
         alert.addButton(withTitle: "OK")
         prompting = true
@@ -1584,14 +1585,14 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             let passphrase = r.surface(r.column(r.field("Passphrase for this Mac", password)), padding: 17, tone: r.panel, radius: 14)
             let content = pairing
                 ? [r.origin("Coordinator", coordinator, "Coordinator member #\(slot) · Testnet"),
-                   r.split(r.card("Server details", endpointRows(config)), r.card("Local profile",
+                   r.split(r.card("Services from your coordinator", endpointRows(config)), r.card("Local profile",
                       [r.label("Protect Loki on this Mac", weight: .semibold)] + local + [r.label("Your passphrase stays on this Mac. These settings are saved only after you unlock, unless you changed them for this launch only.", tone: r.muted)]))]
                 : [touchIDOnlyKey
                       ? r.split(passphrase, r.card("Touch ID", [r.label("Keep your recovery backup", weight: .semibold),
                           r.label("Adding or removing a Touch ID fingerprint can make these keys stop working. Keep your recovery words and backup file so you can recover them.", tone: r.muted)]))
                       : passphrase,
                    r.label("Coordinator \(coordinator) · coordinator member #\(slot) · Testnet", size: 11, tone: r.muted, selectable: true),
-                   r.disclosure("Server details", endpointRows(config))]
+                   r.disclosure("Services from your coordinator", endpointRows(config))]
             presentPrompt(SignerReview(section: pairing ? "Set up Loki · 04 / 04" : "This Mac",
                 title: pairing ? "Review the coordinator’s settings" : "Welcome back",
                 intro: pairing ? "Check the servers your coordinator chose before you connect this Mac."
@@ -1741,7 +1742,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             presentPrompt(SignerReview(section: "Recovery · new profile", title: "Review the coordinator’s settings",
                 intro: "Check the network and servers before you choose your backup file.", content: [
                     r.origin("Original coordinator", config["coordinator"] as? String ?? "", "Testnet · Your member number comes from your backup and the coordinator’s member list."),
-                    r.card("Server details", endpointRows(config)),
+                    r.card("Services from your coordinator", endpointRows(config)),
                 ] + launchOverrideNotice(config), hint: "Continue opens the macOS file picker.", actions: ["Continue", "Cancel"], primary: 0), completion: next)
             return
         }
