@@ -402,11 +402,11 @@ writes the profile only through the resolved path, so moving a symlink can't red
 
 - **After each unlock** LokiSigner asks the paired coordinator once, in the background, for its
   current `/api/signer-config`. A failed request is only logged; signing continues.
-- **A different pair** opens "Your coordinator changed its signing safety servers" with the saved and
-  new fingerprints (short form, full value selectable). **Keep current safety servers** is the
+- **A different pair** opens "Your coordinator changed its witnesses" with the saved and
+  new fingerprints (short form, full value selectable). **Keep current witnesses** is the
   default and the Escape action and changes nothing; the screen may appear again after a later
   unlock. Like a payment request, it never activates the app and waits for the member to focus it.
-- **Trust new safety servers** needs Touch ID. LokiSigner then fetches the configuration again and
+- **Trust new witnesses** needs Touch ID. LokiSigner then fetches the configuration again and
   saves the new pair only if the coordinator still serves exactly that pair and the saved
   configuration is still the one this unlock runs with. Only the pair and its fingerprint change. The running signer
   keeps the saved pair until the member locks and unlocks again. Nothing switches silently.

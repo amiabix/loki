@@ -107,15 +107,17 @@ struct SignerReview {
         return stack
     }
 
-    static func row(_ name: String, _ value: String, wide: Bool = false) -> NSView {
-        let title = label(name, size: 12, tone: muted, mono: true, wrap: false)
+    static func row(_ name: String, _ value: String, wide: Bool = false, note: String? = nil) -> NSView {
+        let named = label(name, size: 12, tone: muted, mono: true, wrap: false)
+        // An optional plain-language line under the name says what the value is for.
+        let title: NSView = note.map { column([named, label($0, size: 11, tone: muted, wrap: false)], spacing: 2) } ?? named
         let detail = label(value, size: 12, weight: .medium, mono: true, selectable: true)
         if wide { return column([title, detail], spacing: 4) }
         title.setContentCompressionResistancePriority(.required, for: .horizontal)
         detail.setContentHuggingPriority(.defaultLow, for: .horizontal)
         detail.alignment = .right
         let stack = NSStackView(views: [title, detail])
-        stack.alignment = .firstBaseline
+        stack.alignment = note == nil ? .firstBaseline : .top
         stack.spacing = 10
         detail.trailingAnchor.constraint(equalTo: stack.trailingAnchor).isActive = true
         return stack
