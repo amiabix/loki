@@ -419,7 +419,8 @@ pub struct AppState {
     pub(super) relays: std::sync::Mutex<BTreeMap<[u8; 32], super::payment::CachedRelay>>,
     pub(super) control_receivers: std::sync::Mutex<BTreeMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
     pub(super) control_status: std::sync::Mutex<BTreeMap<String, super::payment::ControlStatus>>,
-    pub(super) witness_enrollment: std::sync::Mutex<BTreeMap<String, Result<(), &'static str>>>,
+    /// By vault: the witness pair and roster that were accepted, or why they weren't.
+    pub(super) witness_enrollment: std::sync::Mutex<BTreeMap<String, Result<[u8; 64], &'static str>>>,
     pub(super) control_sessions: std::sync::Mutex<BTreeMap<(String, uuid::Uuid), Option<u16>>>,
     pub(super) control_stash: std::sync::Mutex<Vec<super::payment::Stashed>>,
     pub active_dkgs: std::sync::Mutex<BTreeSet<String>>,

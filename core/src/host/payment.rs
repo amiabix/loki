@@ -2620,25 +2620,37 @@ fn witness_roster(vault: &str, v: &Vault<impl Sized>) -> Result<VaultRoster, Str
     })
 }
 
-const ENROLLED_FILE: &str = "witness-enrolled.sealed";
+/// The record that a witness pair accepted this roster. Each pair keeps its own, so moving to a new
+/// pair and back still knows the first one accepted.
+fn enrolled_file(name: &[u8; 64]) -> String {
+    format!("witness-enrolled-{}.sealed", blake3::hash(name).to_hex())
+}
 
 /// Enrolls the vault's signers at both witnesses unless that already succeeded for this pair. It
-/// never repeats a success: a witness that has lost its record must refuse claims, not start over.
+/// does not repeat a recorded success: a witness that has lost its record must refuse claims, not
+/// start over. The record's name says all it needs to, so one that can't be opened still counts.
 fn require_enrolled(st: &AppState, data: &Path, pass: &str, vault: &str, v: &Vault<impl Sized>) -> Result<(), String> {
     let roster = witness_roster(vault, v)?;
     let witness = super::nonce_witness::RelayWitness::for_member(st, &format!("vault {}", &vault[..8.min(vault.len())]))?;
     let name = witness.enrolled_as(&roster);
     let dir = member_dir(data, vault)?;
-    let saved = dir.exists(ENROLLED_FILE)
-        && dir.read_sealed(ENROLLED_FILE, pass).is_ok_and(|raw| raw == name);
-    let result = if saved { Ok(()) } else {
-        witness.enroll(&roster, &v.identity).map_err(|failure| failure.message())
+    let file = enrolled_file(&name);
+    let known = dir.exists(&file)
+        || st.witness_enrollment.lock().is_ok_and(|all| all.get(vault) == Some(&Ok(name)));
+    let result = if known { Ok(name) } else {
+        witness.enroll(&roster, &v.identity).map(|()| name).map_err(|failure| failure.message())
     };
-    if result.is_ok() && !saved {
-        dir.write_sealed(ENROLLED_FILE, &name, pass).map_err(|e| e.to_string())?;
-    }
     if let Ok(mut all) = st.witness_enrollment.lock() { all.insert(vault.to_owned(), result); }
-    result.map_err(str::to_owned)
+    if result.is_ok() && !known {
+        // Both witnesses accepted, so the vault can pay whether or not this device can record it.
+        match dir.write_sealed(&file, &name, pass) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => eprintln!(
+                "vault {}: both witnesses enrolled this vault, but LokiSigner couldn't save that ({}); it will ask them again after a restart",
+                &vault[..8.min(vault.len())], e.kind()),
+            _ => {}
+        }
+    }
+    result.map(|_| ()).map_err(str::to_owned)
 }
 
 fn enrollment_error(st: &AppState, vault: &str) -> Option<&'static str> {
@@ -2650,7 +2662,7 @@ const ENROLL_EVERY_MAX: Duration = Duration::from_secs(300);
 
 /// Retries enrollment in the background until both witnesses accept it.
 pub(super) fn watch_enrollment(st: &Shared, data: &Path, pass: &str, vault: &str) -> Result<(), String> {
-    if st.witness_enrollment.lock().map_err(|e| e.to_string())?.get(vault) == Some(&Ok(())) {
+    if st.witness_enrollment.lock().map_err(|e| e.to_string())?.get(vault).is_some_and(Result::is_ok) {
         return Ok(());
     }
     let key = format!("enroll/{vault}");
