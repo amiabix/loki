@@ -666,7 +666,7 @@ private func nativeNotice(_ kind: UnsafePointer<CChar>?, _ message: UnsafePointe
                 let r = SignerReview.self
                 signer.presentPrompt(SignerReview(section: "Connect", title: "Approve once more",
                     intro: text, content: [r.info("Why Touch ID asks again", "Your first approval was for a hold that ran out. The new hold needs its own approval. You don’t need to enter your passphrase again.")],
-                    hint: "Cancel stops connecting. You can connect again later with your Loki server address.",
+                    hint: "Cancel stops connecting. You can connect again later with your coordinator address.",
                     actions: ["Continue", "Cancel"], primary: 0), escape: .alertSecondButtonReturn) { answer in
                     renew = answer == .alertFirstButtonReturn
                     done.signal()
@@ -695,7 +695,7 @@ private func nativeNotice(_ kind: UnsafePointer<CChar>?, _ message: UnsafePointe
                 let numbered = words.enumerated().map { String(format: "%02d", $0.offset + 1) + " " + $0.element }
                 let review = SignerReview(section: "Recovery", title: "Save your recovery words",
                     intro: "Write all 24 words down privately, in their numbered order.", content: [
-                        r.card("Your recovery words · shown once", [r.tiles(numbered, secret: true)]),
+                        r.card("Your recovery words · shown once", [r.tiles(numbered, secret: true), RecoveryWordsCopyButton(numbered.joined(separator: "\n"))]),
                         r.info("You need two things to restore", "Keep your written words and the encrypted backup file for each vault. Never share either in chat."),
                     ], hint: "This step finishes only when you confirm you saved the words.", actions: ["I saved these words"], primary: 0)
                 signer.presentPrompt(review, escape: nil) { answer in
@@ -787,7 +787,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
     private var attemptedPairingClaims: Set<String> = []
     private var addressLinks: Set<String> = []
     private var resumeRenewal = false
-    private static let renewalTouchID = "Your Loki server holds a spot for this Mac for two minutes. If the hold runs out while you’re still reviewing, Loki asks for the same spot again by itself, and Touch ID asks only once. If it runs out after you approve with Touch ID, Loki asks you before asking for the spot again, and Touch ID then asks once more."
+    private static let renewalTouchID = "Your coordinator holds a spot for this Mac for two minutes. If the hold runs out while you’re still reviewing, Loki asks for the same spot again by itself, and Touch ID asks only once. If it runs out after you approve with Touch ID, Loki asks you before asking for the spot again, and Touch ID then asks once more."
     private var startingOver = false
     private var recoveringKey = false
     private var discardingPending = false
@@ -1100,8 +1100,8 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         guard canSetUp() else { return }
         let r = SignerReview.self
         presentPrompt(SignerReview(section: "Connect", title: "Remove this unfinished setup?",
-            intro: "Your Loki server never finished adding this Mac, so this profile has no recovery words or vaults yet.",
-            content: [r.info("Nothing is deleted", "Loki renames the local data folder and goes back to the start. Then connect again with your Loki server address.")],
+            intro: "Your coordinator never finished adding this Mac, so this profile has no recovery words or vaults yet.",
+            content: [r.info("Nothing is deleted", "Loki renames the local data folder and goes back to the start. Then connect again with your coordinator address.")],
             hint: "Cancel keeps this profile.", actions: ["Cancel", "Remove and connect again"], primary: 1, destructive: true)) { answer in
             guard answer == .alertSecondButtonReturn else { self.finishWalletOperation(.cancelled); return }
             self.discardingPending = true
@@ -1342,13 +1342,13 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             if let slot {
                 review = SignerReview(section: "Set up Loki · 03 / 04", title: "Confirm your member number",
                     intro: "Continue to load the server’s settings. Nothing has been saved yet.", content: [
-                        r.origin("Loki server", origin, "Only continue if this is the server you meant."),
+                        r.origin("Coordinator", origin, "Only continue if this is the server you meant."),
                         r.surface(r.label("Member \(slot)", size: 26, weight: .semibold, mono: true), padding: 17, tone: r.hero, radius: 14),
                     ], hint: "Cancel stops setup.", actions: ["Continue", "Cancel"], primary: 0)
             } else {
-                review = SignerReview(section: "Recovery · new profile", title: "Confirm your original Loki server",
-                    intro: "Use the same Loki server as the profile you are restoring.", content: [
-                        r.origin("Original Loki server", origin, "Check this full address before Loki contacts it."),
+                review = SignerReview(section: "Recovery · new profile", title: "Confirm your original coordinator",
+                    intro: "Use the same coordinator as the profile you are restoring.", content: [
+                        r.origin("Original coordinator", origin, "Check this full address before Loki contacts it."),
                         r.info("Why the original server matters", "Loki uses that server’s member list to find you in your backup. It can’t move the profile to a different server."),
                     ], hint: "Continue loads the server’s settings.", actions: ["Continue", "Cancel"], primary: 0)
             }
@@ -1416,8 +1416,8 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
     private func confirmWitnessChange(saved: String?, offered: String, coordinator: String, unsolicited: Bool = false,
                                       then: @escaping (Bool) -> Void) {
         let none = "None saved on this Mac"
-        let title = "Your Loki server changed its signing safety servers"
-        let warning = "Only trust the new safety servers if the person who runs your Loki server told you they changed. If you weren’t expecting this, your Loki server may be compromised: keep the current safety servers and contact the person who runs it."
+        let title = "Your coordinator changed its signing safety servers"
+        let warning = "Only trust the new safety servers if the person who runs your coordinator told you they changed. If you weren’t expecting this, your coordinator may be compromised: keep the current safety servers and contact the person who runs it."
         let decided: (Bool) -> Void = { trust in
             guard trust else { loki_member_app_keep_witnesses(); then(false); return }
             let context = LAContext()
@@ -1438,7 +1438,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             }
             presentPrompt(SignerReview(section: "Server settings", title: title,
                 intro: "Loki keeps signing with the current safety servers unless you trust the new ones with Touch ID or your Mac password.", content: [
-                    r.origin("Loki server", coordinator, "It now lists different signing safety servers."),
+                    r.origin("Coordinator", coordinator, "It now lists different signing safety servers."),
                     r.card("Safety server fingerprints", [pair("Current", saved), pair("New", offered)]),
                     r.info("Check with whoever runs the server first", warning, warning: true),
                 ], hint: "Keeping the current safety servers changes nothing.",
@@ -1550,7 +1550,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         }
         let slot = (config["slot"] as? NSNumber)?.stringValue ?? "?"
         let password = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 26))
-        password.placeholderString = "Local profile passphrase"
+        password.placeholderString = "Passphrase"
         password.setAccessibilityLabel("Local profile passphrase")
         let nameField: NSTextField? = fresh && link != nil ? NSTextField(frame: NSRect(x: 0, y: 34, width: 420, height: 26)) : nil
         nameField?.placeholderString = "Profile name (optional)"
@@ -1576,26 +1576,28 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             let r = SignerReview.self
             let pairing = link != nil
             let renewal = renewable ? [r.info("If the hold runs out", Self.renewalTouchID)] : []
-            let origin = r.origin(pairing ? "Loki server" : "Your Loki server", config["coordinator"] as? String ?? "",
-                                  "Member \(slot) · Testnet")
+            let coordinator = config["coordinator"] as? String ?? ""
             // Only older profiles keep a Touch ID-only key, which a fingerprint change can break.
             let touchIDOnlyKey = args.firstIndex(of: "--data").map { index in index + 1 < args.count
                 && FileManager.default.fileExists(atPath: URL(fileURLWithPath: args[index + 1]).appendingPathComponent("biometry-state").path) } == true
             let local = (nameField.map { r.field("Profile name (optional)", $0) } ?? []) + r.field("Local profile passphrase", password)
+            let passphrase = r.surface(r.column(r.field("Passphrase for this Mac", password)), padding: 17, tone: r.panel, radius: 14)
             let content = pairing
-                ? [r.split(r.card("Server details", endpointRows(config)), r.card("Local profile",
+                ? [r.origin("Coordinator", coordinator, "Member \(slot) · Testnet"),
+                   r.split(r.card("Server details", endpointRows(config)), r.card("Local profile",
                       [r.label("Protect Loki on this Mac", weight: .semibold)] + local + [r.label("Your passphrase stays on this Mac. These settings are saved only after you unlock, unless you changed them for this launch only.", tone: r.muted)]))]
                 : [touchIDOnlyKey
-                      ? r.split(r.card("Profile access", local), r.card("Touch ID", [r.label("Keep your recovery backup", weight: .semibold),
+                      ? r.split(passphrase, r.card("Touch ID", [r.label("Keep your recovery backup", weight: .semibold),
                           r.label("Adding or removing a Touch ID fingerprint can make these keys stop working. Keep your recovery words and backup file so you can recover them.", tone: r.muted)]))
-                      : r.card("Profile access", local),
+                      : passphrase,
+                   r.label("Coordinator \(coordinator) · coordinator member #\(slot) · Testnet", size: 11, tone: r.muted, selectable: true),
                    r.disclosure("Server details", endpointRows(config))]
             presentPrompt(SignerReview(section: pairing ? "Set up Loki · 04 / 04" : "This Mac",
-                title: pairing ? "Review server settings" : "Unlock Loki",
-                intro: pairing ? "Check the servers your Loki server chose before you connect this Mac."
-                    : "Unlocking opens the local profile. It never approves a payment.",
-                content: [origin] + content + renewal + launchOverrideNotice(config),
-                hint: pairing ? "Connecting does not approve any payment." : "The Loki server address can’t be changed here.",
+                title: pairing ? "Review server settings" : "Welcome back",
+                intro: pairing ? "Check the servers your coordinator chose before you connect this Mac."
+                    : "Your vaults open after you unlock. Unlocking never approves a payment.",
+                content: content + renewal + launchOverrideNotice(config),
+                hint: pairing ? "Connecting does not approve any payment." : "The coordinator address can’t be changed here.",
                 actions: [pairing ? "Connect" : "Unlock", "Cancel"], primary: 0), fields: fields,
                 escape: .alertSecondButtonReturn, completion: confirmed)
         } else {
@@ -1674,16 +1676,16 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
     private func beginRecovery() {
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 26))
         field.placeholderString = "https://wallet.example"
-        field.setAccessibilityLabel("Original Loki server address")
+        field.setAccessibilityLabel("Original coordinator address")
         let next: (NSApplication.ModalResponse) -> Void = { answer in
             guard answer == .alertFirstButtonReturn else { self.retry(.cancelled, link: self.retryLink); return }
             self.loadRecoveryConfiguration(origin: field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         if embedded {
             let r = SignerReview.self
-            presentPrompt(SignerReview(section: "Recovery · new profile", title: "Enter your original Loki server",
+            presentPrompt(SignerReview(section: "Recovery · new profile", title: "Enter your original coordinator",
                 intro: "Use the server address your old Mac was connected to.", content: [
-                    r.card("Original Loki server address", [field]),
+                    r.card("Original coordinator address", [field]),
                     r.info("Next: check the address", "Continue shows the full address so you can confirm it before Loki contacts it."),
                 ], hint: "Enter just the server address, without a page or path.", actions: ["Continue", "Cancel"], primary: 0), fields: [field], completion: next)
             return
@@ -1738,7 +1740,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             let r = SignerReview.self
             presentPrompt(SignerReview(section: "Recovery · new profile", title: "Review server settings",
                 intro: "Check the network and servers before you choose your backup file.", content: [
-                    r.origin("Original Loki server", config["coordinator"] as? String ?? "", "Testnet · Your member number comes from your backup and the server’s member list."),
+                    r.origin("Original coordinator", config["coordinator"] as? String ?? "", "Testnet · Your member number comes from your backup and the server’s member list."),
                     r.card("Server details", endpointRows(config)),
                 ] + launchOverrideNotice(config), hint: "Continue opens the macOS file picker.", actions: ["Continue", "Cancel"], primary: 0), completion: next)
             return

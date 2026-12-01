@@ -14,12 +14,12 @@ enum SignerStartFailure: Error, Equatable {
 
     static func renewalRefusal(_ code: Int32) -> String {
         switch code {
-        case 15: return "Your Loki server is limiting new connections right now. Try again later."
-        case 16: return "Your Loki server has no free member spot right now. Try again later, or ask whoever runs it."
-        case 17: return "Another member already took this spot. Remove this profile and connect again with your Loki server address."
-        case 20: return "Your Loki server is holding this member spot right now. Wait two minutes for the hold to end, then connect again with your Loki server address. This profile can still finish."
-        case 18: return "Loki couldn’t reach your Loki server to renew this Mac’s hold. Check your internet connection, then connect again with your Loki server address."
-        default: return "Your Loki server didn’t renew this Mac’s hold. Try again, or ask whoever runs it."
+        case 15: return "Your coordinator is limiting new connections right now. Try again later."
+        case 16: return "Your coordinator has no free member spot right now. Try again later, or ask whoever runs it."
+        case 17: return "Another member already took this spot. Remove this profile and connect again with your coordinator address."
+        case 20: return "Your coordinator is holding this member spot right now. Wait two minutes for the hold to end, then connect again with your coordinator address. This profile can still finish."
+        case 18: return "Loki couldn’t reach your coordinator to renew this Mac’s hold. Check your internet connection, then connect again with your coordinator address."
+        default: return "Your coordinator didn’t renew this Mac’s hold. Try again, or ask whoever runs it."
         }
     }
 
@@ -31,24 +31,24 @@ enum SignerStartFailure: Error, Equatable {
     var message: String {
         switch self {
         case .cancelled: return "You cancelled. Try again to keep setting up or unlocking Loki."
-        case .pairingLinkNeeded: return "Enter your Loki server address, or open a connection link from the wallet, then try again."
+        case .pairingLinkNeeded: return "Enter your coordinator address, or open a connection link from the wallet, then try again."
         case .invalidLink: return "This connection link isn’t valid. Get a new link from the wallet and open it in Loki."
-        case .differentPairing: return "This link is for a different Loki server or member. Unlock your existing profile, or use a link for that member."
+        case .differentPairing: return "This link is for a different coordinator or member. Unlock your existing profile, or use a link for that member."
         case .configuration: return "Loki couldn’t load its settings. Check your internet connection and try again."
         case .witnessesSaveUncertain: return "Loki saved the signing safety servers, but couldn’t confirm the save finished, so it didn’t start and signed nothing. The next unlock will most likely use those servers. If Loki asks about them again, review them again."
         case .witnessesNotSaved: return "Loki couldn’t save the signing safety servers for this profile, so it didn’t start and signed nothing. If you approved new ones, they did not take effect. Check that the profile folder can be written to, then try again."
-        case .testnetOnly: return "Loki only works on testnet. This Loki server isn’t set up for testnet."
-        case .savedEndpointsRefreshFailed: return "A saved server address uses a format Loki no longer supports, and Loki couldn’t load new settings from your Loki server. Check that you can reach the server, or ask whoever runs it for help, then try again."
-        case .coordinatorOrigin: return "Enter your original Loki server address, without a page or path, and try again."
+        case .testnetOnly: return "Loki only works on testnet. This coordinator isn’t set up for testnet."
+        case .savedEndpointsRefreshFailed: return "A saved server address uses a format Loki no longer supports, and Loki couldn’t load new settings from your coordinator. Check that you can reach the server, or ask whoever runs it for help, then try again."
+        case .coordinatorOrigin: return "Enter your original coordinator address, without a page or path, and try again."
         case .invalidProfileName: return "Choose a short, single-line profile name without invisible formatting characters, or leave it blank to use Member."
         case .emptyPassphrase: return "Enter your local profile passphrase and try again."
         case .unlock: return "Loki couldn’t unlock this profile. Check your passphrase and try again."
         case .deviceKey: return "This Mac couldn’t use the key Loki needs to connect. Try again, or set this profile aside if it has no vaults."
-        case .registrationRefused: return "Your Loki server refused to add this Mac. Enter the server address to try the same spot again. If another member has taken that spot, remove this profile and connect again."
-        case .registrationExpired: return "Time ran out before this Mac finished joining. Enter your Loki server address again. Loki asks for the same spot."
+        case .registrationRefused: return "Your coordinator refused to add this Mac. Enter the server address to try the same spot again. If another member has taken that spot, remove this profile and connect again."
+        case .registrationExpired: return "Time ran out before this Mac finished joining. Enter your coordinator address again. Loki asks for the same spot."
         case .pairingRefused(let message): return message
-        case .registrationFailed: return "Loki couldn’t finish connecting to your Loki server. Check your internet connection and try again."
-        case .registrationRosterUnavailable: return "Loki couldn’t reach your Loki server. Check your internet connection, then try again."
+        case .registrationFailed: return "Loki couldn’t finish connecting to your coordinator. Check your internet connection and try again."
+        case .registrationRosterUnavailable: return "Loki couldn’t reach your coordinator. Check your internet connection, then try again."
         case .key(let message), .keyGone(let message): return message
         case .unexpected: return "Loki couldn’t finish this step. Try again."
         case .missingRecoveryInput: return "Enter your recovery words and a new local passphrase, then try again."
@@ -58,8 +58,8 @@ enum SignerStartFailure: Error, Equatable {
         case .badBackupFingerprint: return "Enter the matching 64-character backup fingerprint you saved from your original Mac or a trusted offline copy. Don’t use a fingerprint that came with an untrusted file."
         case .wrongProfile: return "These recovery words or this backup don’t match the unlocked profile. Check that they belong to this member and try again."
         case .vaultExists: return "This vault already has data in the profile. Loki didn’t replace it. Choose a different backup."
-        case .rosterUnavailable: return "Loki couldn’t read your Loki server’s member list. Check the server address and your internet connection, then try again."
-        case .rosterMismatch: return "Your Loki server’s member list doesn’t match this backup to exactly one member. Check that you entered your original Loki server and try again."
+        case .rosterUnavailable: return "Loki couldn’t read your coordinator’s member list. Check the server address and your internet connection, then try again."
+        case .rosterMismatch: return "Your coordinator’s member list doesn’t match this backup to exactly one member. Check that you entered your original coordinator and try again."
         case .restoredButStopped: return "Your vault was saved. Try unlocking again; you don’t need your recovery words."
         case .unlockToRestore: return "Unlock Loki before restoring another vault."
         case .notFresh: return "This data folder is no longer ready for a first restore. If the profile has no vaults, set it aside and try again."

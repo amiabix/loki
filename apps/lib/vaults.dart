@@ -9,7 +9,7 @@ import 'wallet_api.dart';
 const _retiredLink =
     'This kind of invite link is no longer accepted. Ask the vault creator for a new invite.';
 const _otherLink =
-    'Loki only reads invite links from your Loki server. Paste the invite code instead.';
+    'Loki only reads invite links from your coordinator. Paste the invite code instead.';
 
 ({String? code, String? error}) inviteCode(String text, String? coordinator) {
   if (!text.contains(':') && !text.contains('/')) {

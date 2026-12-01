@@ -156,7 +156,7 @@ void main() {
       expect(find.text('0.00010000 TAZ'), findsOneWidget);
       expect(find.text('0.59990000 TAZ'), findsOneWidget);
       expect(find.text('Not yet signed'), findsOneWidget);
-      expect(find.text('Loki server'), findsOneWidget);
+      expect(find.text('Coordinator'), findsOneWidget);
       expectInline(tester);
       expect(api.writes.where((e) => e.$1 == 'payment-approve'), isEmpty);
       await tap(tester, find.text('Back'));
@@ -496,7 +496,7 @@ void main() {
       });
       await start(tester, const MacWalletApi());
       expect(find.text(notice), findsOneWidget);
-      expect(find.text('Unlock Loki'), findsOneWidget);
+      expect(find.text('Welcome back'), findsOneWidget);
       expectInline(tester);
       final recovery = find.text('Review profile recovery');
       expect(recovery, findsOneWidget);
@@ -505,7 +505,7 @@ void main() {
       expect(recoveries, 1);
       await _nativePromptChanged(true);
       await tester.pump();
-      expect(find.text('Unlock Loki'), findsNothing);
+      expect(find.text('Welcome back'), findsNothing);
       expect(recovery, findsNothing);
       final lockButton = find.byWidgetPredicate(
         (w) => w is IconButton && w.tooltip == 'Lock Loki',
@@ -521,7 +521,7 @@ void main() {
       lock.complete();
       await tester.pump();
       await tester.pump(const Duration(seconds: 3));
-      expect(find.text('Unlock Loki'), findsOneWidget);
+      expect(find.text('Welcome back'), findsOneWidget);
       expect(recovery, findsNothing);
       expect(
         find.text('This Mac cannot access the old profile key.'),
@@ -554,6 +554,32 @@ void main() {
     },
   );
 
+  testWidgets('Back, Esc and Cmd-[ return to the previous page', (tester) async {
+    const home = 'Your active vaults and setups in progress on this Mac.';
+    const addresses = 'Receive addresses are verified by this Mac before copying.';
+    await start(tester, FixtureWallet());
+    expect(find.text(home), findsOneWidget);
+    expect(find.byTooltip('Back (Esc)'), findsNothing);
+
+    await tap(tester, find.text('Vault addresses'));
+    expect(find.text(addresses), findsOneWidget);
+    await tap(tester, find.byTooltip('Back (Esc)'));
+    expect(find.text(home), findsOneWidget);
+    expect(find.byTooltip('Back (Esc)'), findsNothing);
+
+    await tap(tester, find.text('History').first);
+    await tap(tester, find.text('Vault addresses'));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('TRANSACTIONS'), findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.bracketLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text(home), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'The unlocked workspace shows the active signer’s pinned origin without a switch control',
     (tester) async {
@@ -575,7 +601,7 @@ void main() {
       await tap(tester, find.byTooltip('Lock Loki'));
       expect(api.running, isFalse);
       expect(find.text('Studio vault'), findsNothing);
-      expect(find.text('Loki server'), findsNothing);
+      expect(find.text('Coordinator'), findsNothing);
       expect(find.text(original), findsNothing);
 
       api.coordinator = next;
