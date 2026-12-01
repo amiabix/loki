@@ -740,16 +740,16 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     final last = sync['last_ok_at'];
     final String text;
     if (failing) {
-      text = 'Can’t reach the server. Retrying…';
+      text = 'Can’t reach the coordinator. Retrying…';
     } else if (sync['in_progress'] == true && last == null) {
-      text = 'Syncing with the server…';
+      text = 'Syncing with the coordinator…';
     } else if (last is int) {
       final age = DateTime.now().millisecondsSinceEpoch ~/ 1000 - last;
       text = age < 5
           ? 'Up to date'
           : 'Updated ${age < 60 ? '${age}s' : '${age ~/ 60} min'} ago';
     } else {
-      text = 'Syncing with the server…';
+      text = 'Syncing with the coordinator…';
     }
     return Row(
       spacing: 6,
@@ -1051,7 +1051,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                                       ? 'Loki'
                                       : profile['slot'] == null
                                       ? 'Member'
-                                      : 'Member ${profile['slot']}',
+                                      : 'Coordinator member #${profile['slot']}',
                                   style: lokiSans(12, weight: 600),
                                 ),
                                 Text(
@@ -1205,7 +1205,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     spacing: 10,
     children: [
       const Notice(
-        'This Mac didn’t finish joining the coordinator. Enter the server address again, then your passphrase. Loki first tries to finish with this profile. It asks for the same spot again only if the hold on it has expired.',
+        'This Mac didn’t finish joining the coordinator. Enter the coordinator address again, then your passphrase. Loki first tries to finish with this profile. It asks for the same spot again only if the hold on it has expired.',
       ),
       if (enteringLink) coordinatorAddressField(),
       Wrap(
