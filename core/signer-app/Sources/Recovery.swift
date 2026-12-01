@@ -44,7 +44,7 @@ enum SignerStartFailure: Error, Equatable {
         case .emptyPassphrase: return "Enter your local profile passphrase and try again."
         case .unlock: return "Loki couldn’t unlock this profile. Check your passphrase and try again."
         case .deviceKey: return "This Mac couldn’t use the key Loki needs to connect. Try again, or set this profile aside if it has no vaults."
-        case .registrationRefused: return "Your coordinator refused to add this Mac. Enter the server address to try the same spot again. If another member has taken that spot, remove this profile and connect again."
+        case .registrationRefused: return "Your coordinator refused to add this Mac. Enter the coordinator address to try the same spot again. If another member has taken that spot, remove this profile and connect again."
         case .registrationExpired: return "Time ran out before this Mac finished joining. Enter your coordinator address again. Loki asks for the same spot."
         case .pairingRefused(let message): return message
         case .registrationFailed: return "Loki couldn’t finish connecting to your coordinator. Check your internet connection and try again."
@@ -58,7 +58,7 @@ enum SignerStartFailure: Error, Equatable {
         case .badBackupFingerprint: return "Enter the matching 64-character backup fingerprint you saved from your original Mac or a trusted offline copy. Don’t use a fingerprint that came with an untrusted file."
         case .wrongProfile: return "These recovery words or this backup don’t match the unlocked profile. Check that they belong to this member and try again."
         case .vaultExists: return "This vault already has data in the profile. Loki didn’t replace it. Choose a different backup."
-        case .rosterUnavailable: return "Loki couldn’t read your coordinator’s member list. Check the server address and your internet connection, then try again."
+        case .rosterUnavailable: return "Loki couldn’t read your coordinator’s member list. Check the coordinator address and your internet connection, then try again."
         case .rosterMismatch: return "Your coordinator’s member list doesn’t match this backup to exactly one member. Check that you entered your original coordinator and try again."
         case .restoredButStopped: return "Your vault was saved. Try unlocking again; you don’t need your recovery words."
         case .unlockToRestore: return "Unlock Loki before restoring another vault."

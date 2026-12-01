@@ -555,7 +555,7 @@ class VaultSetup extends StatelessWidget {
               const SizedBox(width: 5),
               Text(
                 steps[i],
-                style: lokiSans(
+                style: lokiMono(
                   11,
                   weight: i == step ? 600 : 400,
                   color: i == step ? c.ink : c.muted,
@@ -661,7 +661,7 @@ class VaultSetup extends StatelessWidget {
                       child: Text(
                         groups[i],
                         textAlign: TextAlign.center,
-                        style: lokiMono(16, bold: true),
+                        style: lokiMono(16, weight: 600),
                       ),
                     ),
                   ),

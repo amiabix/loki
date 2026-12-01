@@ -305,7 +305,7 @@ private struct PaymentReview: Decodable {
         let r = SignerReview.self
         let full = r.label(recipient, size: 13, weight: .semibold, mono: true, selectable: true)
         let destination = r.card("Destination", [r.label("Shielded recipient", weight: .semibold), full] +
-            (memo.isEmpty ? [] : [r.label("Memo · sender’s text", size: 12, tone: r.muted), r.quote(memo)]))
+            (memo.isEmpty ? [] : [r.label("Memo · sender’s text", size: 12, tone: r.muted, mono: true), r.quote(memo)]))
         let breakdown = r.card("Transaction breakdown", [
             r.row("Network fee", zec(fee_zat)),
             r.label("✓  Fee checked on this Mac", size: 11, weight: .semibold, tone: r.mint),
@@ -315,7 +315,7 @@ private struct PaymentReview: Decodable {
         let amountValue = zec(amount_zat)
         let amountText = r.label(amountValue, size: 31, weight: .semibold, tone: r.gold, mono: true, wrap: false)
         let styled = NSMutableAttributedString(string: amountValue, attributes: [.font: amountText.font!, .foregroundColor: r.gold])
-        styled.addAttributes([.font: NSFont.monospacedSystemFont(ofSize: 16, weight: .medium), .foregroundColor: r.muted],
+        styled.addAttributes([.font: SignerReview.font(16, .medium, mono: true), .foregroundColor: r.muted],
                              range: NSRange(location: styled.length - 3, length: 3))
         amountText.attributedStringValue = styled
         let amount = r.column([r.caption("Amount to recipient"), amountText], spacing: 4)
@@ -384,7 +384,7 @@ private func nativeApprove(_ summary: UnsafePointer<CChar>?, _ context: UnsafeRa
             memoText.isVerticallyResizable = true
             memoText.autoresizingMask = [.width]
             memoText.textContainer?.widthTracksTextView = true
-            memoText.font = .systemFont(ofSize: NSFont.systemFontSize)
+            memoText.font = SignerReview.font(NSFont.systemFontSize)
             box.documentView = memoText
             box.widthAnchor.constraint(equalToConstant: width).isActive = true
             box.heightAnchor.constraint(equalToConstant: 84).isActive = true
@@ -542,13 +542,13 @@ private func nativeConfirmRoster(_ summary: UnsafePointer<CChar>?) -> Int32 {
             r.label("Choose Codes match only if everyone reads back the same code.", tone: r.muted),
         ], emphasized: true)
         let policyNumber = r.column([r.label("\(threshold) of \(members)", size: 26, weight: .semibold, mono: true),
-                                     r.label("Approvals needed", size: 12, tone: r.muted)], spacing: 4)
+                                     r.label("Approvals needed", size: 12, tone: r.muted, mono: true)], spacing: 4)
         let slotNumber = r.column([r.label(String(format: "%02d", member), size: 26, weight: .semibold, mono: true),
-                                   r.label("Your member number", size: 12, tone: r.muted)], spacing: 4)
+                                   r.label("Your member number", size: 12, tone: r.muted, mono: true)], spacing: 4)
         let facts = NSStackView(views: [policyNumber, slotNumber])
         facts.distribution = .fillEqually
         let policy = r.card("Vault rules", [facts,
-            r.label("Vault name · set by creator", size: 12, tone: r.muted), r.quote(name)])
+            r.label("Vault name · set by creator", size: 12, tone: r.muted, mono: true), r.quote(name)])
         let mismatch = r.card("If one group differs", [r.label("Stop the setup", weight: .semibold),
             r.label("A different code may mean someone was swapped into this vault. Choose Codes differ and check the member list together.", tone: r.muted),
             r.row("Network", "Testnet")])
@@ -571,12 +571,12 @@ private func nativeConfirmRoster(_ summary: UnsafePointer<CChar>?) -> Int32 {
             Unanswered requests are refused after \(Int(rosterTimeout / 60)) minutes.
             """
         let codeLabel = NSTextField(labelWithString: "Roster code")
-        codeLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        codeLabel.font = SignerReview.font(NSFont.smallSystemFontSize, mono: true)
         let codeField = NSTextField(labelWithString: code)
-        codeField.font = .monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
+        codeField.font = SignerReview.font(20, .semibold, mono: true)
         codeField.isSelectable = true
         let nameLabel = NSTextField(labelWithString: "Vault name (set by creator):")
-        nameLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        nameLabel.font = SignerReview.font(NSFont.smallSystemFontSize, mono: true)
         let nameField = untrustedLine(name)
         let stack = NSStackView(views: [codeLabel, codeField, nameLabel, nameField])
         stack.orientation = .vertical
@@ -618,7 +618,7 @@ func showConnectDialog(origin: String, code: String, cancelled: @escaping () -> 
         Unanswered requests are refused in under two minutes.
         """
     let comparison = NSTextField(labelWithString: code)
-    comparison.font = .monospacedDigitSystemFont(ofSize: 24, weight: .semibold)
+    comparison.font = SignerReview.font(24, .semibold, mono: true)
     comparison.frame = NSRect(x: 0, y: 0, width: 230, height: 30)
     alert.accessoryView = comparison
     alert.addButton(withTitle: "Refuse")
@@ -1115,7 +1115,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         let r = SignerReview.self
         presentPrompt(SignerReview(section: "Profile recovery", title: "Set aside this profile?",
             intro: recover ? "The secure key for this profile is no longer available." : "Set aside this local profile to start recovery.",
-            content: [r.info("This moves the entire profile", "Loki renames the local data folder, including this Mac’s identity, server connection and any vault data. Nothing is deleted.", warning: true),
+            content: [r.info("This moves the entire profile", "Loki renames the local data folder, including this Mac’s identity, coordinator connection and any vault data. Nothing is deleted.", warning: true),
                 r.card("Before starting over", [r.label("Locate your encrypted backup file for each vault you want to recover."),
                     r.label("Check that you also have the matching written recovery words.")])],
             hint: "Cancel leaves this profile where it is.", actions: ["Cancel", "Set aside and start over"], primary: 1, destructive: true)) { answer in
@@ -1340,17 +1340,17 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             let r = SignerReview.self
             let review: SignerReview
             if let slot {
-                review = SignerReview(section: "Set up Loki · 03 / 04", title: "Confirm your member number",
-                    intro: "Continue to load the server’s settings. Nothing has been saved yet.", content: [
-                        r.origin("Coordinator", origin, "Only continue if this is the server you meant."),
-                        r.surface(r.label("Member \(slot)", size: 26, weight: .semibold, mono: true), padding: 17, tone: r.hero, radius: 14),
+                review = SignerReview(section: "Set up Loki · 03 / 04", title: "Confirm your coordinator",
+                    intro: "Continue to load the coordinator’s settings. Nothing has been saved yet.", content: [
+                        r.origin("Coordinator", origin, "Only continue if this is the coordinator you meant."),
+                        r.surface(r.label("Coordinator member #\(slot)", size: 26, weight: .semibold, mono: true), padding: 17, tone: r.hero, radius: 14),
                     ], hint: "Cancel stops setup.", actions: ["Continue", "Cancel"], primary: 0)
             } else {
                 review = SignerReview(section: "Recovery · new profile", title: "Confirm your original coordinator",
                     intro: "Use the same coordinator as the profile you are restoring.", content: [
                         r.origin("Original coordinator", origin, "Check this full address before Loki contacts it."),
-                        r.info("Why the original server matters", "Loki uses that server’s member list to find you in your backup. It can’t move the profile to a different server."),
-                    ], hint: "Continue loads the server’s settings.", actions: ["Continue", "Cancel"], primary: 0)
+                        r.info("Why the original coordinator matters", "Loki uses that coordinator’s member list to find you in your backup. It can’t move the profile to a different server."),
+                    ], hint: "Continue loads the coordinator’s settings.", actions: ["Continue", "Cancel"], primary: 0)
             }
             presentPrompt(review, escape: .alertSecondButtonReturn, completion: then)
             return
@@ -1436,11 +1436,11 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
                 return r.column([r.row(name, shortFingerprint(value)),
                                  r.label(value, size: 11, tone: r.muted, mono: true, selectable: true)], spacing: 4)
             }
-            presentPrompt(SignerReview(section: "Server settings", title: title,
+            presentPrompt(SignerReview(section: "Coordinator settings", title: title,
                 intro: "Loki keeps signing with the current safety servers unless you trust the new ones with Touch ID or your Mac password.", content: [
                     r.origin("Coordinator", coordinator, "It now lists different signing safety servers."),
                     r.card("Safety server fingerprints", [pair("Current", saved), pair("New", offered)]),
-                    r.info("Check with whoever runs the server first", warning, warning: true),
+                    r.info("Check with whoever runs the coordinator first", warning, warning: true),
                 ], hint: "Keeping the current safety servers changes nothing.",
                 actions: ["Keep current safety servers", "Trust new safety servers"], primary: 0),
                 escape: .alertFirstButtonReturn) { decided($0 == .alertSecondButtonReturn) }
@@ -1451,7 +1451,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         alert.messageText = title
         alert.informativeText = "Coordinator: \(coordinator)\nCurrent: \(saved.map(shortFingerprint) ?? none)\nNew: \(shortFingerprint(offered))\n\n\(warning)"
         let full = NSTextField(wrappingLabelWithString: "Current: \(saved ?? none)\nNew: \(offered)")
-        full.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+        full.font = SignerReview.font(10, mono: true)
         full.isSelectable = true
         full.frame = NSRect(x: 0, y: 0, width: 420, height: 56)
         alert.accessoryView = full
@@ -1583,7 +1583,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             let local = (nameField.map { r.field("Profile name (optional)", $0) } ?? []) + r.field("Local profile passphrase", password)
             let passphrase = r.surface(r.column(r.field("Passphrase for this Mac", password)), padding: 17, tone: r.panel, radius: 14)
             let content = pairing
-                ? [r.origin("Coordinator", coordinator, "Member \(slot) · Testnet"),
+                ? [r.origin("Coordinator", coordinator, "Coordinator member #\(slot) · Testnet"),
                    r.split(r.card("Server details", endpointRows(config)), r.card("Local profile",
                       [r.label("Protect Loki on this Mac", weight: .semibold)] + local + [r.label("Your passphrase stays on this Mac. These settings are saved only after you unlock, unless you changed them for this launch only.", tone: r.muted)]))]
                 : [touchIDOnlyKey
@@ -1593,7 +1593,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
                    r.label("Coordinator \(coordinator) · coordinator member #\(slot) · Testnet", size: 11, tone: r.muted, selectable: true),
                    r.disclosure("Server details", endpointRows(config))]
             presentPrompt(SignerReview(section: pairing ? "Set up Loki · 04 / 04" : "This Mac",
-                title: pairing ? "Review server settings" : "Welcome back",
+                title: pairing ? "Review the coordinator’s settings" : "Welcome back",
                 intro: pairing ? "Check the servers your coordinator chose before you connect this Mac."
                     : "Your vaults open after you unlock. Unlocking never approves a payment.",
                 content: content + renewal + launchOverrideNotice(config),
@@ -1684,10 +1684,10 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         if embedded {
             let r = SignerReview.self
             presentPrompt(SignerReview(section: "Recovery · new profile", title: "Enter your original coordinator",
-                intro: "Use the server address your old Mac was connected to.", content: [
+                intro: "Use the coordinator address your old Mac was connected to.", content: [
                     r.card("Original coordinator address", [field]),
                     r.info("Next: check the address", "Continue shows the full address so you can confirm it before Loki contacts it."),
-                ], hint: "Enter just the server address, without a page or path.", actions: ["Continue", "Cancel"], primary: 0), fields: [field], completion: next)
+                ], hint: "Enter just the coordinator address, without a page or path.", actions: ["Continue", "Cancel"], primary: 0), fields: [field], completion: next)
             return
         }
         let alert = NSAlert()
@@ -1738,9 +1738,9 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         }
         if embedded {
             let r = SignerReview.self
-            presentPrompt(SignerReview(section: "Recovery · new profile", title: "Review server settings",
+            presentPrompt(SignerReview(section: "Recovery · new profile", title: "Review the coordinator’s settings",
                 intro: "Check the network and servers before you choose your backup file.", content: [
-                    r.origin("Original coordinator", config["coordinator"] as? String ?? "", "Testnet · Your member number comes from your backup and the server’s member list."),
+                    r.origin("Original coordinator", config["coordinator"] as? String ?? "", "Testnet · Your member number comes from your backup and the coordinator’s member list."),
                     r.card("Server details", endpointRows(config)),
                 ] + launchOverrideNotice(config), hint: "Continue opens the macOS file picker.", actions: ["Continue", "Cancel"], primary: 0), completion: next)
             return

@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 
 struct SignerReview {
     let section: String
@@ -27,11 +28,32 @@ struct SignerReview {
         }
     }
 
+    // Body text is IBM Plex Sans; labels, buttons and codes are IBM Plex Mono. Loki.app ships
+    // the .ttf files as Flutter assets, LokiSigner.app in its Resources; register whichever
+    // this bundle has. A missing face falls back to the system font.
+    private static let fontsRegistered: Void = {
+        let dirs = [Bundle.main.resourceURL,
+                    Bundle.main.privateFrameworksURL?.appendingPathComponent("App.framework/Resources/flutter_assets/fonts")]
+        for dir in dirs.compactMap({ $0 }) {
+            for url in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            where url.lastPathComponent.hasPrefix("IBMPlex") && url.pathExtension == "ttf" {
+                CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+            }
+        }
+    }()
+
+    static func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular, mono: Bool = false) -> NSFont {
+        _ = fontsRegistered
+        let face = [NSFont.Weight.medium: "-Medm", .semibold: "-SmBld", .bold: "-Bold"][weight] ?? ""
+        return NSFont(name: (mono ? "IBMPlexMono" : "IBMPlexSans") + face, size: size)
+            ?? (mono ? .monospacedSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight))
+    }
+
     static func label(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regular,
                       tone: NSColor = ink, mono: Bool = false, wrap: Bool = true,
                       selectable: Bool = false) -> NSTextField {
         let label = wrap ? NSTextField(wrappingLabelWithString: text) : NSTextField(labelWithString: text)
-        label.font = mono ? .monospacedSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight)
+        label.font = font(size, weight, mono: mono)
         label.textColor = tone
         label.isSelectable = selectable
         if wrap { label.lineBreakMode = mono ? .byCharWrapping : .byWordWrapping }
@@ -86,7 +108,7 @@ struct SignerReview {
     }
 
     static func row(_ name: String, _ value: String, wide: Bool = false) -> NSView {
-        let title = label(name, size: 12, tone: muted, wrap: false)
+        let title = label(name, size: 12, tone: muted, mono: true, wrap: false)
         let detail = label(value, size: 12, weight: .medium, mono: true, selectable: true)
         if wide { return column([title, detail], spacing: 4) }
         title.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -133,10 +155,10 @@ struct SignerReview {
     }
 
     static func field(_ title: String, _ field: NSTextField) -> [NSView] {
-        field.font = .systemFont(ofSize: 13)
+        field.font = font(13)
         field.controlSize = .large
         field.heightAnchor.constraint(greaterThanOrEqualToConstant: 30).isActive = true
-        return [label(title, size: 12, tone: muted), field]
+        return [label(title, size: 12, tone: muted, mono: true), field]
     }
 
     static func disclosure(_ title: String, _ rows: [NSView]) -> NSView {
@@ -179,7 +201,7 @@ private final class ReviewDisclosure: NSButton {
         imagePosition = .imageTrailing
         alignment = .left
         isBordered = false
-        font = .systemFont(ofSize: 13, weight: .semibold)
+        font = SignerReview.font(13, .semibold, mono: true)
         target = self
         action = #selector(toggle)
         setAccessibilityLabel(title)
@@ -275,7 +297,7 @@ final class SignerPromptPage: NSView {
             button.tag = index
             button.bezelStyle = .rounded
             button.controlSize = .large
-            button.font = .systemFont(ofSize: 13, weight: .semibold)
+            button.font = SignerReview.font(13, .semibold, mono: true)
             if review.primary == index {
                 button.bezelColor = review.destructive ? .systemRed : SignerReview.mint
             }
@@ -287,7 +309,7 @@ final class SignerPromptPage: NSView {
         }
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        let kicker = SignerReview.caption(review.section + "  /  Loki on this Mac")
+        let kicker = SignerReview.caption(review.section)
         let title = SignerReview.label(review.title, size: 31, weight: .semibold)
         let detail = SignerReview.label(review.intro, tone: SignerReview.muted)
         let body = SignerReview.column([kicker, title, detail] + review.content, spacing: 11)
