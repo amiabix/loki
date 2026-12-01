@@ -15,7 +15,7 @@ import {
   hasSignerHint,
   forgetSession,
   logout,
-  listSlots,
+  slotRegistered,
   hasLokiSignerSession,
   lastLokiSignerSlot,
   requestPairingLink,
@@ -31,7 +31,6 @@ import {
   type CustodyMethod,
   type PairingLink,
   type PendingApproval,
-  type Slot,
   type RecoveryStatus,
 } from "@/lib/api";
 import { comparesInLokiSigner, emptyHistoryText, invitePreview, nativeRosterRefusal, pairingSecondsLeft, paymentLabel, rememberedVaultSlot, rememberVaultSlot, storageLabel } from "@/lib/wallet-ui";
@@ -518,24 +517,11 @@ function Login({ onLoggedIn, notice }: { onLoggedIn: () => void; notice: string 
   };
   const [nativeOpen, setNativeOpen] = useState(false);
   const [nativeBusy, setNativeBusy] = useState(false);
-  const [apps, setApps] = useState<Slot[]>();
-  const [choice, setChoice] = useState<number | "paste">();
+  const [nativeApp, setNativeApp] = useState<"lokisigner" | "paste">("lokisigner");
+  const [reserved, setReserved] = useState<number>();
   useEffect(() => {
-    const last = lastLokiSignerSlot();
-    if (last !== undefined) { setChoice(last); setNativeOpen(true); }
+    if (lastLokiSignerSlot() !== undefined) setNativeOpen(true);
   }, []);
-  useEffect(() => {
-    if (!nativeOpen) return;
-    const loading = new AbortController();
-    listSlots(loading.signal).then(setApps).catch(() => {
-      if (!loading.signal.aborted) setApps([]);
-    });
-    return () => loading.abort();
-  }, [nativeOpen]);
-  const lokiSigners = apps?.filter((m) => m.lokisigner_url !== undefined) ?? [];
-  const selected = choice ?? (lokiSigners.length === 0 && apps ? "paste" : undefined);
-  const selectedSlot = typeof selected === "number" ? selected : undefined;
-  const selectedMember = apps?.find((m) => m.slot === selectedSlot);
 
   return <FullScreen calm>
     <div className="panel w-full max-w-md px-6 py-8 sm:px-10">
@@ -600,22 +586,18 @@ function Login({ onLoggedIn, notice }: { onLoggedIn: () => void; notice: string 
       <details open={nativeOpen} className="mt-4 text-xs text-muted" onToggle={(e) => setNativeOpen(e.currentTarget.open)}>
         <summary className="min-h-11 cursor-pointer hover:text-mint">Use a native member app instead</summary>
         <h2 className="mb-1 mt-3 text-sm font-semibold text-[var(--ink)]">1 · Pair a new native signer</h2>
-        <NativePairingLink open={nativeOpen} onReserved={setChoice} onRegistered={setApps} />
+        <NativePairingLink open={nativeOpen} onReserved={setReserved} />
         <h2 className="mb-1 mt-5 text-sm font-semibold text-[var(--ink)]">2 · Connect this wallet tab</h2>
         {nativeOpen && <>
-          {(lokiSigners.length > 0 || selectedSlot !== undefined) && <label className="my-2 block">
+          <label className="my-2 block">
             Member app
-            <select value={selected ?? ""} disabled={busy || nativeBusy} onChange={(e) => setChoice(e.target.value === "paste" ? "paste" : Number(e.target.value))}
+            <select value={nativeApp} disabled={busy || nativeBusy} onChange={(e) => setNativeApp(e.target.value === "paste" ? "paste" : "lokisigner")}
               className="glass mt-1 w-full rounded-full px-4 py-2.5 text-[var(--ink)]">
-              {selected === undefined && <option value="" disabled>Choose a member app</option>}
-              {lokiSigners.map((m) => <option key={m.slot} value={m.slot}>LokiSigner · Slot {m.slot}</option>)}
-              {selectedSlot !== undefined && !lokiSigners.some((m) => m.slot === selectedSlot) &&
-                <option value={selectedSlot}>Member app · Slot {selectedSlot}</option>}
+              <option value="lokisigner">LokiSigner</option>
               <option value="paste">Headless or older member app</option>
             </select>
-          </label>}
-          {selected === undefined && lokiSigners.length === 0 && <p role="status" className="my-2">Reading the member roster…</p>}
-          {selected !== undefined && !busy && <NativeTabConnection key={selected} member={selectedMember} slot={selectedSlot} disabled={nativeBusy}
+          </label>
+          {!busy && <NativeTabConnection key={nativeApp} lokiSigner={nativeApp === "lokisigner"} slot={reserved} disabled={nativeBusy}
             onBusy={setNativeBusy} onConnected={onLoggedIn} />}
         </>}
       </details>
@@ -626,7 +608,7 @@ function Login({ onLoggedIn, notice }: { onLoggedIn: () => void; notice: string 
 const ROSTER_POLL_MS = 3000;
 const ROSTER_GRACE_MS = 60_000;
 
-function NativePairingLink({ open, onReserved, onRegistered }: { open: boolean; onReserved: (slot: number) => void; onRegistered: (roster: Slot[]) => void }) {
+function NativePairingLink({ open, onReserved }: { open: boolean; onReserved: (slot: number) => void }) {
   const [link, setLink] = useState<PairingLink | null>(null);
   const [slot, setSlot] = useState<number>();
   const [registered, setRegistered] = useState<number | null>(null);
@@ -663,17 +645,16 @@ function NativePairingLink({ open, onReserved, onRegistered }: { open: boolean; 
     const poll = setInterval(async () => {
       if (Date.now() > link.expires + ROSTER_GRACE_MS) { clearInterval(poll); return; }
       try {
-        const roster = await listSlots();
-        if (!stopped && roster.some((m) => m.slot === link.slot)) { setRegistered(link.slot); onRegistered(roster); }
+        if (await slotRegistered(link.slot) && !stopped) setRegistered(link.slot);
       } catch {}
     }, ROSTER_POLL_MS);
     return () => { stopped = true; clearInterval(tick); clearInterval(poll); };
-  }, [watching, link, onRegistered]);
+  }, [watching, link]);
 
   if (registered !== null) {
     return <>
       <p role="status" className="my-2 font-medium text-mint">
-        Slot {registered} now appears on the roster. If LokiSigner is running and paired with that slot, connect below.
+        Slot {registered} is now registered. Copy the browser connect code from Loki on this Mac and paste it below.
       </p>
       <button type="button" disabled={busy} onClick={() => request(undefined)} className="min-h-11 text-mint">
         {busy ? "Requesting…" : "LokiSigner did not pair? Get a link for another slot"}

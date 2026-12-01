@@ -108,6 +108,15 @@ pub(super) struct PublicMember {
     pub lokisigner_url: Option<String>,
 }
 
+/// The public row a browser tab pastes to reach this LokiSigner; holds no secrets.
+pub(super) fn connect_code(coordinator: &str, member: &PublicMember) -> Option<String> {
+    use base64::Engine;
+    let lokisigner_url = member.lokisigner_url.as_ref()?;
+    let code = serde_json::json!({ "v": 1, "coordinator": coordinator, "slot": member.slot, "signing_pubkey": member.signing_pubkey,
+        "relay_pubkey": member.relay_pubkey, "lokisigner_url": lokisigner_url });
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(code.to_string()))
+}
+
 const COORDINATOR_UNREACHABLE: &str = "LokiSigner couldn’t reach the coordinator. Check your connection, then try again.";
 
 #[cfg(any(test, all(target_os = "macos", feature = "apple-enclave")))]
@@ -784,26 +793,28 @@ pub(super) async fn request_pairing_link(origin: &str, slot: Option<u32>, develo
 
 async fn slot_conflict(st: &Shared, pass: &Zeroizing<String>, origin: &str, slot: u32) -> PairingRefusal {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Roster { slots: Vec<PublicMember> }
+    struct Row { slot: u32, signing_pubkey: Option<String> }
+    #[derive(Deserialize)]
+    struct Rows { slots: Vec<Row> }
     let (data, secret) = (st.config.data.clone(), pass.clone());
     let own = tokio::task::spawn_blocking(move || super::ceremony::identity(&data, &secret, 1).map(|identity| hex::encode(identity.public().signing))).await;
     let Ok(Ok(own)) = own else { return PairingRefusal::SlotHeld };
-    let roster = async {
-        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(15)).build().ok()?;
-        let mut response = client.get(format!("{origin}/api/members")).send().await.ok()?;
-        if !response.status().is_success() { return None; }
-        serde_json::from_slice::<Roster>(&read_bounded(&mut response, 32 * 1024).await.ok()?).ok()
-    }.await;
-    let Some(roster) = roster else { return PairingRefusal::SlotHeld };
-    let key = |value: &str| value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    let rows: Vec<_> = roster.slots.iter().filter(|m| m.slot == slot).collect();
-    let mine = roster.slots.iter().any(|m| m.signing_pubkey.eq_ignore_ascii_case(&own));
-    match rows.as_slice() {
-        [row] if !mine && key(&row.signing_pubkey) && key(&row.relay_pubkey) && row.signing_pubkey != own => PairingRefusal::SlotRegistered,
-        _ => PairingRefusal::SlotHeld,
-    }
+    let Ok(client) = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15)).build() else { return PairingRefusal::SlotHeld };
+    let rows = |query: (&'static str, String)| {
+        let client = client.clone();
+        async move {
+            let url = reqwest::Url::parse_with_params(&format!("{origin}/api/members"), [query]).ok()?;
+            let mut response = client.get(url).send().await.ok()?;
+            if !response.status().is_success() { return None; }
+            serde_json::from_slice::<Rows>(&read_bounded(&mut response, 32 * 1024).await.ok()?).ok().map(|rows| rows.slots)
+        }
+    };
+    let (Some(mine), Some(taken)) = (rows(("signing_pubkey", own.clone())).await, rows(("slot", slot.to_string())).await) else {
+        return PairingRefusal::SlotHeld;
+    };
+    let mine = mine.iter().any(|m| m.signing_pubkey.as_deref().is_some_and(|key| key.eq_ignore_ascii_case(&own)));
+    if !mine && taken.iter().any(|m| m.slot == slot) { PairingRefusal::SlotRegistered } else { PairingRefusal::SlotHeld }
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
@@ -1491,6 +1502,19 @@ mod tests {
             assert_eq!(data.join(RESTORE_PENDING).exists(), pending);
         }
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn connect_code_is_the_public_row_and_needs_a_lokisigner_listener() {
+        use base64::Engine;
+        let mut member = PublicMember { slot: 3, signing_pubkey: "01".repeat(32), relay_pubkey: "02".repeat(32),
+            advertise_url: String::new(), lokisigner_url: None };
+        assert_eq!(connect_code("https://wallet.example", &member), None);
+        member.lokisigner_url = Some("http://127.0.0.1:41227".into());
+        let code = connect_code("https://wallet.example", &member).unwrap();
+        let decoded: serde_json::Value = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(code).unwrap()).unwrap();
+        assert_eq!(decoded, serde_json::json!({ "v": 1, "coordinator": "https://wallet.example", "slot": 3, "signing_pubkey": "01".repeat(32),
+            "relay_pubkey": "02".repeat(32), "lokisigner_url": "http://127.0.0.1:41227" }));
     }
 
     #[test]

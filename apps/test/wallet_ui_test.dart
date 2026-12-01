@@ -563,6 +563,7 @@ void main() {
 
     await tap(tester, find.text('Vault addresses'));
     expect(find.text(addresses), findsOneWidget);
+    expect(find.text('Copy connect code'), findsOneWidget);
     await tap(tester, find.byTooltip('Back (Esc)'));
     expect(find.text(home), findsOneWidget);
     expect(find.byTooltip('Back (Esc)'), findsNothing);

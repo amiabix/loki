@@ -78,6 +78,27 @@ export function slots(): Member[] {
   return publicRoster(data);
 }
 
+/** GET /api/members: a member's own row by key, whether a slot is taken, or the full roster for the operator's token. */
+export function rosterQuery(params: URLSearchParams, authorization: string | null, roster: () => Member[], token = process.env.LOKI_ROSTER_TOKEN): { status: number; body: unknown } {
+  const signing = params.get("signing_pubkey"), wanted = params.get("slot");
+  if (signing !== null && wanted !== null) return { status: 400, body: { error: "use signing_pubkey or slot, not both" } };
+  if (signing !== null) {
+    if (!/^[0-9a-f]{64}$/.test(signing)) return { status: 400, body: { error: "invalid signing key" } };
+    const rows = roster().filter((member) => member.signing_pubkey === signing);
+    if (rows.length > 1) throw new Error("duplicate registration identity");
+    return { status: 200, body: { slots: rows } };
+  }
+  if (wanted !== null) {
+    let slot: number;
+    try { slot = registrationSlot(/^[0-9]{1,2}$/.test(wanted) ? Number(wanted) : NaN); }
+    catch { return { status: 400, body: { error: "invalid slot" } }; }
+    return { status: 200, body: { slots: roster().some((member) => member.slot === slot) ? [{ slot }] : [] } };
+  }
+  const mac = (value: string) => createHmac("sha256", "loki-roster-token").update(value).digest();
+  const operator = !!token && authorization !== null && timingSafeEqual(mac(authorization), mac(`Bearer ${token}`));
+  return { status: 200, body: { slots: operator ? roster() : [] } };
+}
+
 function checkRegistryFields(data: Record<string, unknown>) {
   fields(data, data.version === 1 ? ["version", "access", "devices", "challenges", "signups", "retired", "replacement_key"] : ["access"]);
 }

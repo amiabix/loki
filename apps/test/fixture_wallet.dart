@@ -60,6 +60,7 @@ class FixtureWallet implements WalletApi {
         'phase': 'home',
         'network': 'testnet',
         'paired_coordinator': coordinator,
+        'connect_code': 'eyJ2IjoxfQ',
         'vaults': [
           {
             'vault': studio,

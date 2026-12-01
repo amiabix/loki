@@ -114,7 +114,8 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       dataError,
       scanError,
       nativeStatus,
-      coordinator;
+      coordinator,
+      connectCode;
   DateTime nextScan = DateTime.fromMillisecondsSinceEpoch(0);
   final verifyUntil = <String, DateTime>{};
   bool scanning = false, enteringLink = false;
@@ -197,7 +198,8 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     ceremony = {};
     recovery = {};
     balance = null;
-    vaultId = selection = dataError = scanError = coordinator = null;
+    vaultId = selection = dataError = scanError = coordinator = connectCode =
+        null;
     joinInvite = joinPrefill = null;
     pairingLink = '';
     enteringLink = false;
@@ -256,6 +258,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
         loaded = open = true;
         loadError = null;
         coordinator = status['paired_coordinator'] as String?;
+        connectCode = status['connect_code'] as String?;
         vaults = list;
         vaultId ??=
             (list.where((v) => v['active'] == true).firstOrNull ??
@@ -1637,6 +1640,24 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
         'Vault addresses',
         'Receive addresses are verified by this Mac before copying.',
       ),
+      if (connectCode case final code?) ...[
+        const SizedBox(height: 20),
+        Surface(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const LokiLabel('Browser connect code'),
+              const SizedBox(height: 8),
+              const Text(
+                'Paste this code in the wallet tab to connect it to this Mac. It holds no secrets.',
+              ),
+              const SizedBox(height: 12),
+              CopyButton('Copy connect code', code, 'Connect code copied'),
+            ],
+          ),
+        ),
+      ],
       const SizedBox(height: 20),
       Align(
         alignment: Alignment.centerLeft,
