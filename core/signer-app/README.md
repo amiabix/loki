@@ -397,7 +397,7 @@ writes the profile only through the resolved path, so moving a symlink can't red
 
 - **After each unlock** LokiSigner asks the paired coordinator once, in the background, for its
   current `/api/signer-config`. A failed request is only logged; signing continues.
-- **A different pair** opens "Your Loki server changed its signing safety servers" with the saved and
+- **A different pair** opens "Your coordinator changed its signing safety servers" with the saved and
   new fingerprints (short form, full value selectable). **Keep current safety servers** is the
   default and the Escape action and changes nothing; the screen may appear again after a later
   unlock. Like a payment request, it never activates the app and waits for the member to focus it.

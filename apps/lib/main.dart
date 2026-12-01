@@ -131,6 +131,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
   };
   _Page page = _Page.vaults;
   _Page formBack = _Page.vaults;
+  final trail = <(_Page, String?)>[];
   ({Json vault, String attempt})? review;
 
   Json? get vault => vaults.where((v) => v['vault'] == vaultId).firstOrNull;
@@ -187,6 +188,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     generation++;
     open = false;
     page = _Page.vaults;
+    trail.clear();
     review = null;
     vaults = [];
     approvals = [];
@@ -433,6 +435,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     String? id,
     String? attempt,
     String? invite,
+    bool back = false,
   }) async {
     if (!mounted ||
         locking ||
@@ -457,6 +460,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       if (!mounted || locking || epoch != generation) return;
     }
     setState(() {
+      final from = (page, vaultId);
       generation++;
       actionError = dataError = null;
       review = null;
@@ -473,10 +477,37 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       if (invite != null) joinInvite = null;
       joinPrefill = invite;
       if (next == _Page.create || next == _Page.join) formSerial++;
+      if (!back && from != (next, vaultId)) {
+        trail.add(from);
+        if (trail.length > 30) trail.removeAt(0);
+      }
       page = next;
       selection = attempt;
     });
     unawaited(poll());
+  }
+
+  bool get canGoBack =>
+      open &&
+      (review != null ||
+          (page == _Page.history && selection != null) ||
+          page != _Page.vaults);
+
+  /// Header Back, Esc and Cmd-[: close a review or detail first, then return to the
+  /// previous page (All vaults when there is none).
+  void goBack() {
+    if (!canGoBack || busy || hideContent || nativePrompt == true) return;
+    if (review != null) {
+      unawaited(go(page, attempt: selection));
+    } else if (page == _Page.history && selection != null) {
+      setState(() => selection = null);
+    } else {
+      var (previous, id) = trail.isEmpty ? (_Page.vaults, null) : trail.removeLast();
+      if (id != null && !vaults.any((v) => v['vault'] == id)) {
+        (previous, id) = (_Page.vaults, null);
+      }
+      unawaited(go(previous, id: id, back: true));
+    }
   }
 
   Future<void> act(Future<void> Function() perform) async {
@@ -561,6 +592,29 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    final fresh = profile['profile'] == 'fresh';
+    void back() {
+      if (open) {
+        goBack();
+      } else if (enteringLink && !busy) {
+        setState(() {
+          enteringLink = false;
+          pairingLink = '';
+          actionError = null;
+        });
+      }
+    }
+
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.escape): back,
+        const SingleActivator(LogicalKeyboardKey.bracketLeft, meta: true): back,
+      },
+      child: Focus(autofocus: true, child: scaffold(fresh)),
+    );
+  }
+
+  Widget scaffold(bool fresh) {
     final c = context.colors;
     final still =
         hideContent ||
@@ -568,7 +622,6 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
         profile['reduce_motion'] == true ||
         page == _Page.send ||
         (page == _Page.history && selection != null);
-    final fresh = profile['profile'] == 'fresh';
     return Scaffold(
       body: Stack(
         fit: StackFit.expand,
@@ -631,7 +684,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                               crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
                                 Text(
-                                  'Loki server',
+                                  'Coordinator',
                                   style: lokiSans(10, color: c.muted),
                                 ),
                                 Text(
@@ -759,6 +812,16 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
+          if (canGoBack)
+            IconButton(
+              tooltip: 'Back (Esc)',
+              onPressed:
+                  busy || hideContent || waitingForPreview || nativePrompt == true
+                  ? null
+                  : goBack,
+              icon: const Icon(Icons.arrow_back, size: 17),
+            ),
+          const Spacer(),
           if (nativePrompt != true) appearance(),
           Surface(
             radius: 14,
@@ -1022,9 +1085,9 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
         children: [
           LokiHead(
             'Setup',
-            enteringLink ? 'Enter your Loki server' : 'Set up Loki on this Mac',
+            enteringLink ? 'Enter your coordinator' : 'Set up Loki on this Mac',
             enteringLink
-                ? 'Nothing is saved until you confirm the server and your member number. A connection link from the wallet works too.'
+                ? 'The server your group uses to find each other. A connection link from the wallet works too.'
                 : null,
           ),
           Surface(
@@ -1041,11 +1104,11 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                   coordinatorAddressField(),
                 ] else ...[
                   Text(
-                    '01   Connect to a server',
+                    '01   Connect to your coordinator',
                     style: lokiSans(14, weight: 600),
                   ),
                   Text(
-                    'Enter your Loki server’s address.',
+                    'The server your group uses to find each other.',
                     style: lokiSans(12, color: c.muted),
                   ),
                   const Divider(),
@@ -1139,7 +1202,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     spacing: 10,
     children: [
       const Notice(
-        'This Mac didn’t finish joining the Loki server. Enter the server address again, then your passphrase. Loki first tries to finish with this profile. It asks for the same spot again only if the hold on it has expired.',
+        'This Mac didn’t finish joining the coordinator. Enter the server address again, then your passphrase. Loki first tries to finish with this profile. It asks for the same spot again only if the hold on it has expired.',
       ),
       if (enteringLink) coordinatorAddressField(),
       Wrap(
@@ -1203,12 +1266,12 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                       ? 'Opening Loki…'
                       : pairingPending
                       ? 'Finish connecting'
-                      : 'Unlock Loki',
+                      : 'Welcome back',
                   style: lokiSans(26, weight: 600, spacing: -1),
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  'Enter your passphrase to open Loki on this Mac.',
+                  'Your vaults open after you unlock. Unlocking never approves a payment.',
                   style: lokiSans(13, color: c.muted),
                 ),
                 if (hasNativeFeedback) ...[

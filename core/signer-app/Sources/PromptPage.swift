@@ -485,3 +485,40 @@ final class SignerPromptPage: NSView {
 private final class PromptDocument: NSStackView {
     override var isFlipped: Bool { true }
 }
+
+/// Copies the numbered words marked concealed and transient, and clears them after 60 s
+/// unless something else was copied meanwhile.
+final class RecoveryWordsCopyButton: NSButton {
+    private static let idle = "Copy words"
+    private let words: String
+    private var lastCopy = -1
+
+    init(_ words: String) {
+        self.words = words
+        super.init(frame: .zero)
+        title = Self.idle
+        bezelStyle = .rounded
+        target = self
+        action = #selector(copyWords)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    @objc private func copyWords() {
+        let board = NSPasteboard.general
+        let item = NSPasteboardItem()
+        item.setString(words, forType: .string)
+        for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
+            item.setString("", forType: NSPasteboard.PasteboardType(marker))
+        }
+        board.clearContents()
+        board.writeObjects([item])
+        let copied = board.changeCount
+        lastCopy = copied
+        title = "Copied — clears in 60 s"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+            if board.changeCount == copied { board.clearContents() }
+            if self?.lastCopy == copied { self?.title = Self.idle }
+        }
+    }
+}
