@@ -37,7 +37,8 @@ member_bin="$core/target/release/loki_member_app"
 
 echo "== coordinator on :$web_port =="
 private_output "$root/coordinator.log"
-( cd "$web" && export HOSTNAME=localhost PORT="$web_port" PUBLIC_PORT="$web_port" LOKI_REGISTRY="$root/registry.json" \
+roster_token=$(openssl rand -hex 32)
+( cd "$web" && export HOSTNAME=localhost PORT="$web_port" PUBLIC_PORT="$web_port" LOKI_REGISTRY="$root/registry.json" LOKI_ROSTER_TOKEN="$roster_token" \
   LOKI_SIGNUPS_PER_HOUR=16 LOKI_IP_PAIRING_PER_MINUTE=100 LOKI_IP_PAIRING_PER_DAY=1000 \
   && exec node server.js >"$root/coordinator.log" 2>&1 ) &
 echo $! >> "$root/pids"
@@ -64,7 +65,7 @@ done
 
 registered=0
 for _ in {1..75}; do
-  registered=$(curl -sf --max-time 1 "$coordinator/api/members" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)["slots"]))' 2>/dev/null) || registered=0
+  registered=$(curl -sf --max-time 1 -H "Authorization: Bearer $roster_token" "$coordinator/api/members" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)["slots"]))' 2>/dev/null) || registered=0
   [[ $registered == "$members" ]] && break
   sleep 0.4
 done

@@ -95,7 +95,8 @@ for pid in "${relay_pids[@]}"; do wait "$pid"; done
 awk -v a="${relay_pids[0]}" -v b="${relay_pids[1]}" '$0 != a && $0 != b' "$root/pids" >"$root/pids.next"
 mv "$root/pids.next" "$root/pids"
 [[ -d $repo/web/wallet/node_modules ]] || ( cd "$repo/web/wallet" && { npm ci || npm ci --legacy-peer-deps; } )
-( cd "$repo/web/wallet" && LOKI_REGISTRY="$root/registry.json" LOKI_DEV_FAUCET=1 \
+roster_token=$(openssl rand -hex 32)
+( cd "$repo/web/wallet" && LOKI_REGISTRY="$root/registry.json" LOKI_DEV_FAUCET=1 LOKI_ROSTER_TOKEN="$roster_token" \
     LOKI_SIGNUPS_PER_HOUR=16 LOKI_IP_PAIRING_PER_MINUTE=100 LOKI_IP_PAIRING_PER_DAY=1000 \
     exec nohup npx next dev --hostname 127.0.0.1 --port "$web_port" ) >"$root/coordinator.log" 2>&1 &
 echo $! >>"$root/pids"
@@ -109,7 +110,8 @@ api() {
   curl "${args[@]}" "http://127.0.0.1:$((base_port+n))$path"
 }
 clip_is_link() { [[ $(pbpaste) == "http://127.0.0.1:$1/#"* ]]; }
-registered() { curl -sf -m 5 "$coord/api/members" | jq -e --argjson s "$1" 'any(.slots[]; .slot == $s)' >/dev/null; }
+registered() { curl -sf -m 5 "$coord/api/members?slot=$1" | jq -e --argjson s "$1" 'any(.slots[]; .slot == $s)' >/dev/null; }
+roster() { curl -sf -H "Authorization: Bearer $roster_token" "$coord/api/members" | jq -c '[.slots[].slot]'; }
 
 for n in 1 2 3; do
   port=$((base_port+n))
@@ -130,7 +132,7 @@ for n in 1 2 3; do
   wait_for 300 "no session link for member $n on the clipboard; read the LokiSigner alert" clip_is_link "$port"
   ( umask 077; pbpaste | sed 's|.*#||' >"$root/m$n.token" ); printf '' | pbcopy
   wait_for 330 "member $n did not register with the coordinator" registered "$n"
-  echo "member $n paired; roster: $(curl -sf "$coord/api/members" | jq -c '[.slots[].slot]')"
+  echo "member $n paired; roster: $(roster)"
 done
 
 say "create the 2-of-3 vault"
@@ -251,7 +253,7 @@ echo "confirmed at height $(jq -r .mined_height <<<"$out")"
 echo "balance after: $(balance) zat"
 
 say "PASS"
-echo "roster: $(curl -sf "$coord/api/members" | jq -c '[.slots[].slot]')"
+echo "roster: $(roster)"
 echo "vault: $vault"
 echo "address: $address"
 echo "txid: $txid"

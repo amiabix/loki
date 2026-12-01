@@ -10,11 +10,12 @@ test('unlocking a registered browser signer remembers its roster slot', async ()
   const originalUnlock = signer.unlock, originalFetch = globalThis.fetch;
   signer.unlock = async () => ({ profile: { id, name: 'Browser member' }, persisted: false });
   globalThis.fetch = async (url) => {
-    assert.equal(url, '/api/members');
+    const key = /^\/api\/members\?signing_pubkey=([0-9a-f]{64})$/.exec(url)?.[1];
+    assert(key, 'only the own-row lookup is fetched');
     return Response.json({ slots: [
       { slot: 1, signing_pubkey: 'cd'.repeat(32), relay_pubkey: '11'.repeat(32), advertise_url: 'http://127.0.0.1:3601' },
       { slot: 4, signing_pubkey: id, relay_pubkey: '22'.repeat(32), advertise_url: '' },
-    ] });
+    ].filter((m) => m.signing_pubkey === key) });
   };
   try {
     await unlock({ method: 'platform' });

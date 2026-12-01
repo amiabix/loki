@@ -120,16 +120,21 @@ does not invalidate the key.
 | Old | Old | Paste the private link displayed by LokiSigner. |
 | New | Old | The wallet still offers the paste flow for an older app. |
 | Old | New | First pairing shows a refusal; a saved profile opens with a registration warning and retries. The old wallet offers only paste, and the new app has no link to paste. |
-| New | New | Select the member slot, choose **Connect LokiSigner**, and compare the code before allowing. |
+| New | New | In LokiSigner choose **Status…** → **Copy Browser Connect Code**, paste it in the wallet, choose **Connect LokiSigner**, and compare the code before allowing. |
+
+A LokiSigner built before the browser connect code cannot connect a tab to the new wallet;
+update it.
 
 `loki_member_app` and `LokiSigner serve` still use their printed pairing link. Once a new
 LokiSigner has registered, **do not roll back the coordinator** without removing the roster
 rows containing `lokisigner_url`. The old coordinator rejects those rows as an “unexpected
 registration field,” breaking `/api/members` for everyone, not just those slots.
 
-The signed `lokisigner_url` roster field tells everyone who can read `/api/members` that the
-slot uses LokiSigner and which local port it currently listens on. The field is separate
-from the peer endpoint and contains no tab token. If your browser allows local network
+The signed `lokisigner_url` roster field is no longer visible to every reader: `/api/members`
+returns a row only to a lookup by its signing key, or the full roster to the operator's
+`LOKI_ROSTER_TOKEN`. The wallet learns the port from the browser connect code you paste,
+base64url JSON `{v:1, coordinator, slot, signing_pubkey, relay_pubkey, lokisigner_url}`,
+which holds no secrets. The field is separate from the peer endpoint and contains no tab token. If your browser allows local network
 requests, another website may be able to tell that LokiSigner is running. Four ceremony
 routes accept requests from other origins so browser signers can join a vault, but require
 a valid invite to take part. Their replies can also reveal whether the profile is locked.

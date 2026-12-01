@@ -737,7 +737,7 @@ private func nativeNotice(_ kind: UnsafePointer<CChar>?, _ message: UnsafePointe
             }
             let alert = NSAlert()
             alert.messageText = event == "ready" ? "LokiSigner is running" : "Vault restored"
-            let connect = "On this Mac, choose Connect LokiSigner in the wallet. If the wallet only offers to paste a link, ask the coordinator to update it. Keep LokiSigner running to approve and sign."
+            let connect = "To connect a wallet tab, choose Status… in LokiSigner, copy the browser connect code, and paste it in the wallet. If the wallet only offers to paste a link, ask the coordinator to update it. Keep LokiSigner running to approve and sign."
             alert.informativeText = event == "restore-pending"
                 ? "Your vault is saved on this Mac. LokiSigner will keep trying to reconnect, without your recovery words.\n\n\(connect)"
                 : connect

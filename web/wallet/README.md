@@ -112,17 +112,25 @@ coordinator + frostd. Payment review/approve are wired through `request()` the s
 
 ## Registry and limits
 
-`/api/members` returns only public roster rows: `{slot, signing_pubkey, relay_pubkey,
-advertise_url, lokisigner_url?}`. The optional signed `lokisigner_url` field tells everyone
-reading `/api/members` that the slot uses LokiSigner and which loopback port it currently
-listens on. It is not a capability. Deploy this coordinator and wallet before updating
+`GET /api/members` does not publish the roster:
+
+- `?signing_pubkey=<lowercase hex>` returns that member's row only:
+  `{slot, signing_pubkey, relay_pubkey, advertise_url, lokisigner_url?}`.
+- `?slot=<1..16>` returns `{"slots":[{"slot":n}]}` if the slot is registered, else `{"slots":[]}`.
+- No parameter returns the full roster only with `Authorization: Bearer $LOKI_ROSTER_TOKEN`
+  (set that variable on the coordinator; unset means nobody can read it). Otherwise it returns
+  `{"slots":[]}` with 200, so reachability probes still work. Both parameters together → 400.
+
+A wallet tab connects to LokiSigner with the **browser connect code** shown by Loki on that Mac
+(LokiSigner: **Status…**; Loki app: **Vault addresses**). The code is base64url JSON
+`{v:1, coordinator, slot, signing_pubkey, relay_pubkey, lokisigner_url}` and holds no secrets.
+The wallet accepts it only for its own origin and a loopback `lokisigner_url`, and only if
+`?signing_pubkey=` returns the same slot, relay key and `lokisigner_url`. The signed
+`lokisigner_url` is not a capability. Deploy this coordinator and wallet before updating
 LokiSigner; see the [version matrix](../../core/signer-app/README.md#build-and-pair). A visited
 website can use the port and the open ceremony routes to learn whether LokiSigner is running,
 subject to local network permission.
 Safari may block the wallet's loopback request; this has not been verified.
-
-Native setup and recovery use `GET /api/members?signing_pubkey=<lowercase hex>` to look up
-at most one public row without downloading the roster.
 
 The coordinator stores the roster, device generations, recent sign-up times, and challenges in one owner-only
 snapshot at `.access.json` (or `LOKI_REGISTRY`). Before upgrading, stop all old coordinator
