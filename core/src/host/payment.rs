@@ -985,6 +985,9 @@ fn fetch_control(st: &AppState, vault: &str, v: &Vault, target: Option<(&FrostdT
 fn apply_control(st: &AppState, data: &Path, pass: &str, vault: &str, v: &Vault, batches: Vec<ControlBatch>,
     unopened: &mut Vec<(Uuid, Pending)>,
 ) -> Result<(), String> {
+    // A proposer re-sends its notice while it waits, so a member back from a lock can drain
+    // hundreds of copies at once; log each (attempt, kind, member) once per pass.
+    let mut logged = std::collections::HashSet::new();
     for ControlBatch { session, proposer, messages } in batches {
         if st.is_stopping() { return Err("profile is locked".into()); }
         for pending in messages {
@@ -1022,7 +1025,9 @@ fn apply_control(st: &AppState, data: &Path, pass: &str, vault: &str, v: &Vault,
                 continue;
             }
             if let Some(kind @ ("intent" | "approval" | "start" | "failed" | "cancelled" | "signed" | "broadcast" | "confirmed")) = body["kind"].as_str() {
-                eprintln!("payment {}: frostd received {kind} from member {}", incoming.attempt, peer.id);
+                if logged.insert((incoming.attempt.clone(), kind.to_owned(), peer.id)) {
+                    eprintln!("payment {}: frostd received {kind} from member {}", incoming.attempt, peer.id);
+                }
             }
             match read_payment(data, pass, vault, &incoming.attempt) {
                 Ok(mut p) => {
