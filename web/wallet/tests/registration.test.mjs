@@ -323,6 +323,6 @@ test('GET /api/members shows the full roster only to the operator token; others 
   assert.equal(query('signing_pubkey=AB').status, 400);
   assert.deepEqual(query('slot=2'), { status: 200, body: { slots: [{ slot: 2 }] } });
   assert.deepEqual(query('slot=3'), empty);
-  for (const bad of ['0', '17', '-1', '2.0', '02x', '', '1e1']) assert.equal(query(`slot=${bad}`).status, 400, bad);
+  for (const bad of ['0', '4294967296', '-1', '2.0', '02x', '', '1e1']) assert.equal(query(`slot=${bad}`).status, 400, bad);
   assert.equal(query(`slot=2&signing_pubkey=${'11'.repeat(32)}`, 'Bearer operator-secret').status, 400);
 });

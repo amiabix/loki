@@ -15,7 +15,7 @@ enum SignerStartFailure: Error, Equatable {
     static func renewalRefusal(_ code: Int32) -> String {
         switch code {
         case 15: return "Your coordinator is limiting new connections right now. Try again later."
-        case 16: return "Your coordinator has no free member spot right now. Try again later, or ask whoever runs it."
+        case 16: return "Your coordinator is full or has too many connections waiting right now. Try again in a few minutes, or ask whoever runs it."
         case 17: return "Another member already took this spot. Remove this profile and connect again with your coordinator address."
         case 20: return "Your coordinator is holding this member spot right now. Wait two minutes for the hold to end, then connect again with your coordinator address. This profile can still finish."
         case 18: return "Loki couldn’t reach your coordinator to renew this Mac’s hold. Check your internet connection, then connect again with your coordinator address."

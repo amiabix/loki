@@ -65,7 +65,20 @@ done
 
 registered=0
 for _ in {1..75}; do
-  registered=$(curl -sf --max-time 1 -H "Authorization: Bearer $roster_token" "$coordinator/api/members" | python3 -c 'import sys,json;print(len(json.load(sys.stdin)["slots"]))' 2>/dev/null) || registered=0
+  registered=$(LOKI_ROSTER_TOKEN="$roster_token" python3 - "$coordinator" <<'PY' 2>/dev/null
+import json, os, sys, urllib.request
+url, total, after = sys.argv[1] + "/api/members", 0, None
+headers = {"Authorization": "Bearer " + os.environ["LOKI_ROSTER_TOKEN"]}
+while True:
+    request = urllib.request.Request(url + ("" if after is None else f"?after={after}"), headers=headers)
+    page = json.load(urllib.request.urlopen(request, timeout=1))
+    total += len(page["slots"])
+    after = page.get("next")
+    if after is None:
+        break
+print(total)
+PY
+) || registered=0
   [[ $registered == "$members" ]] && break
   sleep 0.4
 done

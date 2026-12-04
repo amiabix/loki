@@ -6,7 +6,6 @@ use zeroize::Zeroizing;
 
 use super::diagnostics::PairingRefusal;
 use super::state::{write_native_key_scope, Config, Session, Shared};
-use crate::member_state::MAX_MEMBERS;
 use crate::signer::device_auth::{verify_device_signature, DeviceRegistry};
 use crate::state::MemberDir;
 use crate::transport::read_bounded;
@@ -77,7 +76,10 @@ impl RegistrationConfig {
     }
 }
 
-pub(super) fn valid_slot(slot: u32) -> bool { (1..=u32::from(MAX_MEMBERS)).contains(&slot) }
+/// A coordinator slot is the member's number in the coordinator's directory, which has no
+/// member cap. It is never a vault member id: each vault numbers its own members 1..=N at
+/// setup (see `ceremony::create` and `ceremony::join`).
+pub(super) fn valid_slot(slot: u32) -> bool { slot >= 1 }
 
 fn lowercase_key(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -775,7 +777,7 @@ pub(super) async fn request_pairing_link(origin: &str, slot: Option<u32>, develo
         let json = body.and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok());
         return Err(match json.as_ref().and_then(|json| json["error"].as_str()) {
             Some(SIGNUP_LIMIT | IP_LIMIT) => PairingRefusal::RateLimited,
-            Some("no free slot (1..16)" | "too many pending registrations") => PairingRefusal::SlotsFull,
+            Some("no free slot" | "too many pending registrations") => PairingRefusal::SlotsFull,
             Some("slot already registered or reserved") => PairingRefusal::SlotHeld,
             _ if status == reqwest::StatusCode::TOO_MANY_REQUESTS => PairingRefusal::RateLimited,
             _ if status.is_server_error() => PairingRefusal::Unreachable,

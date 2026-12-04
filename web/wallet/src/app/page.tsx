@@ -732,7 +732,7 @@ function AccountNumber() {
     } catch (e) { setErr((e as Error).message); }
     finally { setBusy(false); }
   };
-  if (id) return <p className="mb-5 text-xs text-muted">Account number: <span className="select-all font-mono">{id}</span> · Your public roster slot in this vault.</p>;
+  if (id) return <p className="mb-5 text-xs text-muted">Coordinator slot: <span className="select-all font-mono">{id}</span> · Your number in this coordinator&apos;s member directory. Each vault numbers its members separately.</p>;
   return <div className="mb-5">
     <Btn variant="ghost" disabled={busy} onClick={register}>{busy ? "Registering…" : "Register this signer with the coordinator"}</Btn>
     <ErrMsg msg={err} />

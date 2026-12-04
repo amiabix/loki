@@ -544,7 +544,7 @@ private func nativeConfirmRoster(_ summary: UnsafePointer<CChar>?) -> Int32 {
         let policyNumber = r.column([r.label("\(threshold) of \(members)", size: 26, weight: .semibold, mono: true),
                                      r.label("Approvals needed", size: 12, tone: r.muted, mono: true)], spacing: 4)
         let slotNumber = r.column([r.label(String(format: "%02d", member), size: 26, weight: .semibold, mono: true),
-                                   r.label("Your member number", size: 12, tone: r.muted, mono: true)], spacing: 4)
+                                   r.label("Your member number in this vault", size: 12, tone: r.muted, mono: true)], spacing: 4)
         let facts = NSStackView(views: [policyNumber, slotNumber])
         facts.distribution = .fillEqually
         let policy = r.card("Vault rules", [facts,
@@ -1356,7 +1356,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             return
         }
         let alert = NSAlert()
-        alert.messageText = slot.map { "Pair this device with slot \($0)?" } ?? "Restore with this coordinator?"
+        alert.messageText = slot.map { "Pair this device with coordinator slot \($0)?" } ?? "Restore with this coordinator?"
         alert.informativeText = "Coordinator: \(origin)\n\nOnly continue if this is the coordinator you intended. LokiSigner then asks it for the signer configuration and shows it to you before anything is saved."
         alert.addButton(withTitle: "Continue")
         alert.addButton(withTitle: "Cancel")
@@ -1604,7 +1604,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         } else {
             let alert = NSAlert()
             let endpoints = configurationText(config)
-            alert.messageText = link == nil ? "Unlock your paired signer" : "Pair this device with slot \(slot)?"
+            alert.messageText = link == nil ? "Unlock your paired signer" : "Pair this device with coordinator slot \(slot)?"
             alert.informativeText = link == nil
                 ? "\(endpoints)\nFor a new device, cancel and open a pairing link from the wallet. Your passphrase stays in this app."
                 : "\(endpoints)\nCreate or unlock your local profile below. These values are saved once it unlocks."
@@ -1741,7 +1741,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             let r = SignerReview.self
             presentPrompt(SignerReview(section: "Recovery · new profile", title: "Review the coordinator’s settings",
                 intro: "Check the network and servers before you choose your backup file.", content: [
-                    r.origin("Original coordinator", config["coordinator"] as? String ?? "", "Testnet · Your member number comes from your backup and the coordinator’s member list."),
+                    r.origin("Original coordinator", config["coordinator"] as? String ?? "", "Testnet · Your coordinator member number comes from your backup and the coordinator’s member list."),
                     r.card("Services from your coordinator", endpointRows(config)),
                 ] + launchOverrideNotice(config), hint: "Continue opens the macOS file picker.", actions: ["Continue", "Cancel"], primary: 0), completion: next)
             return

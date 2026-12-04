@@ -158,7 +158,7 @@ test('a connect code must match the roster and name a loopback LokiSigner; a ref
     await assert.rejects(connect(connectCode(invalid)), /valid LokiSigner loopback address/);
   }
   for (const bad of ['', 'not a code!', connectCode(current, { v: 2 }), connectCode(current, { coordinator: 'https://other.example' }),
-    connectCode(current, { slot: 17 }), connectCode(current, { signing_pubkey: 'AB'.repeat(32) }), connectCode(current, { extra: 1 }),
+    connectCode(current, { slot: 4294967296 }), connectCode(current, { signing_pubkey: 'AB'.repeat(32) }), connectCode(current, { extra: 1 }),
     Buffer.from('[]').toString('base64url')]) {
     await assert.rejects(connect(bad), /connect code/, bad);
   }

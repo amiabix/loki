@@ -207,7 +207,7 @@ function retryIn(header: string | null): string {
 const PAIRING_REFUSALS: [string, (wait: string) => string][] = [
   ["This coordinator has reached its sign-up limit", (wait) => `This coordinator has reached its sign-up limit for this hour. Try again ${wait}.`],
   ["Too many pairing requests", (wait) => `Too many pairing requests from this network. Try again ${wait}.`],
-  ["no free slot", () => "All 16 member slots on this coordinator are taken."],
+  ["no free slot", () => "This coordinator is full: its operator caps the number of members."],
   ["too many pending registrations", () => "The coordinator has too many pairing links waiting. Try again in two minutes."],
   ["registration is busy", () => "The coordinator is busy registering another member. Try again in a moment."],
   ["expected an HTTPS origin", () => "This coordinator issues pairing links only over HTTPS. Open the wallet at its HTTPS address and try again."],
