@@ -48,13 +48,14 @@ function entry(path) {
   return e;
 }
 
-export function opfsRead(path) {
+export function opfsRead(path, maxBytes) {
   const e = entry(path);
   if (!e.h) return null;
   const size = e.h.getSize();
   if (size === 0) return null;
+  if (maxBytes !== undefined && size > maxBytes) throw new Error("signer file exceeds its byte limit");
   const buf = new Uint8Array(size);
-  e.h.read(buf, { at: 0 });
+  if (e.h.read(buf, { at: 0 }) !== size) throw new Error("short signer file read");
   return buf;
 }
 
@@ -70,7 +71,7 @@ export function opfsWrite(path, bytes, create_new) {
   }
   if (create_new && e.h.getSize() > 0) return;
   e.h.truncate(0);
-  e.h.write(bytes, { at: 0 });
+  if (e.h.write(bytes, { at: 0 }) !== bytes.length) throw new Error("short signer file write");
   e.h.flush();
   e.size = bytes.length;
 }

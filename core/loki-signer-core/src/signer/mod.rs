@@ -57,7 +57,7 @@ pub fn opfs_put(path: &str, bytes: &[u8], create_new: bool) -> Result<(), String
 #[cfg(target_arch = "wasm32")]
 pub fn opfs_get(path: &str) -> Result<Option<Vec<u8>>, String> {
     let (dir, name) = opfs_split(path)?;
-    match durable::read_file(dir, name) {
+    match durable::read_file(dir, name, None) {
         Ok(b) => Ok(Some(b)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),

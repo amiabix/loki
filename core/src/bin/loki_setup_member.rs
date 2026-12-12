@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process, thread,
     time::{Duration, Instant},
@@ -32,10 +32,12 @@ fn passphrase(path: &Path) -> Result<String, String> {
 }
 
 fn secret_file(path: &Path) -> Result<String, String> {
+    const MAX_SECRET_FILE_BYTES: u64 = 4096;
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if fs::metadata(path)
+        if file.metadata()
             .map_err(|e| e.to_string())?
             .permissions()
             .mode()
@@ -45,7 +47,11 @@ fn secret_file(path: &Path) -> Result<String, String> {
             return Err("passphrase file must be owner-only (mode 0600)".into());
         }
     }
-    let pass = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut pass = zeroize::Zeroizing::new(String::new());
+    file.take(MAX_SECRET_FILE_BYTES + 1).read_to_string(&mut pass).map_err(|e| e.to_string())?;
+    if pass.len() as u64 > MAX_SECRET_FILE_BYTES {
+        return Err("secret file exceeds its byte limit".into());
+    }
     let pass = pass.trim_end_matches(['\r', '\n']);
     if pass.is_empty() {
         return Err("empty passphrase".into());

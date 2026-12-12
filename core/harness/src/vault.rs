@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use loki_poc::member_state::valid_policy;
+use loki_poc::member_state::{valid_policy, MAX_MEMBERS};
 use loki_poc::signer::backup::BackupArtifact;
 use loki_poc::signer::coordination::{
     drive_to_signed_pczt, member_dkg_step, relay_dkg, PaymentIntent, QuorumMember,
@@ -23,6 +23,8 @@ use crate::secret::SecretString;
 
 const ORIGIN: &str = "https://coordinator.test";
 const VAULT: [u8; 32] = [0x5a; 32];
+// Allow multiple rounds of messages even if a recipient has not drained the previous one.
+const MAX_QUEUED_PER_RECIPIENT: usize = 4 * MAX_MEMBERS as usize;
 
 #[derive(Debug)]
 pub struct Measurements {
@@ -72,6 +74,9 @@ impl Transport for MemoryTransport {
     }
 
     fn send(&self, channel: &Uuid, to: &[Peer], message: &Outbound) -> Result<(), String> {
+        if to.len() > usize::from(MAX_MEMBERS) {
+            return Err("too many relay recipients".into());
+        }
         let bytes = message.to_bytes().map_err(|e| e.to_string())?;
         let mut sessions = self.relay.0.lock().unwrap();
         let queue = sessions.get_mut(channel).ok_or("unknown session")?;
@@ -88,6 +93,14 @@ impl Transport for MemoryTransport {
             .any(|(peer, _)| *peer != queue.coordinator && !queue.peers.contains(peer))
         {
             return Err("recipient is outside session".into());
+        }
+        for (i, recipient) in recipients.iter().enumerate() {
+            if recipients[..i].contains(recipient) {
+                return Err("repeated relay recipient".into());
+            }
+            if queue.inboxes.get(recipient).is_some_and(|items| items.len() >= MAX_QUEUED_PER_RECIPIENT) {
+                return Err("relay inbox is full".into());
+            }
         }
         for &(peer, coordinator) in &recipients {
             queue
