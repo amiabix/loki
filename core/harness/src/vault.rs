@@ -23,8 +23,6 @@ use crate::secret::SecretString;
 
 const ORIGIN: &str = "https://coordinator.test";
 const VAULT: [u8; 32] = [0x5a; 32];
-// Allow multiple rounds of messages even if a recipient has not drained the previous one.
-const MAX_QUEUED_PER_RECIPIENT: usize = 4 * MAX_MEMBERS as usize;
 
 #[derive(Debug)]
 pub struct Measurements {
@@ -54,6 +52,9 @@ impl Transport for MemoryTransport {
     type Channel = Uuid;
 
     fn open(&mut self, peers: &[Peer], _: u8) -> Result<Uuid, String> {
+        if peers.len() > usize::from(MAX_MEMBERS) {
+            return Err("too many relay peers".into());
+        }
         let id = Uuid::new_v4();
         let session = SessionQueues {
             coordinator: self.me.0,
@@ -94,11 +95,15 @@ impl Transport for MemoryTransport {
         {
             return Err("recipient is outside session".into());
         }
+        // Before the coordinator drains a pass, every member may replay one
+        // round-one packet, n-1 round-two packets, a certificate and a backup receipt.
+        let peers = queue.peers.len();
+        let max_queued = peers * (peers + 2);
         for (i, recipient) in recipients.iter().enumerate() {
             if recipients[..i].contains(recipient) {
                 return Err("repeated relay recipient".into());
             }
-            if queue.inboxes.get(recipient).is_some_and(|items| items.len() >= MAX_QUEUED_PER_RECIPIENT) {
+            if queue.inboxes.get(recipient).is_some_and(|items| items.len() >= max_queued) {
                 return Err("relay inbox is full".into());
             }
         }
