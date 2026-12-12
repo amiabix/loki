@@ -101,6 +101,7 @@ function browserSigner(origin: string): SignerModule {
   const lifetime = new AbortController();
   let seq = 0;
   let failure: ApiError | undefined;
+  let locking: Promise<void> | undefined;
   const { promise: loaded, resolve: ready, reject: notReady } = Promise.withResolvers<void>();
   const startup = setTimeout(() => fail(new ApiError(`The signer at ${origin} did not load. Try again.`, 503)), 15_000);
   loaded.catch(() => {});
@@ -134,8 +135,9 @@ function browserSigner(origin: string): SignerModule {
   async function call<T>(op: string, params?: unknown): Promise<T> {
     await loaded;
     if (failure) throw failure;
-    if (op !== "lock" && pending.size >= MAX_PENDING_CALLS) {
-      throw new ApiError("The browser signer is busy. Try again.", 429);
+    if (op !== "lock") {
+      if (locking) throw new ApiError("Unlock your signer", 401);
+      if (pending.size >= MAX_PENDING_CALLS) throw new ApiError("The browser signer is busy. Try again.", 429);
     }
     const id = ++seq;
     return new Promise<T>((resolve, reject) => {
@@ -152,22 +154,25 @@ function browserSigner(origin: string): SignerModule {
     hasSigner: async () => checkShare(await call<boolean>("has")),
     createSigner: async ({ name, method }) => opened(await call<SignerSession>("create", { name, method })),
     unlock: async ({ method }) => opened(await call<SignerSession>("unlock", { method })),
-    async lock() {
-      try { await call("lock"); }
-      finally { fail(new ApiError("Unlock your signer", 401)); }
+    lock() {
+      return locking ??= call<void>("lock").finally(() => fail(new ApiError("Unlock your signer", 401)));
     },
     async enroll(coordinatorOrigin?: string): Promise<EnrolledMember> {
       if (coordinatorOrigin && coordinatorOrigin !== window.location.origin) {
         throw new ApiError("The signer registers only with this wallet's coordinator", 400);
       }
       const origin = window.location.origin;
-      const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(30_000)]);
-      const enrollment = await call<Record<string, string>>("enroll-begin");
-      const reply = await postJson<{ challenge: string; replacement_generation?: number; relay_challenge_pubkey: string }>(`${origin}/api/members/challenge`, enrollment, signal);
-      const proof = await call<{ signature: string; replacement_authorization?: string; relay_proof: string }>("enroll-sign", reply);
-      signal.throwIfAborted();
-      const { member } = await postJson<{ member: EnrolledMember }>(`${origin}/api/members`, { ...enrollment, challenge: reply.challenge, ...proof }, signal);
-      return member;
+      // A stuck worker call counts against the same deadline as the HTTP requests.
+      const deadline = setTimeout(() => fail(new ApiError("Signer registration timed out. Unlock it and try again.", 504)), 30_000);
+      try {
+        const enrollment = await call<Record<string, string>>("enroll-begin");
+        const reply = await postJson<{ challenge: string; replacement_generation?: number; relay_challenge_pubkey: string }>(`${origin}/api/members/challenge`, enrollment, lifetime.signal);
+        const proof = await call<{ signature: string; replacement_authorization?: string; relay_proof: string }>("enroll-sign", reply);
+        const { member } = await postJson<{ member: EnrolledMember }>(`${origin}/api/members`, { ...enrollment, challenge: reply.challenge, ...proof }, lifetime.signal);
+        return member;
+      } finally {
+        clearTimeout(deadline);
+      }
     },
     async request<T>(pathAndQuery: string, body?: unknown): Promise<T> {
       const [path, query] = pathAndQuery.split("?");
