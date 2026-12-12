@@ -402,8 +402,11 @@ pub unsafe extern "C" fn loki_member_app_wallet_request(path: *const std::ffi::c
         let invalid = || serde_json::json!({ "status": 400, "data": { "error": "invalid wallet request" } });
         if path.is_null() { return invalid(); }
         let Ok(path) = std::ffi::CStr::from_ptr(path).to_str() else { return invalid(); };
+        if path.is_empty() || path.len() > 256 { return invalid(); }
         let body = if body.is_null() { None } else {
-            let Ok(value) = serde_json::from_slice(std::ffi::CStr::from_ptr(body).to_bytes()) else { return invalid(); };
+            let bytes = std::ffi::CStr::from_ptr(body).to_bytes();
+            if bytes.len() > 1024 * 1024 { return invalid(); }
+            let Ok(value) = serde_json::from_slice(bytes) else { return invalid(); };
             Some(value)
         };
         crate::host::native_wallet_request(path, body, export == 1)
