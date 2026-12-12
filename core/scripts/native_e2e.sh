@@ -58,8 +58,9 @@ hostport=${lwd#*://}; hostport=${hostport%%/*}
 nc -z -w 5 "${hostport%:*}" "${hostport##*:}" 2>/dev/null || fail "lightwalletd $lwd is not reachable"
 if [[ $network == regtest ]]; then
   rpc_call() { curl -sf -m 30 -H 'Content-Type: application/json' -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":${2:-[]}}" "$rpc"; }
-  branch=$(rpc_call getblockchaininfo | jq -r '.result.consensus.nextblock') || fail "no regtest node at $rpc; start THS v0.3.0 first (ths --name loki start --no-open)"
-  [[ $branch == 37a5165b ]] || fail "the regtest node is on branch $branch, but LokiSigner signs regtest payments for NU6.3 (37a5165b). THS v0.4+ activates NU7; use THS v0.3.0."
+  start_ths='ths --name loki start --nu7-height 1000000 --no-open'
+  branch=$(rpc_call getblockchaininfo | jq -r '.result.consensus.nextblock') || fail "no regtest node at $rpc; start THS v0.5.0 with: $start_ths"
+  [[ $branch == 37a5165b ]] || fail "the regtest node is on branch $branch, but LokiSigner signs regtest payments for NU6.3 (37a5165b). Start a fresh THS v0.5.0 instance with: $start_ths"
   mine() { rpc_call generate "[$1]" >/dev/null || fail "mining $1 blocks failed"; }
 fi
 for port in 39301 39302 "$web_port" $((base_port+1)) $((base_port+2)) $((base_port+3)); do
