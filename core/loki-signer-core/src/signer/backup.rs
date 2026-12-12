@@ -211,6 +211,11 @@ fn validate_material(material: BackupMaterial, vault_id: &[u8; 32]) -> Result<Ba
     if &material.vault_id != vault_id {
         return Err("backup is for a different vault".into());
     }
+    if !crate::member_state::valid_policy(material.threshold, usize::from(material.members))
+        || !(1..=material.members).contains(&material.member_id)
+    {
+        return Err("backup has an invalid vault policy or member number".into());
+    }
     let share = frost::keys::KeyPackage::deserialize(&material.key_package)
         .map_err(|e| format!("backup share does not parse: {e}"))?;
     let public = frost::keys::PublicKeyPackage::deserialize(&material.public_package)

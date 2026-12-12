@@ -9,20 +9,14 @@ pub const TAG_LEN: usize = 16;
 pub const LENGTH_PREFIX_LEN: usize = 4;
 pub const PADDING_BLOCK_LEN: usize = 1024;
 pub const MAX_WIRE_LEN: usize = 65536;
+const ENVELOPE_OVERHEAD: usize = HEADER_LEN + TAG_LEN + LENGTH_PREFIX_LEN;
+const _: () = assert!(MAX_WIRE_LEN % PADDING_BLOCK_LEN == 0 && ENVELOPE_OVERHEAD < PADDING_BLOCK_LEN);
 
 pub fn padded_wire_length(record_len: usize) -> WireResult<usize> {
-    let raw = record_len
-        .checked_add(HEADER_LEN + TAG_LEN + LENGTH_PREFIX_LEN)
-        .ok_or(WireError::Bounds)?;
-    let padded = raw
-        .checked_add(PADDING_BLOCK_LEN - 1)
-        .ok_or(WireError::Bounds)?
-        / PADDING_BLOCK_LEN
-        * PADDING_BLOCK_LEN;
-    if padded > MAX_WIRE_LEN {
+    if record_len > MAX_WIRE_LEN - ENVELOPE_OVERHEAD {
         return Err(WireError::Bounds);
     }
-    Ok(padded)
+    Ok((record_len + ENVELOPE_OVERHEAD).div_ceil(PADDING_BLOCK_LEN) * PADDING_BLOCK_LEN)
 }
 
 pub fn validate_wire(wire: &[u8]) -> WireResult<()> {

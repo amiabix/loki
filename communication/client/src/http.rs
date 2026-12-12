@@ -24,6 +24,7 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 const MAX_CONTROL: usize = 4096;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
 struct PublicDns;
 
@@ -188,7 +189,8 @@ impl RelayHttp {
             .no_brotli()
             .no_deflate()
             .no_zstd()
-            .timeout(Duration::from_secs(10))
+            // Includes reading the bounded body, not just receiving its headers.
+            .timeout(REQUEST_DEADLINE)
     }
     async fn control(
         &self,

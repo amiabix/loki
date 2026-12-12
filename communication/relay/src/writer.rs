@@ -17,7 +17,10 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 pub const WRITER_QUEUE_CAPACITY: usize = 64;
-const FRESH_QUEUE_LIMIT: usize = 62;
+// Fresh puts must leave room for retries and control commands.
+const RESERVED_WRITER_SLOTS: usize = 2;
+const FRESH_QUEUE_LIMIT: usize = WRITER_QUEUE_CAPACITY - RESERVED_WRITER_SLOTS;
+const _: () = assert!(RESERVED_WRITER_SLOTS > 0 && FRESH_QUEUE_LIMIT > 0);
 const CLASSIFY_QUEUE_CAPACITY: usize = 32;
 const CLASSIFY_TIMEOUT: Duration = Duration::from_secs(10);
 

@@ -4,8 +4,7 @@
 //! Two backends behind one `pub(crate)` API, chosen by target:
 //! - **native** (`cfg(not(wasm32))`): `std::fs`. Every write goes to a temporary file that
 //!   is fsync'd before it is linked or renamed into place, and the directory is fsync'd
-//!   afterwards. This is the audited path and is byte-for-byte unchanged from before the
-//!   wasm split.
+//!   afterwards. Reads can enforce a file-specific byte limit on either backend.
 //! - **wasm** (`cfg(wasm32)`): OPFS `FileSystemSyncAccessHandle`s via the `js/opfs_fs.js`
 //!   worker glue. Reads/writes/flush are synchronous (the signer runs in a Web Worker), so
 //!   the signing/DKG core stays synchronous and the nonce invariant "persist+flush BEFORE
@@ -19,7 +18,7 @@
 mod backend {
     use std::{
         fs,
-        io::{self, Write},
+        io::{self, Read, Write},
         path::Path,
     };
 
@@ -65,8 +64,21 @@ mod backend {
         fs::File::open(dir)?.sync_all()
     }
 
-    pub(crate) fn read_file(dir: &Path, name: &str) -> io::Result<Vec<u8>> {
-        fs::read(dir.join(name))
+    pub(crate) fn read_file(dir: &Path, name: &str, limit: Option<u32>) -> io::Result<Vec<u8>> {
+        let path = dir.join(name);
+        let Some(limit) = limit else { return fs::read(path) };
+        let file = fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        let too_large = || io::Error::new(io::ErrorKind::InvalidData, "signer file exceeds its byte limit");
+        if size > u64::from(limit) {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.take(u64::from(limit) + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > limit as usize {
+            return Err(too_large());
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn file_exists(dir: &Path, name: &str) -> bool {
@@ -110,7 +122,7 @@ mod backend {
     #[wasm_bindgen(module = "/js/opfs_fs.js")]
     extern "C" {
         #[wasm_bindgen(js_name = opfsRead, catch)]
-        fn js_read(path: &str) -> Result<Option<Vec<u8>>, JsValue>;
+        fn js_read(path: &str, limit: Option<u32>) -> Result<Option<Vec<u8>>, JsValue>;
         #[wasm_bindgen(js_name = opfsWrite, catch)]
         fn js_write(path: &str, bytes: &[u8], create_new: bool) -> Result<(), JsValue>;
         #[wasm_bindgen(js_name = opfsRemove, catch)]
@@ -137,8 +149,8 @@ mod backend {
     pub(crate) fn remove_durable(dir: &Path, name: &str) -> io::Result<()> {
         js_remove(&key(dir, name)).map_err(err)
     }
-    pub(crate) fn read_file(dir: &Path, name: &str) -> io::Result<Vec<u8>> {
-        match js_read(&key(dir, name)).map_err(err)? {
+    pub(crate) fn read_file(dir: &Path, name: &str, limit: Option<u32>) -> io::Result<Vec<u8>> {
+        match js_read(&key(dir, name), limit).map_err(err)? {
             Some(b) => Ok(b),
             None => Err(io::Error::from(io::ErrorKind::NotFound)),
         }

@@ -44,6 +44,8 @@ server ever holds a share.
 The browser signer runs the same signer core compiled to WebAssembly, on a separate origin
 from the wallet, and whoever controls the site that serves it could capture the share.
 
+See [Loki's style and test guide](docs/tigerstyle.md) for operation budgets and disposable wallet checks.
+
 ## A payment, end to end
 
 1. A member proposes a payment in the wallet.

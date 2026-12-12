@@ -22,6 +22,7 @@ web_port=${WEB_PORT:-3001}
 base_port=${BASE_PORT:-3601}
 coordinator="http://localhost:$web_port"
 [[ $members =~ ^([3-9]|1[0-6])$ ]] || launch_error "MEMBERS must be in 3..16"
+[[ $threshold =~ ^([2-9]|1[0-5])$ ]] && (( threshold < members )) || launch_error "THRESHOLD must be in 2..MEMBERS-1"
 
 mkdir -p -- "$(dirname -- "$root")"
 mkdir -- "$root" || launch_error "the stack requires a new root: $root"
@@ -67,16 +68,11 @@ registered=0
 for _ in {1..75}; do
   registered=$(LOKI_ROSTER_TOKEN="$roster_token" python3 - "$coordinator" <<'PY' 2>/dev/null
 import json, os, sys, urllib.request
-url, total, after = sys.argv[1] + "/api/members", 0, None
+url = sys.argv[1] + "/api/members"
 headers = {"Authorization": "Bearer " + os.environ["LOKI_ROSTER_TOKEN"]}
-while True:
-    request = urllib.request.Request(url + ("" if after is None else f"?after={after}"), headers=headers)
-    page = json.load(urllib.request.urlopen(request, timeout=1))
-    total += len(page["slots"])
-    after = page.get("next")
-    if after is None:
-        break
-print(total)
+with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=1) as response:
+    page = json.loads(response.read(64 * 1024 + 1))
+print(len(page["slots"]) if "next" not in page else -1)
 PY
 ) || registered=0
   [[ $registered == "$members" ]] && break
@@ -114,6 +110,9 @@ done
 [[ -n $fp && -n $roster_code ]] || { echo "roster never converged" >&2; exit 1; }
 echo "roster fingerprint: $fp"
 for n in $(seq 1 "$members"); do
+  status=$(api "$n" GET "/api/status?vault=$vault")
+  [[ $(echo "$status" | jq_py 'd.get("fingerprint")') == "$fp" &&
+     $(echo "$status" | jq_py 'd.get("roster_code")') == "$roster_code" ]] || launch_error "member $n has a different roster"
   ok=$(api "$n" POST /api/agree "{\"vault\":\"$vault\",\"fingerprint\":\"$fp\",\"roster_code\":\"$roster_code\"}" | jq_py 'd.get("ok")')
   [[ $ok == True ]] || { echo "member $n agree failed" >&2; exit 1; }
 done
@@ -130,6 +129,9 @@ done
 [[ $phase == active ]] || { echo "ceremony did not reach active" >&2; exit 1; }
 
 address=$(api 1 GET "/api/address?vault=$vault" | jq_py 'd["address"]')
+for n in $(seq 2 "$members"); do
+  [[ $(api "$n" GET "/api/address?vault=$vault" | jq_py 'd["address"]') == "$address" ]] || launch_error "member $n derived a different address"
+done
 unset tokens
 echo "=============================================================="
 echo "vault $vault is ACTIVE ($threshold-of-$members, $network)"

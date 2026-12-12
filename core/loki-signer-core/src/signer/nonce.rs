@@ -18,6 +18,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// A sealed record holds one nonce or signature share and two witness pins.
+const MAX_RECORD_BYTES: u32 = 4096;
+
 /// Hard error distinguishing a benign retry from a security-fatal reuse.
 #[derive(Debug, PartialEq, Eq)]
 pub enum NonceError {
@@ -127,7 +130,7 @@ impl NonceStore {
         name: &str,
         se: &impl SecureElement,
     ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, NonceError> {
-        let raw = match read_file(&self.dir, name) {
+        let raw = match read_file(&self.dir, name, Some(MAX_RECORD_BYTES)) {
             Ok(raw) => raw,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -151,8 +154,11 @@ impl NonceStore {
     ) -> Result<(), NonceError> {
         let sealed = SealedShare::seal_bound(se, self.epoch, record, &self.binding(name))
             .map_err(NonceError::Other)?.to_bytes();
+        if sealed.len() > MAX_RECORD_BYTES as usize {
+            return Err(NonceError::Other("nonce record exceeds its byte limit".into()));
+        }
         write_durable(&self.dir, name, &sealed)?;
-        if read_file(&self.dir, name)? != sealed {
+        if read_file(&self.dir, name, Some(MAX_RECORD_BYTES))? != sealed {
             return Err(NonceError::Other("nonce record did not persist; start a new signing attempt".into()));
         }
         Ok(())
@@ -173,7 +179,7 @@ impl NonceStore {
     ) -> Result<frost::round1::SigningCommitments, NonceError> {
         #[cfg(not(target_arch = "wasm32"))]
         let _lock = self.lock()?;
-        match read_file(&self.dir, &Self::burn_name(id)) {
+        match read_file(&self.dir, &Self::burn_name(id), Some(MAX_RECORD_BYTES)) {
             Ok(_) => return Err(NonceError::Other("nonce id already burned".into())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),

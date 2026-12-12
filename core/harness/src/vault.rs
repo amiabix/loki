@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use loki_poc::member_state::valid_policy;
+use loki_poc::member_state::{valid_policy, MAX_MEMBERS};
 use loki_poc::signer::backup::BackupArtifact;
 use loki_poc::signer::coordination::{
     drive_to_signed_pczt, member_dkg_step, relay_dkg, PaymentIntent, QuorumMember,
@@ -52,6 +52,9 @@ impl Transport for MemoryTransport {
     type Channel = Uuid;
 
     fn open(&mut self, peers: &[Peer], _: u8) -> Result<Uuid, String> {
+        if peers.len() > usize::from(MAX_MEMBERS) {
+            return Err("too many relay peers".into());
+        }
         let id = Uuid::new_v4();
         let session = SessionQueues {
             coordinator: self.me.0,
@@ -72,6 +75,9 @@ impl Transport for MemoryTransport {
     }
 
     fn send(&self, channel: &Uuid, to: &[Peer], message: &Outbound) -> Result<(), String> {
+        if to.len() > usize::from(MAX_MEMBERS) {
+            return Err("too many relay recipients".into());
+        }
         let bytes = message.to_bytes().map_err(|e| e.to_string())?;
         let mut sessions = self.relay.0.lock().unwrap();
         let queue = sessions.get_mut(channel).ok_or("unknown session")?;
@@ -88,6 +94,18 @@ impl Transport for MemoryTransport {
             .any(|(peer, _)| *peer != queue.coordinator && !queue.peers.contains(peer))
         {
             return Err("recipient is outside session".into());
+        }
+        // Before the coordinator drains a pass, every member may replay one
+        // round-one packet, n-1 round-two packets, a certificate and a backup receipt.
+        let peers = queue.peers.len();
+        let max_queued = peers * (peers + 2);
+        for (i, recipient) in recipients.iter().enumerate() {
+            if recipients[..i].contains(recipient) {
+                return Err("repeated relay recipient".into());
+            }
+            if queue.inboxes.get(recipient).is_some_and(|items| items.len() >= max_queued) {
+                return Err("relay inbox is full".into());
+            }
         }
         for &(peer, coordinator) in &recipients {
             queue

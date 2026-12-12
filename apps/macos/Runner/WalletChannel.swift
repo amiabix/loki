@@ -14,6 +14,8 @@ final class WalletChannel {
     /// Why this launch can't open a profile, shown instead of pairing or unlocking.
     private let launchProblem: String?
     private weak var window: NSWindow?
+    private static let maxWalletRequests = 16
+    private var walletRequests = 0
     // At most one invite claim from an associated-domain link, held in memory only and never
     // logged. It is bound to the pinned coordinator and slot and never invokes a wallet method.
     private var claim: (code: String, coordinator: String, slot: Int)?
@@ -255,10 +257,19 @@ final class WalletChannel {
 
     private func run(_ result: @escaping FlutterResult, work: @escaping () -> [String: Any],
                      complete: @escaping ([String: Any]) -> Void) {
+        guard signer.walletReady else { result(failure(401, "Loki is locked.")); return }
+        guard walletRequests < Self.maxWalletRequests else {
+            result(failure(429, "Loki is busy. Try again.")); return
+        }
+        walletRequests += 1
         if !signer.performWalletWork(work, complete: { reply in
+            defer { self.walletRequests -= 1 }
             if let reply { complete(reply) }
             else { result(self.failure(401, "Loki is locked.")) }
-        }) { result(failure(401, "Loki is locked.")) }
+        }) {
+            walletRequests -= 1
+            result(failure(401, "Loki is locked."))
+        }
     }
 
     /// `code` is the host's stable error code; the wallet maps it to its own wording.
@@ -277,6 +288,7 @@ final class WalletChannel {
 enum VerboseLog {
     private final class Lines: @unchecked Sendable {
         var pending = Data()
+        var discarding = false
         var file: FileHandle?
         let formatter: ISO8601DateFormatter = {
             let formatter = ISO8601DateFormatter()
@@ -287,6 +299,7 @@ enum VerboseLog {
 
     private static var pipe: Pipe?
     private static let limit: UInt64 = 50 * 1024 * 1024
+    private static let maxLineBytes = 64 * 1024
 
     static func start(dataFolder: String) {
         guard pipe == nil else { return }
@@ -308,14 +321,26 @@ enum VerboseLog {
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
             guard !chunk.isEmpty else { return }
-            lines.pending.append(chunk)
-            while let newline = lines.pending.firstIndex(of: 0x0A) {
-                let line = lines.pending[lines.pending.startIndex..<newline]
-                lines.pending.removeSubrange(lines.pending.startIndex...newline)
+            var start = chunk.startIndex
+            while start < chunk.endIndex {
+                let newline = chunk[start...].firstIndex(of: 0x0A)
+                let end = newline ?? chunk.endIndex
+                if !lines.discarding {
+                    if end - start <= maxLineBytes - lines.pending.count {
+                        lines.pending.append(contentsOf: chunk[start..<end])
+                    } else {
+                        lines.pending.removeAll(keepingCapacity: true)
+                        lines.discarding = true
+                    }
+                }
+                guard let newline else { break }
                 var stamped = Data("\(lines.formatter.string(from: Date())) ".utf8)
-                stamped.append(line)
+                stamped.append(lines.discarding ? Data("[diagnostic line omitted: byte limit]".utf8) : lines.pending)
                 stamped.append(0x0A)
                 try? lines.file?.write(contentsOf: stamped)
+                lines.pending.removeAll(keepingCapacity: true)
+                lines.discarding = false
+                start = newline + 1
             }
             if let size = try? lines.file?.offset(), size > limit {
                 lines.file = openLog(url, older: older)

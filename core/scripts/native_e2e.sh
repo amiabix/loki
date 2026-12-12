@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-poc="$(cd "$(dirname "$0")/.." && pwd -P)"
+core="$(cd "$(dirname "$0")/.." && pwd -P)"
 repo="$(cd "$core/.." && pwd -P)"
 say() { printf '\n== %s\n' "$*"; }
 act() { printf '\n>> YOU: %s\n' "$*"; }
 fail() { printf '\nFAIL: %s\n' "$*" >&2; exit 1; }
-killtree() { local c; for c in $(pgrep -P "$1"); do killtree "$c"; done; kill "$1" 2>/dev/null || true; }
+killtree() { local c; for c in $(pgrep -P "$1" || true); do killtree "$c"; done; kill "$1" 2>/dev/null || true; }
+stop_recorded() {
+  local p
+  if [[ -f $root/pids ]]; then
+    while read -r p; do [[ $p =~ ^[1-9][0-9]*$ ]] && killtree "$p"; done <"$root/pids"
+    : >"$root/pids"
+  fi
+}
 
 if [[ ${1:-} == stop ]]; then
   root=${2:?usage: native_e2e.sh stop /abs/root}
-  pkill -f -- "--data $root/m" || true
-  if [[ -f $root/pids ]]; then while read -r p; do killtree "$p"; done <"$root/pids"; fi
+  [[ $root == /* && -d $root && -O $root ]] || fail 'expected an owned absolute run directory'
+  stop_recorded
   echo "stopped; member data kept in $root"
   exit 0
 fi
@@ -51,8 +58,9 @@ hostport=${lwd#*://}; hostport=${hostport%%/*}
 nc -z -w 5 "${hostport%:*}" "${hostport##*:}" 2>/dev/null || fail "lightwalletd $lwd is not reachable"
 if [[ $network == regtest ]]; then
   rpc_call() { curl -sf -m 30 -H 'Content-Type: application/json' -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":${2:-[]}}" "$rpc"; }
-  branch=$(rpc_call getblockchaininfo | jq -r '.result.consensus.nextblock') || fail "no regtest node at $rpc; start THS v0.3.0 first (ths --name loki start --no-open)"
-  [[ $branch == 37a5165b ]] || fail "the regtest node is on branch $branch, but LokiSigner signs regtest payments for NU6.3 (37a5165b). THS v0.4+ activates NU7; use THS v0.3.0."
+  start_ths='ths --name loki start --nu7-height 1000000 --no-open'
+  branch=$(rpc_call getblockchaininfo | jq -r '.result.consensus.nextblock') || fail "no regtest node at $rpc; start THS v0.5.0 with: $start_ths"
+  [[ $branch == 37a5165b ]] || fail "the regtest node is on branch $branch, but LokiSigner signs regtest payments for NU6.3 (37a5165b). Start a fresh THS v0.5.0 instance with: $start_ths"
   mine() { rpc_call generate "[$1]" >/dev/null || fail "mining $1 blocks failed"; }
 fi
 for port in 39301 39302 "$web_port" $((base_port+1)) $((base_port+2)) $((base_port+3)); do
@@ -61,11 +69,16 @@ done
 echo "app: $app"
 echo "lightwalletd: $lwd"
 
-mkdir -p "$root"; chmod 700 "$root"; : >"$root/pids"
+umask 077
+mkdir -p -- "$(dirname -- "$root")"
+mkdir -- "$root"; : >"$root/pids"
+trap stop_recorded EXIT
+trap 'exit 1' INT TERM
 bg() { local log=$1; shift; nohup "$@" >"$root/$log.log" 2>&1 & echo $! >>"$root/pids"; }
 wait_for() {
-  local secs=$1 what=$2 n; shift 2
-  for ((n=0; n<secs; n+=2)); do "$@" && return; sleep 2; done
+  local secs=$1 what=$2 end; shift 2
+  end=$((SECONDS+secs))
+  while (( SECONDS < end )); do "$@" && return; sleep 2; done
   fail "$what (waited ${secs}s)"
 }
 
@@ -81,10 +94,12 @@ for n in 1 2; do
   bg "relay-$n" "$relay" serve --root "$root/relay-$n" --listen "127.0.0.1:$((39300+n))" --open-enrollment direct
 done
 listening() { nc -z 127.0.0.1 "$1" 2>/dev/null; }
-wait_for 30 'witness relays did not start' listening 39302
+for port in 39301 39302; do
+  wait_for 30 "witness relay on $port did not start" listening "$port"
+done
 witnesses="$root/witnesses.json"
 echo "provisioning nonce witnesses (the first run compiles the tool for a few minutes)"
-( cd "$core" && cargo run -q --features relay-communication --example provision_nonce_witnesses -- \
+( cd "$core" && cargo run -q --locked --features relay-communication --example provision_nonce_witnesses -- \
     --relay-root "$root/relay-1" --relay-root "$root/relay-2" --out "$witnesses" --development-http ) >"$root/provision.log" 2>&1 \
   || fail "provisioning the nonce witnesses failed; see $root/provision.log"
 echo "nonce witnesses: $witnesses"
@@ -105,7 +120,7 @@ api() {
 }
 clip_is_link() { [[ $(pbpaste) == "http://127.0.0.1:$1/#"* ]]; }
 registered() { curl -sf -m 5 "$coord/api/members?slot=$1" | jq -e --argjson s "$1" 'any(.slots[]; .slot == $s)' >/dev/null; }
-roster() { curl -sf -H "Authorization: Bearer $roster_token" "$coord/api/members" | jq -c '[.slots[].slot]'; }
+roster() { curl -sf -m 5 -H "Authorization: Bearer $roster_token" "$coord/api/members" | jq -c '[.slots[].slot]'; }
 
 for n in 1 2 3; do
   port=$((base_port+n))
@@ -141,10 +156,11 @@ phase() { api "$1" GET "/api/status?vault=$vault" | jq -r '.phase'; }
 all_phase() { local n; for n in 1 2 3; do [[ $(phase "$n") == "$1" ]] || return 1; done; }
 wait_for 120 'the roster did not converge' all_phase compare_roster
 fingerprint=$(api 1 GET "/api/status?vault=$vault" | jq -er .fingerprint)
+roster_code=$(api 1 GET "/api/status?vault=$vault" | jq -er .roster_code)
 echo "roster fingerprint: $fingerprint"
 for n in 1 2 3; do
-  [[ $(api "$n" GET "/api/status?vault=$vault" | jq -r .fingerprint) == "$fingerprint" ]] || fail "member $n sees another roster"
-  api "$n" POST /api/agree "$(jq -nc --arg v "$vault" --arg f "$fingerprint" '{vault:$v,fingerprint:$f}')" | jq -e '.ok' >/dev/null || fail "member $n could not agree"
+  api "$n" GET "/api/status?vault=$vault" | jq -e --arg fp "$fingerprint" --arg code "$roster_code" '.fingerprint == $fp and .roster_code == $code' >/dev/null || fail "member $n sees another roster"
+  api "$n" POST /api/agree "$(jq -nc --arg v "$vault" --arg f "$fingerprint" --arg c "$roster_code" '{vault:$v,fingerprint:$f,roster_code:$c}')" | jq -e '.ok' >/dev/null || fail "member $n could not agree"
 done
 act "the three apps now create their keys.                         [Touch ID may be asked in each]"
 dkg_done() {
@@ -204,9 +220,10 @@ pending() { api "$1" GET "/api/pending?vault=$vault" | jq -e --arg a "$attempt" 
 wait_for 120 'member 2 did not receive the request' pending 2
 for n in 2 1; do
   review=$(api "$n" POST /api/payment-review "$(pair)") || fail "review $n: $review"
-  jq -e --arg r "$recipient" --arg a "$amount" '.recipient == $r and .amount_zat == $a' <<<"$review" >/dev/null || fail "member $n reviewed other values: $review"
+  jq -e --arg r "$recipient" --arg a "$amount" '.recipient == $r and (.amount_zat | tostring) == $a' <<<"$review" >/dev/null || fail "member $n reviewed other values: $review"
   token=$(jq -er .review_token <<<"$review")
-  api "$n" POST /api/payment-approve "$(jq -nc --arg v "$vault" --arg a "$attempt" --arg t "$token" '{vault:$v,attempt:$a,review_token:$t}')" \
+  hash=$(jq -er .intent_hash <<<"$review")
+  api "$n" POST /api/payment-approve "$(jq -nc --arg v "$vault" --arg a "$attempt" --arg t "$token" --arg h "$hash" '{vault:$v,attempt:$a,review_token:$t,intent_hash:$h}')" \
     | jq -e '.phase == "signing"' >/dev/null || fail "member $n could not approve"
   echo "member $n approved through its local API (the wallet step)"
 done
@@ -241,4 +258,5 @@ echo "vault: $vault"
 echo "address: $address"
 echo "txid: $txid"
 echo "member data, tokens and logs: $root"
+trap - EXIT INT TERM
 echo "the apps and services keep running; stop them with: bash core/scripts/native_e2e.sh stop $root"
