@@ -78,15 +78,39 @@ function publicRoster(data: Record<string, unknown>): Member[] {
 }
 
 export function slots(): Member[] {
-  return peekRegistry(Date.now()).access;
+  return registrySnapshot().access;
 }
 
-// The operator's view of the directory in slot order, one bounded page at a time. It sorts here rather than
-// trusting the roster's order, so a page never skips a slot below its cursor.
+const signingIndexes = new WeakMap<Member[], Map<string, Member | null>>();
+function rosterBySigningKey(roster: Member[], key: string): Member | undefined {
+  let index = signingIndexes.get(roster);
+  if (!index) {
+    index = new Map();
+    for (const member of roster) {
+      index.set(member.signing_pubkey, index.has(member.signing_pubkey) ? null : member);
+    }
+    signingIndexes.set(roster, index);
+  }
+  const row = index.get(key);
+  if (row === null) throw new Error("duplicate registration identity");
+  return row;
+}
+
+function firstSlotAfter(sorted: Member[], after: number): number {
+  let low = 0, high = sorted.length;
+  while (low < high) {
+    const middle = low + Math.floor((high - low) / 2);
+    if (sorted[middle].slot <= after) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+// The registry sorts its snapshot once. Each page then finds its cursor and copies at most 100 rows.
 export function memberPage(roster: Member[], after: number): { slots: Member[]; next?: number } {
-  const rest = roster.filter((m) => m.slot > after).sort((a, b) => a.slot - b.slot);
-  const page = rest.slice(0, MEMBER_PAGE);
-  return rest.length > page.length ? { slots: page, next: page[page.length - 1].slot } : { slots: page };
+  const start = firstSlotAfter(roster, after);
+  const page = roster.slice(start, start + MEMBER_PAGE);
+  return start + page.length < roster.length ? { slots: page, next: page[page.length - 1].slot } : { slots: page };
 }
 
 /** GET /api/members: a member's own row by key, whether a slot is taken, or the full roster for the operator's token. */
@@ -95,15 +119,15 @@ export function rosterQuery(params: URLSearchParams, authorization: string | nul
   if (signing !== null && wanted !== null) return { status: 400, body: { error: "use signing_pubkey or slot, not both" } };
   if (signing !== null) {
     if (!/^[0-9a-f]{64}$/.test(signing)) return { status: 400, body: { error: "invalid signing key" } };
-    const rows = roster().filter((member) => member.signing_pubkey === signing);
-    if (rows.length > 1) throw new Error("duplicate registration identity");
-    return { status: 200, body: { slots: rows } };
+    const row = rosterBySigningKey(roster(), signing);
+    return { status: 200, body: { slots: row ? [row] : [] } };
   }
   if (wanted !== null) {
     let slot: number;
     try { slot = registrationSlot(/^[0-9]{1,10}$/.test(wanted) ? Number(wanted) : NaN); }
     catch { return { status: 400, body: { error: "invalid slot" } }; }
-    return { status: 200, body: { slots: roster().some((member) => member.slot === slot) ? [{ slot }] : [] } };
+    const rows = roster();
+    return { status: 200, body: { slots: rows[firstSlotAfter(rows, slot - 1)]?.slot === slot ? [{ slot }] : [] } };
   }
   const mac = (value: string) => createHmac("sha256", "loki-roster-token").update(value).digest();
   const operator = !!token && authorization !== null && timingSafeEqual(mac(authorization), mac(`Bearer ${token}`));
@@ -143,7 +167,9 @@ function loadRegistry(file: string): Registry {
     replacement_key: data.replacement_key === undefined ? undefined : hex(data.replacement_key, 32) };
 }
 export function memberById(id: number): Member | null {
-  return slots().find((m) => m.slot === id) ?? null;
+  const rows = slots();
+  const row = rows[firstSlotAfter(rows, id - 1)];
+  return row?.slot === id ? row : null;
 }
 
 function write(file: string, value: unknown) {
@@ -175,14 +201,18 @@ function fileKey(file: string): string {
   return `${file}\0${stamp(file)}\0${stamp(`${file}.devices`)}`;
 }
 
-function peekRegistry(now: number): Registry {
+function registrySnapshot(): Registry {
   const file = registryPath();
   const key = fileKey(file);
   let snapshot = cache.lokiRegistrySnapshot;
   if (snapshot?.key !== key) {
     snapshot = cache.lokiRegistrySnapshot = { key, state: loadRegistry(file) };
   }
-  const live = { ...snapshot.state };
+  return snapshot.state;
+}
+
+function peekRegistry(now: number): Registry {
+  const live = { ...registrySnapshot() };
   liveChallenges(live, now);
   return live;
 }

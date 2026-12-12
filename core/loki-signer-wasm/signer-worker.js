@@ -85,6 +85,7 @@ async function ensureEnrolled(signer, vaultHex, witnesses) {
 }
 
 const TESTNET_NU5_HEIGHT = 1_842_420;
+const SCAN_DEADLINE_MS = 120_000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
@@ -101,6 +102,8 @@ async function postJson(url, body) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
+    redirect: "error",
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error ?? `request to ${url} failed (${res.status})`);
@@ -280,10 +283,11 @@ async function vaultPathId(id) {
 async function chainScan(signer, p) {
   const source = p.lightwalletdGrpcWeb;
   if (!source) throw new Error("This signer has no lightwalletd gRPC-web endpoint configured, so it cannot read the chain");
+  const signal = AbortSignal.timeout(SCAN_DEADLINE_MS);
   await openVault(signer, p.vaultHex);
-  const tip = await latestHeight(source);
+  const tip = await latestHeight(source, signal);
   const matchesCheckpoint = async (height) => {
-    const [block] = await blockRange(source, height, height);
+    const [block] = await blockRange(source, height, height, signal);
     return signer.scanMatchesCheckpoint(block);
   };
   const saved = signer.scanStart(source);
@@ -296,7 +300,7 @@ async function chainScan(signer, p) {
     try {
       for (let next = signer.scanNext(); next <= tip; next = signer.scanNext()) {
         const end = Math.min(tip, next + 499);
-        signer.scanBlocks(next, end, await blockRange(source, next, end));
+        signer.scanBlocks(next, end, await blockRange(source, next, end, signal));
         signer.scanSave();
       }
       break;

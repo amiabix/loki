@@ -47,6 +47,9 @@ async fn fetch_bounded(request: RequestBuilder, cap: usize) -> Result<(StatusCod
     let status = response.status();
     let cap = if status.is_success() { cap } else { ERROR_CAP };
     let body = async {
+        if response.content_length().is_some_and(|length| length > cap as u64) {
+            return Err(format!("response exceeds {cap} bytes"));
+        }
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
             if chunk.len() > cap - body.len() {
@@ -93,6 +96,11 @@ async fn fetch_bounded(request: RequestBuilder, cap: usize) -> Result<(StatusCod
         let status = StatusCode::from_u16(response.status()).map_err(|e| e.to_string())?;
         let cap = if status.is_success() { cap } else { ERROR_CAP };
         let body = async {
+            if response.headers().get("content-length").ok().flatten()
+                .and_then(|length| length.parse::<u64>().ok())
+                .is_some_and(|length| length > cap as u64) {
+                return Err(format!("response exceeds {cap} bytes"));
+            }
             let mut body = Vec::new();
             if let Some(stream) = response.body() {
                 let reader: ReadableStreamDefaultReader = stream.get_reader().unchecked_into();
