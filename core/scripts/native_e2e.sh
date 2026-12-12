@@ -68,7 +68,9 @@ done
 echo "app: $app"
 echo "lightwalletd: $lwd"
 
-mkdir -p "$root"; chmod 700 "$root"; : >"$root/pids"
+umask 077
+mkdir -p -- "$(dirname -- "$root")"
+mkdir -- "$root"; : >"$root/pids"
 trap stop_recorded EXIT
 trap 'exit 1' INT TERM
 bg() { local log=$1; shift; nohup "$@" >"$root/$log.log" 2>&1 & echo $! >>"$root/pids"; }
@@ -96,7 +98,7 @@ for port in 39301 39302; do
 done
 witnesses="$root/witnesses.json"
 echo "provisioning nonce witnesses (the first run compiles the tool for a few minutes)"
-( cd "$core" && cargo run -q --features relay-communication --example provision_nonce_witnesses -- \
+( cd "$core" && cargo run -q --locked --features relay-communication --example provision_nonce_witnesses -- \
     --relay-root "$root/relay-1" --relay-root "$root/relay-2" --out "$witnesses" --development-http ) >"$root/provision.log" 2>&1 \
   || fail "provisioning the nonce witnesses failed; see $root/provision.log"
 echo "nonce witnesses: $witnesses"
@@ -229,7 +231,6 @@ act "members 1 and 2 each show \"Approve this payment?\". Check recipient, amoun
    [Touch ID may be asked before each dialog.] Refuse, closing the dialog or 2 minutes
    without an answer refuses, and the payment fails."
 payment() { api 1 GET "/api/payments?vault=$vault" | jq -c --arg a "$attempt" '.payments[] | select(.attempt == $a)'; }
-act "Once ready, review the signed payment in the wallet as member 1 and choose Confirm and send."
 sent() {
   local p; p=$(payment)
   [[ $(jq -r .phase <<<"$p") != failed ]] || fail "payment failed: $p"
