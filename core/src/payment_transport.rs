@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, time::{Duration, Instant}};
 
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 
 use crate::{
     setup_transport::{Identity, PublicIdentity},

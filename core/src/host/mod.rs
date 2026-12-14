@@ -596,13 +596,13 @@ mod tests {
 
     #[test]
     fn signing_shows_the_approved_address_only_when_the_transaction_pays_its_orchard_receiver() {
-        use zcash_address::unified::{Address, Encoding, Receiver};
+        use zcash_address::unified::{Address, Encoding, Receiver, Revision, Uitem};
         use zcash_protocol::consensus::NetworkType;
         let address = |seed: u8| {
             let sk = orchard::keys::SpendingKey::from_bytes([seed; 32]).unwrap();
             orchard::keys::FullViewingKey::from(&sk).address_at(0u64, orchard::keys::Scope::External).to_raw_address_bytes()
         };
-        let entered = |orchard| Address::try_from_items(vec![Receiver::Orchard(orchard), Receiver::P2pkh([4; 20])])
+        let entered = |orchard| Address::try_from_items(Revision::R0, vec![Uitem::Data(Receiver::Orchard(orchard)), Uitem::Data(Receiver::P2pkh([4; 20]))])
             .unwrap().encode(&NetworkType::Test);
         let view = PaymentView {
             to: address(7), amount_zat: 40_000_000, fee_zat: 15_000, change_zat: 5, memo: vec![],

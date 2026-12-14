@@ -35,7 +35,7 @@ use crate::signer::{
 };
 use crate::zip2005;
 use orchard::keys::FullViewingKey;
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

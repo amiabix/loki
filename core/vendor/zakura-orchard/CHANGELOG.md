@@ -10,6 +10,271 @@ internal implementation details are not tracked here.
 
 ## [Unreleased]
 
+## [7.0.0-alpha.3] - 2026-12-06
+
+### Changed
+
+- Pass a `bundle::SignatureDigests` to `pczt::Bundle::finalize_io` and
+  `Bundle<pczt::Unbound, V>::apply_binding_signature`. For v7, use
+  `SignatureDigests::per_signature_for_pool` when supplying raw digests. For v5
+  and v6, wrap the shared digest with `SignatureDigests::shared`. Both roles
+  reject a missing pool tag, the wrong pool, or an action-count mismatch for
+  per-signature digests. Finalization checks these before consuming dummy keys.
+  The binding step now returns `Result<_, pczt::BindingError>` and identifies
+  the action if its signature fails to verify
+  ([#817](https://github.com/zakura-core/common/pull/817)).
+
+## [6.0.0-rc.1] - 2026-11-29
+
+### Added
+
+- Added the `batch_validation` benchmark target, which measures isolated and
+  concurrent `BatchValidator` latency, and the first validation after setup,
+  over a corpus of two-Action payments for whichever proof backend is
+  compiled in ([#735](https://github.com/zakura-core/common/pull/735)).
+- Added `bundle::TxVersion::V7` and its Orchard and Ironwood commitment formats
+  for ZIP 248 v7 transactions. Their effects digests commit to the flags but
+  not to the value balance, and their authorizing digests commit to the anchor
+  first and include each signature's `sighashInfo`
+  (`bundle::commitments::V7_SIGHASH_INFO_V0`). `hash_bundle_txid_empty` and
+  `hash_bundle_auth_empty` return `CommitmentError::InvalidTransactionVersion`
+  for v7, which omits absent bundles from its digests
+  ([#752](https://github.com/zakura-core/common/pull/752)).
+- Added `bundle::commitments::hash_v7_bundle_effects` and
+  `bundle::commitments::hash_v7_bundle_auth`, with
+  `bundle::commitments::V7SignatureField`, which compute the v7 effects and
+  authorizing digests of an Orchard or Ironwood bundle from its encoded fields,
+  without a `Bundle`. They compute the same digests as `Bundle::commitment`
+  and `Bundle::authorizing_commitment` for v7, hash the flag byte and each
+  `sighashInfo` as given, and need no bundle version
+  ([#752](https://github.com/zakura-core/common/pull/752)).
+- Added `bundle::SignatureDigests`, the digests that the signatures of a bundle
+  sign. A `[u8; 32]` converts into it for bundles whose signatures share one
+  digest. `SignatureDigests::per_signature` holds one digest per action and one
+  for the binding signature, as a ZIP 248 v7 transaction needs.
+  `SignatureDigests::per_signature_for_pool` also records the Orchard or
+  Ironwood pool. Signing and batch verification reject a different pool even
+  when the action count matches
+  ([#753](https://github.com/zakura-core/common/pull/753)).
+
+### Changed
+
+- Changed `Bundle::prepare`, `Bundle::apply_signatures`, and
+  `BatchValidator::add_bundle` to take anything that converts into
+  `bundle::SignatureDigests` instead of a `[u8; 32]` sighash, and `Bundle::sign`
+  and `Bundle::append_signatures` to use each action's own digest. Callers that
+  pass a `[u8; 32]` keep their behaviour; a sighash produced with `.into()` now
+  needs its type stated. `Bundle::prepare` now returns a `Result`.
+  Per-signature digests must describe exactly as many actions as the bundle
+  has: otherwise both signing entry points return the new
+  `BuildError::SignatureDigestCount { expected, actual }`, and
+  `BatchValidator::add_bundle` returns the new
+  `BatchError::SignatureDigestCount { expected, actual }`. The PCZT roles still
+  sign one shared digest, so they do not support v7 transactions yet
+  ([#753](https://github.com/zakura-core/common/pull/753)).
+
+## [5.4.0] - 2026-11-10
+
+### Added
+
+- Added `Action::batch_from_encodings`, with `ActionEncoding` and
+  `ActionDecodeError`, which builds Actions from their wire encodings,
+  decoding all of their points together and accepting exactly what
+  `Action::from_parts` accepts after one-at-a-time decoding
+  ([#731](https://github.com/zakura-core/common/pull/731)).
+
+### Changed
+
+- Batch validation with the Sensei backend now normalizes every bundle's value
+  commitments together with the binding keys and encodes statements across the
+  thread pool ([#725](https://github.com/zakura-core/common/pull/725)).
+
+## [5.3.0] - 2026-11-06
+
+### Changed
+
+- Sped up `BatchValidator::validate` for large batches on multi-threaded
+  verifiers by preparing queued bundles across the thread pool
+  ([#708](https://github.com/zakura-core/common/pull/708)).
+- Sped up `ValueCommitment::derive_public` and binding validating key
+  derivation in the Halo 2 backend using precomputed multiples of the value
+  commitment base
+  ([#712](https://github.com/zakura-core/common/pull/712)).
+
+## [5.2.0] - 2026-11-04
+
+### Changed
+
+- Sped up spend authorizing key derivation by about a third on average,
+  Orchard bundle signing by about half per spend, `append_signatures` by one
+  scalar multiplication per action, and nullifier derivation with the
+  `backend-halo2` feature by about 7%
+  ([#680](https://github.com/zakura-core/common/pull/680)).
+- With the `backend-halo2` feature, `Note::nullifier` and spend
+  authorization key randomization are now variable-time, making them about
+  33% and 3.4× faster respectively
+  ([#681](https://github.com/zakura-core/common/pull/681)).
+- Sped up encoding proof public inputs for proving and verification by reusing
+  the stored `rk` and `cv_net` points and normalizing them together, instead of
+  decoding each `rk` from bytes
+  ([#683](https://github.com/zakura-core/common/pull/683)).
+
+## [5.1.0] - 2026-11-03
+
+### Added
+
+- Added `ValueCommitment::derive_public`, the commitment to a public value with
+  a zero trapdoor. It runs in variable time with respect to the value, so it
+  must only be given public values such as a bundle's value balance
+  ([#672](https://github.com/zakura-core/common/pull/672)).
+
+### Changed
+
+- `Bundle::binding_validating_key` and the builder and PCZT IO finalizer
+  binding keys derive the value-balance commitment with
+  `ValueCommitment::derive_public`. This drops a multiplication by the zero
+  trapdoor and, on the halo2 backend, multiplies only over the value's
+  significant bits ([#672](https://github.com/zakura-core/common/pull/672)).
+- On the halo2 backend, `ValueCommitment::derive` reads the value-commitment
+  generators from precomputed constants instead of hashing to the curve on
+  every call ([#672](https://github.com/zakura-core/common/pull/672)).
+- The legacy/Halo2 backend retains computed binding-key points and already
+  decoded binding and spend authorization keys through signature batching,
+  avoiding redundant point decoding for Orchard and Ironwood
+  ([#676](https://github.com/zakura-core/common/pull/676)).
+
+## [5.0.0] - 2026-11-02
+
+### Added
+
+- Added the `backend-sensei` feature selecting the Sensei cryptographic
+  implementation; select exactly one of `backend-halo2` (the default) and
+  `backend-sensei`
+  ([#624](https://github.com/zakura-core/common/pull/624)).
+
+### Changed
+
+- Removed the `bitvec` dependency ([#626](https://github.com/zakura-core/common/pull/626)).
+
+### Security
+
+- `keys::FullViewingKey`, `keys::IncomingViewingKey` and
+  `keys::OutgoingViewingKey` overwrite their secret components when dropped:
+  `nk` and `rivk`, `dk` and `ivk`, and `ovk`. Previously their memory was freed
+  without being overwritten, and their private fields left no way to wipe them
+  ([#651](https://github.com/zakura-core/common/pull/651)).
+
+## [4.0.0] - 2026-10-20
+
+### Added
+
+- Added the default-enabled `backend-halo2` feature selecting the
+  cryptographic implementation; builds with `--no-default-features` must
+  enable it explicitly
+  ([#591](https://github.com/zakura-core/common/pull/591)).
+- Added the `prover` and `verifier` features, which independently enable
+  proof creation and proof verification; `circuit` now enables both
+  ([#591](https://github.com/zakura-core/common/pull/591)).
+- Added `circuit::ProofError`, returned by public proof operations in place
+  of `halo2_proofs::plonk::Error`
+  ([#591](https://github.com/zakura-core/common/pull/591)).
+- Added `primitives::redpallas::SpendAuthRandomizer` with canonical byte and
+  stream encodings, used by the builder, key, and PCZT APIs
+  ([#591](https://github.com/zakura-core/common/pull/591)).
+- Added the `aarch64-asm` feature selecting the aarch64 assembly
+  implementation in the proving dependencies
+  ([#591](https://github.com/zakura-core/common/pull/591)).
+- Added the default-enabled `wallet` feature gating the ZIP 32 wallet
+  derivation APIs; builds with `--no-default-features` keep the
+  verification and direct-address APIs without the derivation dependency
+  ([#587](https://github.com/zakura-core/common/pull/587)).
+- Added the default-off `circuit-composition` feature and a curated
+  `circuit::composition` interface for composing external proofs from the existing
+  Halo2 address-ownership, note-commitment, and nullifier gadgets. Typed witness
+  adapters in `circuit::composition::witness` keep derivations and canonical
+  encodings owned by Orchard while the
+  payment circuit and unrelated implementation details remain private
+  ([#613](https://github.com/zakura-core/common/pull/613)).
+
+### Changed
+
+- Updated the indexed-address derivation backend to AES 0.9 and FPE 0.7,
+  sharing cipher 0.5 with note encryption while preserving address formats
+  and public interfaces
+  ([#565](https://github.com/zakura-core/common/pull/565)).
+- `primitives::redpallas` now defines Orchard-owned signature domain, key,
+  signature, and error types instead of reexporting `reddsa` types
+  ([#591](https://github.com/zakura-core/common/pull/591)).
+- `circuit::ProvingKey` and `circuit::VerifyingKey` are now opaque; circuit
+  synthesis, raw arithmetic conversions, and scalar generators are private
+  implementation details
+  ([#591](https://github.com/zakura-core/common/pull/591)).
+- Proof creation now compiles the halo2 prover once inside `zakura-orchard`
+  instead of in every crate that creates proofs, once per RNG type. Public
+  signatures and proof bytes are unchanged; a downstream caller's LLVM IR for
+  proof creation drops from about 1M lines to about 8k
+  ([#596](https://github.com/zakura-core/common/pull/596)).
+
+### Removed
+
+- Removed `memuse::DynamicUsage` implementations for bundles, actions, proofs, nullifiers, rho values, note-encryption domains and prepared incoming viewing keys, together with the `memuse` dependency. Code that measured these types with `dynamic_usage()` or required `T: DynamicUsage` no longer compiles and must estimate sizes itself
+  ([#589](https://github.com/zakura-core/common/pull/589)).
+- Removed the `unstable-voting-circuits` feature and the public visibility
+  of the circuit, gadget, constant, and specification internals it exposed
+  ([#591](https://github.com/zakura-core/common/pull/591)).
+
+## [3.0.0] - 2026-10-13
+
+### Added
+
+- Added `circuit::VerifyingKey::capture_verifier_fingerprint` behind the
+  `verifier-fingerprint` feature, assembling the verifier equation for a proof
+  as an MSM without deciding validity so it can be compared against an
+  independent verifier's equation
+  ([#559](https://github.com/zakura-core/common/pull/559)).
+
+### Changed
+
+- Changed note-encryption aliases, byte-wrapper signatures, and Domain,
+  BatchDomain, and ShieldedOutput implementations to use
+  `zakura-note-encryption`. Existing import spelling is preserved, but
+  upstream and fork traits and types are not interchangeable
+  ([#540](https://github.com/zakura-core/common/pull/540)).
+- Generate dummy note addresses without indexed ZIP 32 derivation. Seeded dummy
+  generation consumes additional randomness
+  ([#551](https://github.com/zakura-core/common/pull/551)).
+- Gate indexed ZIP 32 address generation and diversifier-index recovery behind
+  the default-enabled `zip32-addresses` feature. Consumers disabling default
+  features must opt in to retain these APIs; direct address construction and
+  note decryption remain available without FF1
+  ([#552](https://github.com/zakura-core/common/pull/552)).
+- `circuit::ProvingKey::build` and `circuit::Circuit::from_action_context` are
+  now fallible, rejecting every circuit version except
+  `OrchardCircuitVersion::PostNu6_3`
+  ([#553](https://github.com/zakura-core/common/pull/553)).
+- Bundle construction and PCZT proving reject historical bundle versions with
+  the new `builder::BuildError::UnsupportedProtocolVersion` and
+  `pczt::ProverError::UnsupportedProtocolVersion` errors
+  ([#553](https://github.com/zakura-core/common/pull/553)).
+- Raised the minimum supported Rust version from 1.91 to 1.97
+  ([#567](https://github.com/zakura-core/common/pull/567)).
+
+### Removed
+
+- Removed support for creating proofs under the historical (pre-NU6.3) circuit
+  versions, including through raw Halo2 witness synthesis. Verification of
+  historical proofs and reconstruction of their verifying keys are unchanged
+  ([#553](https://github.com/zakura-core/common/pull/553)).
+
+### Fixed
+
+- Fixed the `unstable-frost` feature failing to compile unless
+  `unstable-voting-circuits` was also enabled; it now activates its
+  `visibility` dependency itself
+  ([#546](https://github.com/zakura-core/common/pull/546)).
+- Fixed generated test bundles so their value balances fit the builder's
+  signed range ([#567](https://github.com/zakura-core/common/pull/567)).
+
 ## [2.1.0] - 2026-09-29
 
 ### Added

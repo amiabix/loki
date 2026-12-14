@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use reddsa_frost::frost::redpallas::{self as frost, keys::EvenY};
+use reddsa_frost::redpallas::{self as frost, keys::EvenY};
 use zcash_protocol::consensus::Parameters;
 use zeroize::Zeroizing;
 

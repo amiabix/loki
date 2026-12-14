@@ -5,7 +5,7 @@ use crate::{
     state::MemberDir,
 };
 use rand_core::{OsRng, RngCore};
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -494,7 +494,7 @@ fn review_public_candidate(
         || !checked.transparent().outputs().is_empty()
         || !checked.sapling().spends().is_empty()
         || !checked.sapling().outputs().is_empty()
-        || *checked.global().tx_version() != 6
+        || !crate::candidate::has_builder_tx_version(checked.global())
         || *checked.global().expiry_height() != intent.expiry_height
     {
         return Err("candidate has another pool, version, or expiry".into());
@@ -538,7 +538,8 @@ fn review_public_candidate(
             .as_slice()
             .try_into()
             .map_err(|_| "alpha is not 32 bytes")?;
-        let alpha = crate::candidate::alpha_from_canonical_bytes(&alpha_bytes)
+        let alpha = orchard::primitives::redpallas::SpendAuthRandomizer::from_bytes(alpha_bytes)
+            .into_option()
             .ok_or("noncanonical alpha")?;
         let expected_rk: orchard::primitives::redpallas::VerificationKey<
             orchard::primitives::redpallas::SpendAuth,

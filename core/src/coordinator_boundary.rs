@@ -136,7 +136,7 @@ mod tests {
                 &mut self,
                 _: &Session,
                 _: &crate::signer::CandidateRef,
-            ) -> Result<reddsa_frost::frost::redpallas::round1::SigningCommitments, ()> {
+            ) -> Result<reddsa_frost::redpallas::round1::SigningCommitments, ()> {
                 Err(())
             }
             fn sign_approve(
@@ -145,9 +145,9 @@ mod tests {
                 _: &crate::signer::CandidateRef,
                 _: &crate::signer::PublicPaymentParams,
                 _: &[u8],
-                _: &reddsa_frost::frost::redpallas::SigningPackage,
+                _: &reddsa_frost::redpallas::SigningPackage,
                 _: &[u8],
-            ) -> Result<reddsa_frost::frost::redpallas::round2::SignatureShare, ()> {
+            ) -> Result<reddsa_frost::redpallas::round2::SignatureShare, ()> {
                 Err(())
             }
             fn disconnect(&mut self, _: Session) -> Result<(), ()> {

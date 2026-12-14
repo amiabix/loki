@@ -4,7 +4,7 @@ use crate::{
     network::VaultNetwork,
     signing_session::{AttemptId, SessionContext},
 };
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use serde_json::{json, Value};
 
 pub const MAX_MANIFEST: usize = 8192;

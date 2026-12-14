@@ -9,7 +9,7 @@ use orchard::{
     Note, NoteVersion,
 };
 use rand_core::SeedableRng;
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use zcash_protocol::{memo::MemoBytes, value::Zatoshis};

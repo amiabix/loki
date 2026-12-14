@@ -66,6 +66,12 @@ impl Rpc {
         let info = rpc.json("getblockchaininfo", "[]")?;
         let height = info["blocks"].as_u64().unwrap_or(0);
         let headers = info["headers"].as_u64().unwrap_or(0);
+        let next_branch = u32::try_from(height + 1).map(|next| {
+            zcash_protocol::consensus::BranchId::for_height(
+                &zcash_protocol::consensus::TEST_NETWORK,
+                zcash_protocol::consensus::BlockHeight::from_u32(next),
+            )
+        });
         if info["chain"] != "test"
             || height < 4_465_026
             || headers < height
@@ -73,13 +79,14 @@ impl Rpc {
             || info["initial_block_download_complete"] == false
             || !info["consensus"]["nextblock"]
                 .as_str()
-                .is_some_and(|branch| {
+                .zip(next_branch.ok())
+                .is_some_and(|(branch, expected)| {
                     branch
                         .trim_start_matches("0x")
-                        .eq_ignore_ascii_case("77190ad9")
+                        .eq_ignore_ascii_case(&format!("{:08x}", u32::from(expected)))
                 })
         {
-            return Err("Testnet node has not reached the NU7 branch".into());
+            return Err("Testnet node is not on the consensus branch for its next block".into());
         }
         let tree = rpc.json("z_gettreestate", &format!("[\"{height}\"]"))?;
         if tree["ironwood"]["commitments"]["finalState"]

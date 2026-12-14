@@ -1,6 +1,6 @@
 use crate::signer::{CandidateRef, DkgInput, PublicPaymentParams, Session, Signer, VaultRef};
 use crate::transport::{Outbound, Peer, RelayLog, Transport};
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use std::collections::BTreeMap;
 
 pub type PaymentIntent = PublicPaymentParams;

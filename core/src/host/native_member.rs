@@ -485,7 +485,7 @@ mod tests {
         state::MemberDir,
         vault, zip2005,
     };
-    use reddsa_frost::frost::redpallas as frost;
+    use reddsa_frost::redpallas as frost;
     use zcash_protocol::consensus::NetworkType;
 
     const PASS: &str = "local test unlock";

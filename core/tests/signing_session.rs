@@ -14,7 +14,7 @@ use orchard::{
     value::NoteValue,
     Note, NoteVersion,
 };
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use std::{collections::BTreeMap, fs};
 use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
 

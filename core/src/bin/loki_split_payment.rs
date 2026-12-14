@@ -13,7 +13,7 @@ use loki_poc::signer::{
 use loki_poc::wallet_store::{sync_member_wallet, Lightwalletd};
 
 use orchard::keys::Scope;
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use zcash_client_backend::proto::service::{BlockId, Empty, RawTransaction};
 use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::memo::MemoBytes;

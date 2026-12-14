@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 
 struct Group {
     packages: BTreeMap<frost::Identifier, frost::keys::KeyPackage>,

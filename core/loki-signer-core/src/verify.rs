@@ -326,7 +326,7 @@ mod tests {
         value::NoteValue,
         NoteVersion,
     };
-    use reddsa_frost::frost::redpallas as frost;
+    use reddsa_frost::redpallas as frost;
     use zcash_protocol::{consensus::BlockHeight, value::Zatoshis};
 
     const SPEND_VALUE: u64 = 625_000_000;

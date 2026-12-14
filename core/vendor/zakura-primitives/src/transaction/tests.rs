@@ -1,6 +1,9 @@
 use proptest::prelude::*;
 
 #[cfg(test)]
+mod pq;
+
+#[cfg(test)]
 use {
     crate::transaction::{
         Authorization, Transaction, TransactionData, TxDigests, TxIn, TxVersion,
@@ -39,6 +42,15 @@ use zcash_protocol::value::ZatBalance;
 pub mod data;
 
 #[test]
+fn authorization_is_dyn_compatible() {
+    let _: &dyn Authorization<
+        TransparentAuth = transparent::Authorized,
+        SaplingAuth = sapling::bundle::Authorized,
+        OrchardAuth = orchard::bundle::Authorized,
+    > = &super::Authorized;
+}
+
+#[test]
 fn tx_read_write() {
     let data = &self::data::tx_read_write::TX_READ_WRITE;
     let tx = Transaction::read(&data[..], BranchId::Canopy).unwrap();
@@ -50,6 +62,39 @@ fn tx_read_write() {
     let mut encoded = Vec::with_capacity(data.len());
     tx.write(&mut encoded).unwrap();
     assert_eq!(&data[..], &encoded[..]);
+}
+
+/// Reading only the data parses the same transaction as a full read: freezing it gives the
+/// same ID and writes the same bytes.
+#[test]
+fn reading_data_without_the_txid_parses_the_same_transaction() {
+    let mut cases: Vec<(Vec<u8>, BranchId)> = vec![(
+        self::data::tx_read_write::TX_READ_WRITE.to_vec(),
+        BranchId::Canopy,
+    )];
+    cases.extend(
+        self::data::zip_0243::make_test_vectors()
+            .into_iter()
+            .map(|tv| (tv.tx, tv.consensus_branch_id)),
+    );
+    cases.extend(
+        self::data::zip_0244::make_test_vectors()
+            .into_iter()
+            .map(|tv| (tv.tx, BranchId::Nu5)),
+    );
+
+    for (bytes, branch_id) in cases {
+        let full = Transaction::read(&bytes[..], branch_id).unwrap();
+        let from_data = TransactionData::read(&bytes[..], branch_id)
+            .unwrap()
+            .freeze()
+            .unwrap();
+
+        assert_eq!(from_data.txid(), full.txid());
+        let mut encoded = Vec::with_capacity(bytes.len());
+        from_data.write(&mut encoded).unwrap();
+        assert_eq!(encoded, bytes);
+    }
 }
 
 #[test]
@@ -772,7 +817,7 @@ fn v6_sapling_auth_digest_uses_v6_domain_and_appends_anchor() {
         Some(&bundle),
     );
 
-    assert_eq!(actual, h.finalize());
+    assert_eq!(actual, Some(h.finalize()));
 }
 
 #[cfg(test)]
@@ -796,7 +841,7 @@ fn v6_sapling_output_only_auth_digest_uses_v6_domain_without_anchor() {
         Some(&bundle),
     );
 
-    assert_eq!(actual, h.finalize());
+    assert_eq!(actual, Some(h.finalize()));
 }
 
 #[cfg(test)]
@@ -820,11 +865,158 @@ fn v6_orchard_non_anchor_bundle_data_still_changes_txid_and_sighash() {
     assert_ne!(tx_a.auth_commitment(), tx_b.auth_commitment());
 }
 
+/// The v6 format writes an Orchard or Ironwood bundle only under its NU6.3 bundle version.
+/// Decoding refuses a non-empty bundle under a consensus branch before NU6.3, so every v6
+/// transaction that decodes also encodes.
+///
+/// The test patches the consensus branch of each transaction to every branch. A v6
+/// transaction without an Orchard-protocol bundle decodes under every branch, a v5
+/// transaction with an Orchard bundle under every branch from NU5, and a v7 transaction
+/// with Orchard and Ironwood bundles under NU8 alone. Each transaction that decodes
+/// encodes to the bytes it was decoded from.
+#[cfg(test)]
+#[test]
+fn v6_shielded_bundle_under_a_branch_before_nu6_3_is_refused_at_decode() {
+    use zcash_protocol::consensus::OrchardProtocolRevision;
+
+    let mut runner = proptest::test_runner::TestRunner::default();
+    let orchard = disable_cross_address(test_orchard_bundle(&mut runner));
+    let ironwood = test_ironwood_bundle(&mut runner);
+    let v6 = |orchard, ironwood| {
+        TransactionData::<crate::transaction::Authorized>::from_parts_v6(
+            BranchId::Nu6_3,
+            0,
+            1u32.into(),
+            None,
+            None,
+            orchard,
+            ironwood,
+        )
+        .freeze()
+        .unwrap()
+    };
+    let v7 = TransactionData::<crate::transaction::Authorized>::from_parts_v7(
+        BranchId::Nu8,
+        0,
+        1u32.into(),
+        None,
+        None,
+        Some(orchard.clone()),
+        Some(ironwood.clone()),
+        Default::default(),
+    )
+    .unwrap()
+    .freeze()
+    .unwrap();
+    // The branches under which each transaction decodes.
+    fn from_nu5(branch: BranchId) -> bool {
+        branch.orchard_protocol_revision().is_some()
+    }
+    fn from_nu6_3(branch: BranchId) -> bool {
+        branch.orchard_protocol_revision() == Some(OrchardProtocolRevision::V3)
+    }
+    fn always(_: BranchId) -> bool {
+        true
+    }
+    fn nu8(branch: BranchId) -> bool {
+        branch == BranchId::Nu8
+    }
+    let cases = [
+        (
+            "v6 Orchard",
+            v6(Some(orchard.clone()), None),
+            from_nu6_3 as fn(BranchId) -> bool,
+        ),
+        ("v6 Ironwood", v6(None, Some(ironwood.clone())), from_nu6_3),
+        (
+            "v6 Orchard and Ironwood",
+            v6(Some(orchard.clone()), Some(ironwood)),
+            from_nu6_3,
+        ),
+        ("v6 without either", v6(None, None), always),
+        ("v5 Orchard", v5_tx_with_orchard_bundle(orchard), from_nu5),
+        ("v7 Orchard and Ironwood", v7, nu8),
+    ];
+    for (name, tx, decodes) in cases {
+        let bytes = tx_bytes(&tx);
+        // The consensus branch ID follows the 4-byte header and the version group ID.
+        for branch in [
+            BranchId::Sprout,
+            BranchId::Overwinter,
+            BranchId::Sapling,
+            BranchId::Blossom,
+            BranchId::Heartwood,
+            BranchId::Canopy,
+            BranchId::Nu5,
+            BranchId::Nu6,
+            BranchId::Nu6_1,
+            BranchId::Nu6_2,
+            BranchId::Nu6_3,
+            BranchId::Nu7,
+            BranchId::Nu8,
+        ] {
+            let mut patched = bytes.clone();
+            patched[8..12].copy_from_slice(&u32::from(branch).to_le_bytes());
+            match Transaction::read(&patched[..], branch) {
+                Ok(decoded) => {
+                    let mut encoded = Vec::new();
+                    let written = decoded.write(&mut encoded);
+                    assert!(
+                        decodes(branch),
+                        "decoded a {name} transaction under {branch:?}, and encoding it gives \
+                         {written:?}"
+                    );
+                    written.unwrap();
+                    assert_eq!(encoded, patched, "{name} under {branch:?}");
+                }
+                Err(e) => {
+                    assert!(
+                        !decodes(branch),
+                        "refused a {name} transaction under {branch:?}: {e}"
+                    );
+                    assert_eq!(e.kind(), corez::io::ErrorKind::InvalidData);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 fn check_roundtrip(tx: Transaction) -> Result<(), TestCaseError> {
     let mut txn_bytes = vec![];
     tx.write(&mut txn_bytes).unwrap();
     let txo = Transaction::read(&txn_bytes[..], tx.consensus_branch_id).unwrap();
+
+    prop_assert_eq!(tx.v7_fields(), txo.v7_fields());
+    // The v5 generator may give spends different anchors even though the wire format
+    // encodes one shared anchor. From v6 onward the anchor is authorizing data.
+    if matches!(tx.version, TxVersion::V6 | TxVersion::V7) {
+        prop_assert_eq!(tx.txid(), txo.txid());
+        prop_assert_eq!(tx.auth_commitment(), txo.auth_commitment());
+        let mut rewritten = vec![];
+        txo.write(&mut rewritten).unwrap();
+        prop_assert_eq!(&txn_bytes, &rewritten);
+    }
+    // The envelope digests decode each payload on its own, and reach the digest functions
+    // the typed digesters use from those payloads, so they must agree.
+    if tx.version == TxVersion::V7 {
+        if let Some(bundle) = tx.sapling_bundle() {
+            let decoded = txo.sapling_bundle().unwrap();
+            prop_assert!(
+                bundle
+                    .shielded_spends()
+                    .iter()
+                    .map(|s| s.anchor())
+                    .eq(decoded.shielded_spends().iter().map(|s| s.anchor()))
+            );
+        }
+        let envelope = super::v7::Envelope::read(&txn_bytes[..]).unwrap();
+        prop_assert_eq!(envelope.txid(|_| None).unwrap(), tx.txid());
+        prop_assert_eq!(
+            envelope.auth_digest(|_| None).unwrap(),
+            tx.auth_commitment()
+        );
+    }
 
     prop_assert_eq!(tx.version, txo.version);
     prop_assert_eq!(tx.lock_time, txo.lock_time);
@@ -881,6 +1073,14 @@ proptest! {
     #[test]
     #[cfg(all(feature = "expensive-tests", not(feature = "no-expensive-tests")))]
     fn tx_serialization_roundtrip_heartwood(tx in arb_tx(BranchId::Heartwood)) {
+        check_roundtrip(tx)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(10))]
+    #[test]
+    fn tx_serialization_roundtrip_nu8(tx in arb_tx(BranchId::Nu8)) {
         check_roundtrip(tx)?;
     }
 }
@@ -1150,5 +1350,157 @@ fn zip_0244() {
             v5_signature_hash(&txdata, &SignableInput::Shielded, &txid_parts).as_ref(),
             tv.sighash_shielded
         );
+    }
+}
+
+/// Replaces the single occurrence of `old` in `data` with `new`.
+#[cfg(test)]
+fn replace_once(data: &[u8], old: &[u8; 32], new: &[u8; 32]) -> Vec<u8> {
+    let positions = data
+        .windows(32)
+        .enumerate()
+        .filter(|(_, w)| w == old)
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    assert_eq!(positions.len(), 1, "the 32 bytes occur exactly once");
+    let mut out = data.to_vec();
+    out[positions[0]..positions[0] + 32].copy_from_slice(new);
+    out
+}
+
+/// A Sapling `cv` that is not a valid, non-small-order point no longer fails to parse.
+/// Parsing keeps the bytes, and verification rejects them, without panicking anywhere.
+#[test]
+fn invalid_sapling_value_commitments_parse_and_fail_verification() {
+    use bellman::groth16::Proof;
+    use sapling::{
+        BatchValidator, SaplingVerificationContext, circuit::pinned_verifying_keys,
+        value::CommitmentSum,
+    };
+
+    use crate::transaction::sighash_v4::v4_signature_hash;
+
+    let (spend_vk, output_vk) = pinned_verifying_keys();
+    let spend_pvk = spend_vk.prepare();
+    let output_pvk = output_vk.prepare();
+
+    // Reads a Canopy transaction and checks it round-trips, returning it and its sighash.
+    let read = |data: &[u8]| {
+        let tx = Transaction::read(data, BranchId::Canopy).unwrap();
+        let mut encoded = Vec::with_capacity(data.len());
+        tx.write(&mut encoded).unwrap();
+        assert_eq!(data, &encoded[..]);
+        let sighash: [u8; 32] = v4_signature_hash(tx.deref(), &SignableInput::Shielded)
+            .as_ref()
+            .try_into()
+            .unwrap();
+        (tx, sighash)
+    };
+    // Runs every Sapling check reachable for the bundle: the batch validator, the single
+    // verifier for each spend and output, and `try_sum` over all the commitments.
+    let verify = |tx: &Transaction, sighash: [u8; 32]| {
+        let bundle = tx.sapling_bundle().unwrap();
+
+        let mut batch = BatchValidator::new();
+        let batch_ok = batch.check_bundle(bundle.clone(), sighash)
+            && batch.validate(spend_vk, output_vk, rand::rng());
+
+        let mut ctx = SaplingVerificationContext::new();
+        let spends_ok = bundle
+            .shielded_spends()
+            .iter()
+            .map(|spend| {
+                ctx.check_spend(
+                    spend.cv(),
+                    *spend.anchor(),
+                    &spend.nullifier().0,
+                    *spend.rk(),
+                    &sighash,
+                    *spend.spend_auth_sig(),
+                    Proof::read(&spend.zkproof()[..]).unwrap(),
+                    &spend_pvk,
+                )
+            })
+            .collect::<Vec<_>>();
+        let outputs_ok = bundle
+            .shielded_outputs()
+            .iter()
+            .map(|output| {
+                ctx.check_output(
+                    output.cv(),
+                    *output.cmu(),
+                    jubjub::AffinePoint::from_bytes(output.ephemeral_key().0)
+                        .unwrap()
+                        .into(),
+                    Proof::read(&output.zkproof()[..]).unwrap(),
+                    &output_pvk,
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let cvs = bundle
+            .shielded_spends()
+            .iter()
+            .map(|spend| spend.cv())
+            .chain(bundle.shielded_outputs().iter().map(|output| output.cv()));
+        let sum_ok = CommitmentSum::try_sum(cvs).is_some();
+
+        (batch_ok, spends_ok, outputs_ok, sum_ok)
+    };
+
+    let data = &hex::decode(self::data::sapling_spend_output::TX_HEX.concat()).unwrap()[..];
+    let (tx, sighash) = read(data);
+    assert_eq!(
+        format!("{}", tx.txid()),
+        self::data::sapling_spend_output::TXID
+    );
+    let bundle = tx.sapling_bundle().unwrap();
+    assert!(!bundle.shielded_spends().is_empty());
+    assert!(!bundle.shielded_outputs().is_empty());
+
+    // The unmodified transaction passes every check, so a failure below is the `cv`'s.
+    let (batch_ok, spends_ok, outputs_ok, sum_ok) = verify(&tx, sighash);
+    assert!(batch_ok);
+    assert!(spends_ok.iter().all(|ok| *ok));
+    assert!(outputs_ok.iter().all(|ok| *ok));
+    assert!(sum_ok);
+
+    // The identity, which is of small order, and bytes that decode to no curve point.
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let mut off_curve = [0u8; 32];
+    off_curve[0] = 2;
+    assert!(bool::from(
+        jubjub::AffinePoint::from_bytes(off_curve).is_none()
+    ));
+
+    let spend_cv = bundle.shielded_spends()[0].cv().to_bytes();
+    let output_cv = bundle.shielded_outputs()[0].cv().to_bytes();
+    for bad in [identity, off_curve] {
+        // A bad spend `cv`.
+        let (tx, sighash) = read(&replace_once(data, &spend_cv, &bad));
+        assert_eq!(
+            tx.sapling_bundle().unwrap().shielded_spends()[0]
+                .cv()
+                .to_bytes(),
+            bad
+        );
+        let (batch_ok, spends_ok, _, sum_ok) = verify(&tx, sighash);
+        assert!(!batch_ok);
+        assert!(!spends_ok[0]);
+        assert!(!sum_ok);
+
+        // A bad output `cv`.
+        let (tx, sighash) = read(&replace_once(data, &output_cv, &bad));
+        assert_eq!(
+            tx.sapling_bundle().unwrap().shielded_outputs()[0]
+                .cv()
+                .to_bytes(),
+            bad
+        );
+        let (batch_ok, _, outputs_ok, sum_ok) = verify(&tx, sighash);
+        assert!(!batch_ok);
+        assert!(!outputs_ok[0]);
+        assert!(!sum_ok);
     }
 }

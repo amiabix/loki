@@ -30,7 +30,7 @@ use loki_poc::{
 use loki_relay_client::{ClientStore, OwnerInbox, RelayHttp, RelayRuntime};
 use incrementalmerkletree::frontier::NonEmptyFrontier;
 use orchard::{keys::Scope, tree::MerkleHashOrchard, Address};
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use serde_json::json;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;

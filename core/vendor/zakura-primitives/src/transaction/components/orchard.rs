@@ -1,5 +1,4 @@
 //! Functions for parsing & serialization of Orchard transaction components.
-use crate::encoding::ReadBytesExt;
 
 use alloc::vec::Vec;
 use core::convert::TryFrom;
@@ -10,19 +9,19 @@ use nonempty::NonEmpty;
 use core::mem::size_of;
 use orchard::{
     Action, Anchor, ValuePool,
-    bundle::{Authorization, Authorized, BundleVersion, Flags},
+    bundle::{Authorization, Authorized, BundleVersion, Flags, commitments::V7SignatureField},
     note::{ExtractedNoteCommitment, Nullifier, TransmittedNoteCiphertext},
     primitives::redpallas::{self, SigType, Signature, SpendAuth, VerificationKey},
     value::ValueCommitment,
 };
-use zcash_encoding::{Array, CompactSize, Vector};
 use zcash_note_encryption::{ENC_CIPHERTEXT_SIZE, EphemeralKeyBytes, OUT_CIPHERTEXT_SIZE};
+use zcash_protocol::encoding::{Array, CompactSize, Vector};
 use zcash_protocol::{
     consensus::{BranchId, OrchardProtocolRevision},
     value::ZatBalance,
 };
 
-use crate::transaction::Transaction;
+use crate::transaction::{Transaction, v7};
 
 pub const FLAG_SPENDS_ENABLED: u8 = 0b0000_0001;
 pub const FLAG_OUTPUTS_ENABLED: u8 = 0b0000_0010;
@@ -93,8 +92,7 @@ fn read_bundle<R: Read>(
     mut reader: R,
     bundle_version: Option<BundleVersion>,
 ) -> io::Result<Option<orchard::Bundle<Authorized, ZatBalance>>> {
-    #[allow(clippy::redundant_closure)]
-    let actions_without_auth = Vector::read(&mut reader, |r| read_action_without_auth(r))?;
+    let actions_without_auth = read_actions_without_auth(&mut reader)?;
     if actions_without_auth.is_empty() {
         Ok(None)
     } else {
@@ -108,7 +106,7 @@ fn read_bundle<R: Read>(
         let flags = read_flags(&mut reader, bundle_version)?;
         let value_balance = Transaction::read_amount(&mut reader)?;
         let anchor = read_anchor(&mut reader)?;
-        let proof_bytes = Vector::read(&mut reader, |r| r.read_u8())?;
+        let proof_bytes = Vector::read_bytes(&mut reader)?;
         let actions = NonEmpty::from_vec(
             actions_without_auth
                 .into_iter()
@@ -138,6 +136,177 @@ fn read_bundle<R: Read>(
         .map(Some)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
+}
+
+/// Reads a `compactSize`-prefixed sequence of Actions without their authorization,
+/// decoding every Action's points together (see `orchard::Action::batch_from_encodings`).
+fn read_actions_without_auth<R: Read>(mut reader: R) -> io::Result<Vec<Action<()>>> {
+    #[allow(clippy::redundant_closure)]
+    let encodings = Vector::read(&mut reader, |r| read_action_encoding(r))?;
+    orchard::Action::batch_from_encodings(encodings).map_err(|e| {
+        let kind = match e {
+            orchard::ActionDecodeError::InvalidCvNet | orchard::ActionDecodeError::InvalidRk => {
+                io::ErrorKind::InvalidInput
+            }
+            _ => io::ErrorKind::InvalidData,
+        };
+        io::Error::new(kind, e)
+    })
+}
+
+/// The effecting data of a v7 Orchard or Ironwood bundle ([ZIP 248]): its Actions
+/// without authorization, and its encoded flags.
+///
+/// The encoding is the same for both pools and every bundle version. Which flags a
+/// bundle may set depends on its [`BundleVersion`], which [`V7Effects::into_bundle`]
+/// checks.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+pub(crate) struct V7Effects {
+    actions: NonEmpty<Action<()>>,
+    flag_byte: u8,
+}
+
+/// The authorizing data of a v7 Orchard or Ironwood bundle, with each `sighashInfo` of
+/// any variant.
+pub(crate) struct V7Auth {
+    anchor: Anchor,
+    proof: Vec<u8>,
+    spend_auth_sigs: Vec<v7::sighash_info::Signature>,
+    binding_sig: v7::sighash_info::Signature,
+}
+
+impl V7Effects {
+    /// Reads the effecting data, which must have at least one Action.
+    pub(crate) fn read<R: Read>(mut reader: R) -> io::Result<Self> {
+        let actions =
+            NonEmpty::from_vec(read_actions_without_auth(&mut reader)?).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "an empty v7 Orchard-protocol bundle must be omitted",
+                )
+            })?;
+        let mut flag_byte = [0; 1];
+        reader.read_exact(&mut flag_byte)?;
+        Ok(Self {
+            actions,
+            flag_byte: flag_byte[0],
+        })
+    }
+
+    /// T.3.3 `orchard_effects_digest` or T.3.4 `ironwood_effects_digest`, for the bundle
+    /// of `pool`.
+    pub(crate) fn effects_digest(&self, pool: ValuePool) -> blake2b_simd::Hash {
+        orchard::bundle::commitments::hash_v7_bundle_effects(pool, &self.actions, self.flag_byte)
+    }
+
+    /// Reads the authorizing data that completes these effects, which has one spend
+    /// authorization signature per Action.
+    pub(crate) fn read_auth<R: Read>(&self, mut reader: R) -> io::Result<V7Auth> {
+        Ok(V7Auth {
+            anchor: read_anchor(&mut reader)?,
+            proof: Vector::read_bytes(&mut reader)?,
+            spend_auth_sigs: Array::read(&mut reader, self.actions.len(), |r| {
+                v7::sighash_info::Signature::read(r)
+            })?,
+            binding_sig: v7::sighash_info::Signature::read(&mut reader)?,
+        })
+    }
+
+    /// Assembles the bundle of `bundle_version` from these effects, their authorizing
+    /// data, whose signatures must use sighash variant 0, and `value_balance`, its entry
+    /// in `mValuePoolDeltas`.
+    pub(crate) fn into_bundle(
+        self,
+        auth: V7Auth,
+        value_balance: ZatBalance,
+        bundle_version: BundleVersion,
+    ) -> io::Result<orchard::Bundle<Authorized, ZatBalance>> {
+        let flags = read_flags(&[self.flag_byte][..], bundle_version)?;
+        let mut spend_auth_sigs = auth.spend_auth_sigs.into_iter();
+        let actions = self
+            .actions
+            .into_iter()
+            .map(|action| {
+                action.try_map(|_| {
+                    let sig = spend_auth_sigs
+                        .next()
+                        .expect("one signature was read for each of the Actions");
+                    sig.into_v0().map(Signature::<redpallas::SpendAuth>::from)
+                })
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let actions =
+            NonEmpty::from_vec(actions).expect("the effecting data has at least one Action");
+        let binding_signature = Signature::<redpallas::Binding>::from(auth.binding_sig.into_v0()?);
+
+        // `try_from_parts` rejects a proof whose length is not the canonical size for the
+        // number of Actions (GHSA-2x4w-pxqw-58v9).
+        orchard::Bundle::try_from_parts(
+            actions,
+            flags,
+            value_balance,
+            auth.anchor,
+            orchard::bundle::Authorized::from_parts(
+                orchard::Proof::new(auth.proof),
+                binding_signature,
+            ),
+            bundle_version,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+impl V7Auth {
+    /// A.1.3 `orchard_auth_digest` or A.1.4 `ironwood_auth_digest`, for the bundle of
+    /// `pool`.
+    pub(crate) fn auth_digest(&self, pool: ValuePool) -> blake2b_simd::Hash {
+        fn field(sig: &v7::sighash_info::Signature) -> V7SignatureField<'_> {
+            V7SignatureField {
+                sighash_info: sig.sighash_info.field_encoding(),
+                signature: sig.signature,
+            }
+        }
+        orchard::bundle::commitments::hash_v7_bundle_auth(
+            pool,
+            &self.anchor,
+            &self.proof,
+            self.spend_auth_sigs.iter().map(field),
+            field(&self.binding_sig),
+        )
+    }
+}
+
+/// Writes the effecting data of a v7 Orchard or Ironwood bundle.
+pub(crate) fn write_v7_effects<W: Write>(
+    mut writer: W,
+    bundle: &orchard::Bundle<Authorized, ZatBalance>,
+) -> io::Result<()> {
+    Vector::write_nonempty(&mut writer, bundle.actions(), |w, a| {
+        write_action_without_auth(w, a)
+    })?;
+    writer.write_all(&[bundle.flag_byte()])
+}
+
+/// Writes the authorizing data of a v7 Orchard or Ironwood bundle.
+pub(crate) fn write_v7_auth<W: Write>(
+    mut writer: W,
+    bundle: &orchard::Bundle<Authorized, ZatBalance>,
+) -> io::Result<()> {
+    writer.write_all(&bundle.anchor().to_bytes())?;
+    Vector::write(
+        &mut writer,
+        bundle.authorization().proof().as_ref(),
+        |w, b| w.write_all(&[*b]),
+    )?;
+    for action in bundle.actions() {
+        v7::sighash_info::write_v0(&mut writer)?;
+        writer.write_all(&<[u8; 64]>::from(action.authorization()))?;
+    }
+    v7::sighash_info::write_v0(&mut writer)?;
+    writer.write_all(&<[u8; 64]>::from(
+        bundle.authorization().binding_signature(),
+    ))
 }
 
 /// Returns the [`BundleVersion`] in effect for the given Orchard-protocol value pool
@@ -210,15 +379,20 @@ fn check_v6_bundle_version(bundle_version: BundleVersion) -> io::Result<()> {
 /// slot to read: the Orchard slot ([`ValuePool::Orchard`]) or the Ironwood slot
 /// ([`ValuePool::Ironwood`], whose flag-byte encoding permits the cross-address bit,
 /// unlike the Orchard v6 pool). The slot's [`BundleVersion`] is derived from
-/// `consensus_branch_id` (see [`bundle_version_for_branch`]); a non-empty bundle in a
-/// slot whose value pool is not supported under the transaction's consensus branch is
-/// rejected as invalid data.
+/// `consensus_branch_id` (see [`bundle_version_for_branch`]). A non-empty bundle is
+/// rejected as invalid data if the slot's value pool is not supported under the
+/// transaction's consensus branch, or if the branch predates NU6.3, whose bundle versions
+/// [`write_v6_bundle`] refuses.
 pub fn read_v6_bundle<R: Read>(
     reader: R,
     consensus_branch_id: BranchId,
     pool: ValuePool,
 ) -> io::Result<Option<orchard::Bundle<Authorized, ZatBalance>>> {
-    read_bundle(reader, bundle_version_for_branch(consensus_branch_id, pool))
+    read_bundle(
+        reader,
+        bundle_version_for_branch(consensus_branch_id, pool)
+            .filter(|version| check_v6_bundle_version(*version).is_ok()),
+    )
 }
 
 pub fn read_value_commitment<R: Read>(mut reader: R) -> io::Result<ValueCommitment> {
@@ -281,6 +455,24 @@ pub fn read_note_ciphertext<R: Read>(mut reader: R) -> io::Result<TransmittedNot
     reader.read_exact(&mut tnc.out_ciphertext)?;
 
     Ok(tnc)
+}
+
+/// Reads an Action's effecting data without decoding its points.
+fn read_action_encoding<R: Read>(mut reader: R) -> io::Result<orchard::ActionEncoding> {
+    let mut cv_net = [0u8; 32];
+    reader.read_exact(&mut cv_net)?;
+    let nf = read_nullifier(&mut reader)?;
+    let mut rk = [0u8; 32];
+    reader.read_exact(&mut rk)?;
+    let cmx = read_cmx(&mut reader)?;
+    let encrypted_note = read_note_ciphertext(&mut reader)?;
+    Ok(orchard::ActionEncoding {
+        cv_net,
+        nf,
+        rk,
+        cmx,
+        encrypted_note,
+    })
 }
 
 pub fn read_action_without_auth<R: Read>(mut reader: R) -> io::Result<Action<()>> {
@@ -478,7 +670,7 @@ pub mod testing {
     /// The Orchard-slot [`BundleVersion`] for a transaction version: `orchard_v3()` in v6 (where
     /// the Orchard pool forbids cross-address transfers), `orchard_v2()` otherwise.
     fn orchard_bundle_version(v: TxVersion) -> BundleVersion {
-        if matches!(v, TxVersion::V6) {
+        if matches!(v, TxVersion::V6 | TxVersion::V7) {
             return BundleVersion::orchard_v3();
         }
         let _ = v;

@@ -2,9 +2,9 @@
 
 use incrementalmerkletree::{Hashable, Marking, Retention};
 use orchard::{
-    Address, Bundle,
+    Address, Bundle, ValuePool,
     builder::{Builder, BundleType},
-    bundle::{Authorized, BatchValidator, BundleVersion, Flags, TxVersion},
+    bundle::{Authorized, BatchValidator, BundleVersion, Flags, SignatureDigests, TxVersion},
     circuit::{OrchardCircuitVersion, ProvingKey, VerifyingKey},
     keys::{FullViewingKey, PreparedIncomingViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
     note::{ExtractedNoteCommitment, NoteVersion},
@@ -21,7 +21,6 @@ use zcash_note_encryption::try_note_decryption;
 // need their own cache of immutable circuit keys.
 struct CachedTestKeys {
     circuit_version: OrchardCircuitVersion,
-    proving_key: OnceLock<ProvingKey>,
     verifying_key: OnceLock<VerifyingKey>,
 }
 
@@ -29,14 +28,20 @@ impl CachedTestKeys {
     const fn new(circuit_version: OrchardCircuitVersion) -> Self {
         Self {
             circuit_version,
-            proving_key: OnceLock::new(),
             verifying_key: OnceLock::new(),
         }
     }
 
     fn proving_key(&self) -> &ProvingKey {
-        self.proving_key
-            .get_or_init(|| ProvingKey::build(self.circuit_version))
+        assert!(
+            self.circuit_version.supports_proving(),
+            "historical tests must use frozen proofs"
+        );
+        static CURRENT: std::sync::OnceLock<ProvingKey> = std::sync::OnceLock::new();
+        CURRENT.get_or_init(|| {
+            ProvingKey::build(OrchardCircuitVersion::PostNu6_3)
+                .expect("current circuit supports proving")
+        })
     }
 
     fn verifying_key(&self) -> &VerifyingKey {
@@ -99,7 +104,7 @@ fn verify_bundle(bundle: &Bundle<Authorized, i64>, vk: &VerifyingKey, tx_version
 
 /// The flags used by the output-only (shielding and coinbase) steps of these tests: spends
 /// disabled, outputs enabled, cross-address transfers enabled. Every output-only bundle here
-/// targets a pool that permits cross-address transfers (Orchard pre-NU6.3 and Ironwood).
+/// targets Ironwood, which permits cross-address transfers.
 const SHIELDING_FLAGS: Flags = Flags::SPENDS_DISABLED;
 
 /// Creates a builder of the given `bundle_version` and `bundle_type` over the
@@ -123,18 +128,21 @@ fn output_only_builder(
 #[test]
 fn bundle_chain() {
     let mut rng = rng();
-    let keys = cached_test_keys(OrchardCircuitVersion::FixedPostNu6_2);
+    let keys = cached_test_keys(OrchardCircuitVersion::PostNu6_3);
     let pk = keys.proving_key();
     let vk = keys.verifying_key();
 
     let sk = SpendingKey::from_bytes([0; 32]).unwrap();
     let fvk = FullViewingKey::from(&sk);
-    let recipient = fvk.address_at(0u32, Scope::External);
+    let recipient = fvk.address(
+        orchard::keys::Diversifier::from_bytes(Default::default()),
+        Scope::External,
+    );
 
     // Create a shielding bundle.
     let shielding_bundle: Bundle<_, i64> = {
         let builder =
-            output_only_builder(BundleVersion::orchard_v2(), BundleType::DEFAULT, recipient);
+            output_only_builder(BundleVersion::ironwood_v3(), BundleType::DEFAULT, recipient);
         let (unauthorized, bundle_meta) = builder.build(&mut rng).unwrap().unwrap();
 
         assert_eq!(
@@ -149,8 +157,8 @@ fn bundle_chain() {
             Some(NoteValue::from_raw(5000))
         );
 
-        let sighash = unauthorized
-            .commitment(TxVersion::V5)
+        let sighash: [u8; 32] = unauthorized
+            .commitment(TxVersion::V6)
             .expect("bundle flags are representable in this format")
             .into();
         let proven = unauthorized.create_proof(pk, &mut rng).unwrap();
@@ -158,7 +166,7 @@ fn bundle_chain() {
     };
 
     // Verify the shielding bundle.
-    verify_bundle(&shielding_bundle, vk, TxVersion::V5);
+    verify_bundle(&shielding_bundle, vk, TxVersion::V6);
 
     // Create a shielded bundle spending the previous output.
     let shielded_bundle: Bundle<_, i64> = {
@@ -167,7 +175,7 @@ fn bundle_chain() {
             .actions()
             .iter()
             .find_map(|action| {
-                let domain = OrchardDomain::for_action(action);
+                let domain = IronwoodDomain::for_action(action);
                 try_note_decryption(&domain, &ivk, action)
             })
             .unwrap();
@@ -178,8 +186,8 @@ fn bundle_chain() {
 
         let mut builder = Builder::new(
             BundleType::DEFAULT,
-            BundleVersion::orchard_v2(),
-            BundleVersion::orchard_v2().default_flags(),
+            BundleVersion::ironwood_v3(),
+            BundleVersion::ironwood_v3().default_flags(),
             root.into(),
         )
         .unwrap();
@@ -189,8 +197,8 @@ fn bundle_chain() {
             Ok(())
         );
         let (unauthorized, _) = builder.build(&mut rng).unwrap().unwrap();
-        let sighash = unauthorized
-            .commitment(TxVersion::V5)
+        let sighash: [u8; 32] = unauthorized
+            .commitment(TxVersion::V6)
             .expect("bundle flags are representable in this format")
             .into();
         let proven = unauthorized.create_proof(pk, &mut rng).unwrap();
@@ -200,40 +208,19 @@ fn bundle_chain() {
     };
 
     // Verify the shielded bundle.
-    verify_bundle(&shielded_bundle, vk, TxVersion::V5);
+    verify_bundle(&shielded_bundle, vk, TxVersion::V6);
 }
 
-// A bundle built with the circuit version set to `InsecurePreNu6_2` produces a proof against
-// the historical (insecure) circuit, which verifies under the insecure verifying key but not
-// the fixed one. This is the path that lets tests reproduce pre-NU6.2 proofs.
 #[test]
-fn builder_builds_for_insecure_circuit_version() {
-    let mut rng = rng();
-    let insecure_keys = cached_test_keys(OrchardCircuitVersion::InsecurePreNu6_2);
-    let insecure_pk = insecure_keys.proving_key();
-    let insecure_vk = insecure_keys.verifying_key();
-    let fixed_vk = cached_test_keys(OrchardCircuitVersion::FixedPostNu6_2).verifying_key();
-
-    let sk = SpendingKey::from_bytes([0; 32]).unwrap();
-    let fvk = FullViewingKey::from(&sk);
-    let recipient = fvk.address_at(0u32, Scope::External);
-
-    let builder = output_only_builder(
+fn builder_rejects_historical_versions() {
+    for version in [
         BundleVersion::orchard_insecure_v1(),
-        BundleType::DEFAULT,
-        recipient,
-    );
-
-    let (unauthorized, _) = builder.build::<i64>(&mut rng).unwrap().unwrap();
-    let sighash: [u8; 32] = unauthorized
-        .commitment(TxVersion::V5)
-        .expect("bundle flags are representable in this format")
-        .into();
-    let proven = unauthorized.create_proof(insecure_pk, &mut rng).unwrap();
-    let bundle = proven.apply_signatures(&mut rng, sighash, &[]).unwrap();
-
-    assert!(matches!(bundle.verify_proof(insecure_vk), Ok(())));
-    assert!(bundle.verify_proof(fixed_vk).is_err());
+        BundleVersion::orchard_v2(),
+    ] {
+        assert!(
+            matches!(Builder::new(BundleType::DEFAULT, version, version.default_flags(), orchard::Anchor::empty_tree()), Err(orchard::builder::BuildError::UnsupportedProtocolVersion(v)) if v == version.protocol_version())
+        );
+    }
 }
 
 #[test]
@@ -241,7 +228,10 @@ fn ironwood_builder_outputs_decrypt_with_ironwood_domain() {
     let mut rng = rng();
     let sk = SpendingKey::from_bytes([0; 32]).unwrap();
     let fvk = FullViewingKey::from(&sk);
-    let recipient = fvk.address_at(0u32, Scope::External);
+    let recipient = fvk.address(
+        orchard::keys::Diversifier::from_bytes(Default::default()),
+        Scope::External,
+    );
     let ivk = PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::External));
 
     let builder = output_only_builder(BundleVersion::ironwood_v3(), BundleType::DEFAULT, recipient);
@@ -268,7 +258,10 @@ fn ironwood_bundle_helpers_decrypt_and_recover_outputs() {
     let mut rng = rng();
     let sk = SpendingKey::from_bytes([0; 32]).unwrap();
     let fvk = FullViewingKey::from(&sk);
-    let recipient = fvk.address_at(0u32, Scope::External);
+    let recipient = fvk.address(
+        orchard::keys::Diversifier::from_bytes(Default::default()),
+        Scope::External,
+    );
     let ivk = fvk.to_ivk(Scope::External);
     let ovk = fvk.to_ovk(Scope::External);
     let bundle_version = BundleVersion::ironwood_v3();
@@ -337,7 +330,10 @@ fn post_nu6_3_coinbase_bundle_proves_and_verifies() {
 
     let sk = SpendingKey::from_bytes([0; 32]).unwrap();
     let fvk = FullViewingKey::from(&sk);
-    let recipient = fvk.address_at(0u32, Scope::External);
+    let recipient = fvk.address(
+        orchard::keys::Diversifier::from_bytes(Default::default()),
+        Scope::External,
+    );
 
     let builder = output_only_builder(
         BundleVersion::ironwood_v3(),
@@ -369,7 +365,10 @@ fn unpadded_ironwood_bundle_builds_single_action() {
 
     let sk = SpendingKey::from_bytes([0; 32]).unwrap();
     let fvk = FullViewingKey::from(&sk);
-    let recipient = fvk.address_at(0u32, Scope::External);
+    let recipient = fvk.address(
+        orchard::keys::Diversifier::from_bytes(Default::default()),
+        Scope::External,
+    );
 
     let builder = output_only_builder(
         BundleVersion::ironwood_v3(),
@@ -396,27 +395,34 @@ fn post_nu6_3_restricted_bundle_chain() {
 
     let sk = SpendingKey::from_bytes([0; 32]).unwrap();
     let fvk = FullViewingKey::from(&sk);
-    let recipient = fvk.address_at(0u32, Scope::External);
+    let recipient = fvk.address(
+        orchard::keys::Diversifier::from_bytes(Default::default()),
+        Scope::External,
+    );
 
-    let shielding_bundle: Bundle<_, i64> = {
-        let builder =
-            output_only_builder(BundleVersion::orchard_v2(), BundleType::DEFAULT, recipient);
-
-        builder.build(&mut rng).unwrap().unwrap().0
-    };
-
-    let change_addr = fvk.address_at(0u32, Scope::Internal);
+    // A historical V2 note remains spendable under the current Orchard rules.
+    // Construct its note data directly; this test must not create a historical proof.
+    /// Deterministic note randomness for the historical spend fixture.
+    const HISTORICAL_RHO: [u8; 32] = [0; 32];
+    /// A valid seed for the fixed rho above.
+    const HISTORICAL_SEED: [u8; 32] = [1; 32];
+    /// Enough value for the change output and the bundle's positive value balance.
+    const HISTORICAL_VALUE: u64 = 5000;
+    let rho = orchard::note::Rho::from_bytes(&HISTORICAL_RHO).unwrap();
+    let seed = orchard::note::RandomSeed::from_bytes(HISTORICAL_SEED, &rho).unwrap();
+    let note = orchard::Note::from_parts(
+        recipient,
+        NoteValue::from_raw(HISTORICAL_VALUE),
+        rho,
+        seed,
+        NoteVersion::V2,
+    )
+    .unwrap();
+    let change_addr = fvk.address(
+        orchard::keys::Diversifier::from_bytes(Default::default()),
+        Scope::Internal,
+    );
     let restricted_bundle: Bundle<_, i64> = {
-        let ivk = PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::External));
-        let (note, _, _) = shielding_bundle
-            .actions()
-            .iter()
-            .find_map(|action| {
-                let domain = OrchardDomain::for_action(action);
-                try_note_decryption(&domain, &ivk, action)
-            })
-            .unwrap();
-
         let cmx: ExtractedNoteCommitment = note.commitment().into();
         let (root, merkle_path) = single_leaf_witness(&cmx);
 
@@ -472,7 +478,7 @@ fn post_nu6_3_restricted_bundle_chain() {
                 .is_none()
         );
 
-        let sighash = unauthorized
+        let sighash: [u8; 32] = unauthorized
             .commitment(TxVersion::V5)
             .expect("bundle flags are representable in this format")
             .into();
@@ -490,10 +496,11 @@ fn post_nu6_3_restricted_bundle_chain() {
     validator
         .add_bundle(
             &restricted_bundle,
-            restricted_bundle
-                .commitment(TxVersion::V5)
-                .expect("bundle flags are representable in this format")
-                .into(),
+            <[u8; 32]>::from(
+                restricted_bundle
+                    .commitment(TxVersion::V5)
+                    .expect("bundle flags are representable in this format"),
+            ),
         )
         .unwrap();
     assert!(validator.validate(&mut rng));
@@ -505,10 +512,11 @@ fn post_nu6_3_restricted_bundle_chain() {
         validator
             .add_bundle(
                 &restricted_bundle,
-                restricted_bundle
-                    .commitment(TxVersion::V5)
-                    .expect("bundle flags are representable in this format")
-                    .into(),
+                <[u8; 32]>::from(
+                    restricted_bundle
+                        .commitment(TxVersion::V5)
+                        .expect("bundle flags are representable in this format"),
+                ),
             )
             .is_err()
     );
@@ -528,7 +536,10 @@ fn ironwood_post_nu6_3_unrestricted_bundle_proves_and_verifies() {
 
     let sk = SpendingKey::from_bytes([0; 32]).unwrap();
     let fvk = FullViewingKey::from(&sk);
-    let recipient = fvk.address_at(0u32, Scope::External);
+    let recipient = fvk.address(
+        orchard::keys::Diversifier::from_bytes(Default::default()),
+        Scope::External,
+    );
 
     // Shield a note to spend (an unrestricted, output-only post-NU6.3 bundle).
     let shielding_bundle: Bundle<_, i64> = {
@@ -554,7 +565,10 @@ fn ironwood_post_nu6_3_unrestricted_bundle_proves_and_verifies() {
 
     // Spend the external-address note and send to a different (internal) address: a
     // cross-address transfer, which Ironwood permits but post-NU6.3 Orchard would forbid.
-    let change_addr = fvk.address_at(0u32, Scope::Internal);
+    let change_addr = fvk.address(
+        orchard::keys::Diversifier::from_bytes(Default::default()),
+        Scope::Internal,
+    );
     let mut builder = Builder::new(
         BundleType::DEFAULT,
         BundleVersion::ironwood_v3(),
@@ -581,7 +595,7 @@ fn ironwood_post_nu6_3_unrestricted_bundle_proves_and_verifies() {
         .expect("flags are representable under Ironwood");
     assert_eq!(flag_byte & 0b100, 0b100);
 
-    let sighash = unauthorized
+    let sighash: [u8; 32] = unauthorized
         .commitment(TxVersion::V6)
         .expect("bundle flags are representable in this format")
         .into();
@@ -591,4 +605,226 @@ fn ironwood_post_nu6_3_unrestricted_bundle_proves_and_verifies() {
         .unwrap();
 
     verify_bundle(&bundle, post_nu6_3_vk, TxVersion::V6);
+}
+
+/// The digest the spend authorization signature at `position` signs in the per-signature
+/// test: distinct for every position, as in a v7 transaction.
+fn position_digest(position: usize) -> [u8; 32] {
+    [u8::try_from(position).unwrap() + 1; 32]
+}
+
+/// The digest the binding signature signs in the per-signature test: distinct from every
+/// [`position_digest`].
+const BINDING_DIGEST: [u8; 32] = [0xbb; 32];
+
+/// Per-signature digests that give each action, in order, the digest for one of
+/// `positions`.
+fn digests_for(positions: impl IntoIterator<Item = usize>) -> SignatureDigests {
+    SignatureDigests::per_signature(
+        positions.into_iter().map(position_digest).collect(),
+        BINDING_DIGEST,
+    )
+}
+
+fn validates(
+    bundle: &Bundle<Authorized, i64>,
+    vk: &VerifyingKey,
+    digests: impl Into<SignatureDigests>,
+) -> bool {
+    let mut validator = BatchValidator::new(vk);
+    validator.add_bundle(bundle, digests).unwrap();
+    validator.validate(rng())
+}
+
+/// Asserts that the action at `index` is signed over the digest for its own position, and
+/// not over the digest for any other position.
+fn signed_at_own_position(bundle: &Bundle<Authorized, i64>, index: usize) {
+    let action = &bundle.actions()[index];
+    for position in 0..bundle.actions().len() {
+        let digest = position_digest(position);
+        assert_eq!(
+            action.rk().verify(&digest, action.authorization()).is_ok(),
+            position == index,
+            "action {index} checked against the digest for position {position}"
+        );
+    }
+}
+
+/// Asserts that the binding signature is signed over the binding digest, and not over the
+/// digest for any action's position.
+fn binding_signed_over_binding_digest(bundle: &Bundle<Authorized, i64>) {
+    let bvk = bundle.binding_validating_key();
+    let signature = bundle.authorization().binding_signature();
+    assert!(bvk.verify(&BINDING_DIGEST, signature).is_ok());
+    for position in 0..bundle.actions().len() {
+        assert!(bvk.verify(&position_digest(position), signature).is_err());
+    }
+}
+
+/// Each signature signs the digest for its own position, both for the dummy spends that
+/// `prepare` signs and for the real spend that `sign` or `append_signatures` adds, the
+/// binding signature signs the binding digest, and the batch validator checks each
+/// signature against its own digest.
+#[test]
+fn per_signature_digests_sign_and_verify() {
+    let mut rng = rng();
+    let keys = cached_test_keys(OrchardCircuitVersion::PostNu6_3);
+    let pk = keys.proving_key();
+    let vk = keys.verifying_key();
+
+    let sk = SpendingKey::from_bytes([0; 32]).unwrap();
+    let ask = SpendAuthorizingKey::from(&sk);
+    let fvk = FullViewingKey::from(&sk);
+    let recipient = fvk.address(
+        orchard::keys::Diversifier::from_bytes(Default::default()),
+        Scope::External,
+    );
+
+    // Both bundles below are padded to two actions.
+    let actions = 2;
+    let swapped = || digests_for([1, 0]);
+    // The right digest for every action, with another position's digest for the binding
+    // signature.
+    let wrong_binding = || {
+        SignatureDigests::per_signature(
+            (0..actions).map(position_digest).collect(),
+            position_digest(0),
+        )
+    };
+
+    let orchard_digests = || {
+        SignatureDigests::per_signature_for_pool(
+            ValuePool::Orchard,
+            (0..actions).map(position_digest).collect(),
+            [0; 32],
+        )
+    };
+
+    // Every action of a shielding bundle spends a dummy note, which `prepare` signs.
+    let shielding_bundle: Bundle<_, i64> = {
+        let builder =
+            output_only_builder(BundleVersion::ironwood_v3(), BundleType::DEFAULT, recipient);
+        let (unauthorized, _) = builder.build(&mut rng).unwrap().unwrap();
+        let proven = unauthorized.create_proof(pk, &mut rng).unwrap();
+        assert_eq!(proven.actions().len(), actions);
+        assert!(matches!(
+            proven.clone().prepare(&mut rng, orchard_digests()),
+            Err(orchard::builder::BuildError::SignatureDigestPool {
+                expected: ValuePool::Ironwood,
+                actual: ValuePool::Orchard,
+            })
+        ));
+        // Digests for a smaller or a larger bundle are rejected before anything is signed.
+        for supplied in [actions - 1, actions + 1] {
+            assert!(matches!(
+                proven.clone().prepare(&mut rng, digests_for(0..supplied)),
+                Err(orchard::builder::BuildError::SignatureDigestCount { expected, actual })
+                    if expected == actions && actual == supplied
+            ));
+            assert!(matches!(
+                proven
+                    .clone()
+                    .apply_signatures(&mut rng, digests_for(0..supplied), &[]),
+                Err(orchard::builder::BuildError::SignatureDigestCount { expected, actual })
+                    if expected == actions && actual == supplied
+            ));
+        }
+        proven
+            .apply_signatures(&mut rng, digests_for(0..actions), &[])
+            .unwrap()
+    };
+    for index in 0..shielding_bundle.actions().len() {
+        signed_at_own_position(&shielding_bundle, index);
+    }
+    binding_signed_over_binding_digest(&shielding_bundle);
+    assert!(validates(&shielding_bundle, vk, digests_for(0..actions)));
+    assert!(!validates(&shielding_bundle, vk, BINDING_DIGEST));
+    assert!(!validates(&shielding_bundle, vk, swapped()));
+    assert!(!validates(&shielding_bundle, vk, wrong_binding()));
+    for supplied in [actions - 1, actions + 1] {
+        let mut validator = BatchValidator::new(vk);
+        assert_eq!(
+            validator.add_bundle(&shielding_bundle, digests_for(0..supplied)),
+            Err(orchard::bundle::BatchError::SignatureDigestCount {
+                expected: actions,
+                actual: supplied,
+            })
+        );
+    }
+
+    let mut validator = BatchValidator::new(vk);
+    assert_eq!(
+        validator.add_bundle(&shielding_bundle, orchard_digests()),
+        Err(orchard::bundle::BatchError::SignatureDigestPool {
+            expected: ValuePool::Ironwood,
+            actual: ValuePool::Orchard,
+        })
+    );
+    validator
+        .add_bundle(
+            &shielding_bundle,
+            SignatureDigests::per_signature_for_pool(
+                ValuePool::Ironwood,
+                (0..actions).map(position_digest).collect(),
+                BINDING_DIGEST,
+            ),
+        )
+        .unwrap();
+    assert!(validator.validate(&mut rng));
+
+    // A bundle spending a real note, which `sign` or `append_signatures` signs.
+    let ivk = PreparedIncomingViewingKey::new(&fvk.to_ivk(Scope::External));
+    let (note, _, _) = shielding_bundle
+        .actions()
+        .iter()
+        .find_map(|action| try_note_decryption(&IronwoodDomain::for_action(action), &ivk, action))
+        .unwrap();
+    let (root, merkle_path) = single_leaf_witness(&note.commitment().into());
+    let mut builder = Builder::new(
+        BundleType::DEFAULT,
+        BundleVersion::ironwood_v3(),
+        BundleVersion::ironwood_v3().default_flags(),
+        root.into(),
+    )
+    .unwrap();
+    builder.add_spend(fvk, note, merkle_path).unwrap();
+    builder
+        .add_output(None, recipient, NoteValue::from_raw(5000), [0u8; 512])
+        .unwrap();
+    let (unauthorized, meta) = builder.build(&mut rng).unwrap().unwrap();
+    let real_spend = meta.spend_action_index(0).unwrap();
+    let proven = unauthorized.create_proof(pk, &mut rng).unwrap();
+    assert_eq!(proven.actions().len(), actions);
+
+    let signed: Bundle<_, i64> = proven
+        .clone()
+        .apply_signatures(&mut rng, digests_for(0..actions), &[ask])
+        .unwrap();
+    for index in 0..signed.actions().len() {
+        signed_at_own_position(&signed, index);
+    }
+    binding_signed_over_binding_digest(&signed);
+    assert!(validates(&signed, vk, digests_for(0..actions)));
+    assert!(!validates(&signed, vk, swapped()));
+    assert!(!validates(&signed, vk, wrong_binding()));
+
+    // An external signature is accepted at the position whose digest it signs.
+    let external = signed.actions()[real_spend].authorization().clone();
+    let appended: Bundle<_, i64> = proven
+        .clone()
+        .prepare(&mut rng, digests_for(0..actions))
+        .unwrap()
+        .append_signatures(core::slice::from_ref(&external))
+        .unwrap()
+        .finalize()
+        .unwrap();
+    signed_at_own_position(&appended, real_spend);
+    assert!(validates(&appended, vk, digests_for(0..actions)));
+    assert!(matches!(
+        proven
+            .prepare(&mut rng, swapped())
+            .unwrap()
+            .append_signatures(&[external]),
+        Err(orchard::builder::BuildError::InvalidExternalSignature)
+    ));
 }

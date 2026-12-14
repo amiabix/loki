@@ -7,11 +7,11 @@ publish = false
 [dependencies]
 hex = "0.4"
 loki-poc = { path = ".." }
-orchard = { package = "zakura-orchard", version = "=2.2.0" }
-pczt = { package = "zakura-pczt", version = "=0.1.0-rc4", features = ["orchard"] }
-reddsa_frost = { package = "zakura-reddsa", version = "=2.2.0", features = ["frost"] }
+orchard = { package = "zakura-orchard", version = "=7.0.0-rc.1" }
+pczt = { package = "zakura-pczt", version = "=0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries", rev = "baf6b11fcaec46606827bd251d0d29fc4ee477a3", features = ["orchard"] }
+reddsa_frost = { package = "zakura-reddsa-frost", version = "=7.0.0-rc.1" }
 serde_json = "1"
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
-zcash_protocol = { package = "zakura-protocol", version = "=2.2.0" }
+zcash_protocol = { package = "zakura-protocol", version = "=7.0.0-rc.1" }
 zeroize = "1"

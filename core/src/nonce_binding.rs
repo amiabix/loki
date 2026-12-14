@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 
 struct Group {
     packages: BTreeMap<frost::Identifier, frost::keys::KeyPackage>,

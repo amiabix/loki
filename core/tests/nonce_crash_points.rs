@@ -2,7 +2,7 @@ use loki_poc::signer::{
     nonce::{NonceError, NonceState, NonceStore},
     secure_element::SoftwareSecureElement,
 };
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
 struct Drill {

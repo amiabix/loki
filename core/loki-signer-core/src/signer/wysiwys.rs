@@ -25,7 +25,7 @@ pub struct PaymentView {
 
 pub fn describe_pczt(pczt_bytes: &[u8], vault_fvk: &FullViewingKey) -> Result<PaymentView, String> {
     let parsed = pczt::Pczt::parse(pczt_bytes).map_err(|e| format!("pczt parse: {e:?}"))?;
-    if *parsed.global().tx_version() != zcash_protocol::constants::V6_TX_VERSION {
+    if !crate::candidate::has_builder_tx_version(parsed.global()) {
         return Err("unsupported transaction version".into());
     }
     if !parsed.orchard().actions().is_empty()
@@ -201,7 +201,7 @@ mod tests {
         value::NoteValue,
         NoteVersion,
     };
-    use reddsa_frost::frost::redpallas as frost;
+    use reddsa_frost::redpallas as frost;
     use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
 
     const SPEND_VALUE: u64 = 625_000_000;

@@ -1,6 +1,6 @@
 --- a/src/builder.rs
 +++ b/src/builder.rs
-@@ -353,6 +353,13 @@
+@@ -393,6 +393,13 @@
      pub(crate) scope: Scope,
      pub(crate) note: Note,
      pub(crate) merkle_path: Option<MerklePath>,
@@ -14,14 +14,14 @@
  }
  
  impl SpendInfo {
-@@ -373,6 +380,42 @@
+@@ -413,9 +420,45 @@
              scope,
              note,
              merkle_path: Some(merkle_path),
 +            alpha: None,
-+        })
-+    }
-+
+         })
+     }
+ 
 +    /// LOKI PATCH (B2): as [`SpendInfo::new`], but with a caller-selected spend
 +    /// authorization randomizer `alpha`.
 +    ///
@@ -54,10 +54,13 @@
 +        Self::unwitnessed(fvk, note).map(|mut spend| {
 +            spend.alpha = Some(alpha);
 +            spend
-         })
-     }
- 
-@@ -393,6 +436,7 @@
++        })
++    }
++
+     /// Constructs a spend whose Merkle witness is DEFERRED to proving time ([ZIP 374]):
+     /// the spend carries no path, so it may only be added to a bundle whose anchor is
+     /// deferred (see [`Builder::new_with_anchor_deferred`]), and the PCZT it is built into
+@@ -433,6 +476,7 @@
              scope,
              note,
              merkle_path: None,
@@ -65,7 +68,7 @@
          })
      }
  
-@@ -411,6 +455,7 @@
+@@ -451,6 +495,7 @@
              scope: Scope::External,
              note,
              merkle_path,
@@ -73,27 +76,23 @@
          }
      }
  
-@@ -448,7 +493,10 @@
+@@ -488,7 +533,11 @@
      ) {
          let nf_old = self.note.nullifier(&self.fvk);
          let ak: SpendValidatingKey = self.fvk.clone().into();
--        let alpha = pallas::Scalar::random(&mut rng);
+-        let alpha = redpallas::SpendAuthRandomizer::from_scalar(pallas::Scalar::random(&mut rng));
 +        // LOKI PATCH (B2): honour a caller-selected alpha; otherwise behave as upstream.
-+        let alpha = self
-+            .alpha
-+            .unwrap_or_else(|| pallas::Scalar::random(&mut rng));
++        let alpha = redpallas::SpendAuthRandomizer::from_scalar(
++            self.alpha
++                .unwrap_or_else(|| pallas::Scalar::random(&mut rng)),
++        );
          let rk = ak.randomize(&alpha);
  
          (nf_old, ak, alpha, rk)
-@@ -1015,6 +1063,32 @@
-         }
+@@ -1063,6 +1112,32 @@
+         Ok(())
+     }
  
-         let spend = SpendInfo::unwitnessed(fvk, note).ok_or(SpendError::FvkMismatch)?;
-+        self.spends.push(spend);
-+
-+        Ok(())
-+    }
-+
 +    /// LOKI PATCH (B2): as [`Builder::add_spend_unwitnessed`], with a caller-selected
 +    /// spend authorization randomizer.
 +    ///
@@ -115,10 +114,15 @@
 +
 +        let spend =
 +            SpendInfo::unwitnessed_with_alpha(fvk, note, alpha).ok_or(SpendError::FvkMismatch)?;
-         self.spends.push(spend);
- 
-         Ok(())
-@@ -1439,6 +1513,7 @@
++        self.spends.push(spend);
++
++        Ok(())
++    }
++
+     /// Adds an address which will receive funds in this transaction.
+     ///
+     /// In a bundle that disables cross-address transfers, ordinary outputs cannot be
+@@ -1486,6 +1561,7 @@
                  scope,
                  note,
                  merkle_path: Some(MerklePath::dummy(&mut rng)),
@@ -126,8 +130,16 @@
              };
              pairs.push((None, Some(chg_idx), spend, output));
          }
-@@ -3335,3 +3410,92 @@
-         bundle.create_proof(pk, &mut rng).unwrap();
+@@ -2044,6 +2120,7 @@
+                     scope: Scope::External,
+                     note,
+                     merkle_path: Some(MerklePath::dummy(rng)),
++                    alpha: None,
+                 };
+                 let output =
+                     OutputInfo::new(None, recipient, NoteValue::ZERO, note_version, [0; 512]);
+@@ -3765,3 +3842,91 @@
+         &self.authorization().proof.circuits
      }
  }
 +
@@ -145,8 +157,7 @@
 +        tree::MerklePath,
 +        value::NoteValue,
 +    };
-+    use ff::Field;
-+    use pasta_curves::pallas;
++    use crate::backend::{pallas, prelude::*};
 +    use rand::{rand_core::UnwrapErr, rngs::SysRng};
 +
 +    fn fixture() -> (FullViewingKey, Note, MerklePath, UnwrapErr<SysRng>) {
@@ -182,10 +193,10 @@
 +
 +        let (_nf, ak, used_alpha, rk) = spend.build(&mut rng);
 +
-+        assert_eq!(used_alpha, alpha, "build() must use the alpha we chose");
++        assert_eq!(used_alpha.to_bytes(), alpha.to_repr(), "build() must use the alpha we chose");
 +        assert_eq!(
 +            <[u8; 32]>::from(&rk),
-+            <[u8; 32]>::from(&ak.randomize(&alpha)),
++            <[u8; 32]>::from(&ak.randomize(&used_alpha)),
 +            "rk must equal ak randomized by that alpha"
 +        );
 +    }

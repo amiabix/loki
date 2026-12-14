@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use zeroize::Zeroizing;
 
 use super::backup::BackupArtifact;

@@ -59,38 +59,38 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.95.0 --profile minimal --target wasm32-unknown-unknown
+        run: rustup toolchain install 1.97.0 --profile minimal --target wasm32-unknown-unknown
       # The frostd tests need a live relay on loopback; this is the ZF frostd revision the
       # testnet host runs.
       - name: Start frostd
         run: |
-          cargo +1.95.0 install --locked --git https://github.com/ZcashFoundation/frost-tools --rev 53df99c2bd61f7cb60a0d1f634822a76be3799cf frostd
+          cargo +1.97.0 install --locked --git https://github.com/ZcashFoundation/frost-tools --rev 53df99c2bd61f7cb60a0d1f634822a76be3799cf frostd
           frostd -n -p 2744 > "$RUNNER_TEMP/frostd.log" 2>&1 &
       - name: Test core
         working-directory: core
         env:
           FROSTD_URL: http://127.0.0.1:2744
-        run: cargo +1.95.0 test --locked
+        run: cargo +1.97.0 test --locked
       - name: Test loki-signer-core
         working-directory: core
-        run: cargo +1.95.0 test --locked -p loki-signer-core
+        run: cargo +1.97.0 test --locked -p loki-signer-core
       - name: Build wasm signer
         working-directory: core
         env:
           RUSTFLAGS: --cfg getrandom_backend="wasm_js"
-        run: cargo +1.95.0 build --locked -p loki-signer-wasm --target wasm32-unknown-unknown
+        run: cargo +1.97.0 build --locked -p loki-signer-wasm --target wasm32-unknown-unknown
       - name: Build wasm transport
         working-directory: core/wasm-transport
         env:
           RUSTFLAGS: --cfg getrandom_backend="wasm_js"
-        run: cargo +1.95.0 build --locked --target wasm32-unknown-unknown
+        run: cargo +1.97.0 build --locked --target wasm32-unknown-unknown
 
   macos-signer:
     name: LokiSigner (macOS arm64)
     runs-on: macos-26
     timeout-minutes: 45
     env:
-      RUSTUP_TOOLCHAIN: 1.95.0
+      RUSTUP_TOOLCHAIN: 1.97.0
       DEVELOPER_DIR: /Applications/Xcode_26.1.1.app/Contents/Developer
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0

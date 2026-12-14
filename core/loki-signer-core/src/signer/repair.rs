@@ -20,7 +20,7 @@
 //! retire a suspected-compromised share — that still requires a fresh vault / re-key. This
 //! ceremony is implemented but UNAUDITED; do not expose it in product until reviewed.
 
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use frost::keys::repairable::{Delta, Sigma};
 use frost::keys::{KeyPackage, PublicKeyPackage};
 use frost::{Identifier, PallasBlake2b512};

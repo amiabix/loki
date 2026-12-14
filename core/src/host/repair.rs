@@ -6,7 +6,7 @@ use std::{
 
 use axum::{extract::State, http::StatusCode, Json};
 use frost::keys::repairable::{Delta, Sigma};
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -787,7 +787,7 @@ pub(super) fn restore_vault_from_repair(
 mod tests {
     use std::collections::BTreeMap;
 
-    use reddsa_frost::frost::redpallas as frost;
+    use reddsa_frost::redpallas as frost;
     use frost::keys::repairable::{Delta, Sigma};
     use serde_json::Value;
 
