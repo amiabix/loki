@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 
 use blake2b_simd::Params;
 use orchard::keys::FullViewingKey;
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use zcash_protocol::consensus::Parameters;
 use zeroize::{Zeroize, Zeroizing};
 

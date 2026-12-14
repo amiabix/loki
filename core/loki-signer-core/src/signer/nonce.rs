@@ -12,7 +12,7 @@ use crate::signer::secure_element::{file_binding, SealedShare, SecureElement};
 use crate::signing_session::{
     nonce_claim_id, nonce_claim_record, valid_witness_pins, NonceWitness, WitnessPins,
 };
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -314,7 +314,7 @@ pub enum NonceState {
 mod tests {
     use super::*;
     use crate::signer::secure_element::SoftwareSecureElement;
-    use reddsa_frost::frost::redpallas as frost;
+    use reddsa_frost::redpallas as frost;
     use std::collections::BTreeMap;
     use std::fs;
 

@@ -18,12 +18,14 @@ pub fn finalized_sighash(tx: &Transaction) -> Result<[u8; 32], String> {
         |_| Ok::<_, String>(None),
         |_| Ok::<_, String>(None),
         Ok::<_, String>,
+        |_| Ok::<_, String>(None),
     )?;
     let digest = zcash_primitives::transaction::sighash::signature_hash(
         &data,
         &zcash_primitives::transaction::sighash::SignableInput::Shielded,
         &data.digest(zcash_primitives::transaction::txid::TxIdDigester),
-    );
+    )
+    .map_err(|e| format!("sighash: {e:?}"))?;
     Ok(*digest.as_ref())
 }
 
@@ -73,7 +75,8 @@ pub fn prove(
         return Err("anchor or witnesses changed the approved transaction effects".into());
     }
     let pk =
-        orchard::circuit::ProvingKey::build(orchard::circuit::OrchardCircuitVersion::PostNu6_3);
+        orchard::circuit::ProvingKey::build(orchard::circuit::OrchardCircuitVersion::PostNu6_3)
+            .map_err(|e| format!("proving key: {e:?}"))?;
     let proved = Prover::new(updated)
         .create_ironwood_proof(&pk)
         .map_err(|e| format!("proof: {e:?}"))?

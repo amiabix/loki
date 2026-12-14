@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use loki_poc::zip2005;
 use orchard::keys::{FullViewingKey, SpendingKey};
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 
 #[test]
 fn zf_crates_sign_2_of_3_rerandomized_and_verify() {

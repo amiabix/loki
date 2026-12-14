@@ -24,10 +24,10 @@ zeroize = "1"
 xeddsa = "1"
 rand = "0.10"
 # The co-signer candidate review (paymentCheck) parses the PCZT itself, like the native host.
-pczt = { package = "zakura-pczt", version = "=0.1.0-rc4", features = ["orchard"] }
-zcash_protocol = { package = "zakura-protocol", version = "=2.2.0" }
+pczt = { package = "zakura-pczt", version = "=0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries", rev = "baf6b11fcaec46606827bd251d0d29fc4ee477a3", features = ["orchard"] }
+zcash_protocol = { package = "zakura-protocol", version = "=7.0.0-rc.1" }
 serde = { version = "1", features = ["derive"] }
-orchard = { package = "zakura-orchard", version = "=2.2.0", default-features = false, features = ["std", "unstable-frost", "unstable-voting-circuits"] }
+orchard = { package = "zakura-orchard", version = "=7.0.0-rc.1", default-features = false, features = ["std", "unstable-frost"] }
 
 [build-dependencies]
 # Same archiver probe secp256k1-sys uses, to know whether its C is linked (build.rs).

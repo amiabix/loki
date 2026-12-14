@@ -105,7 +105,7 @@ impl BlockSource for DownloadedBlocks {
         mut with_block: F,
     ) -> Result<(), ScanError<E, Self::Error>>
     where
-        F: FnMut(CompactBlock) -> Result<(), ScanError<E, Self::Error>>,
+        F: FnMut(&CompactBlock) -> Result<(), ScanError<E, Self::Error>>,
     {
         let blocks = self.0.lock().map_err(|_| {
             ScanError::BlockSource(io::Error::other("compact block cache poisoned"))
@@ -114,7 +114,7 @@ impl BlockSource for DownloadedBlocks {
             .range(from_height.map(u32::from).unwrap_or(0)..)
             .take(limit.unwrap_or(usize::MAX))
         {
-            with_block(block.clone())?;
+            with_block(block)?;
         }
         Ok(())
     }
@@ -196,14 +196,14 @@ impl BlockSource for Blocks<'_> {
         mut with_block: F,
     ) -> Result<(), ScanError<E, Self::Error>>
     where
-        F: FnMut(CompactBlock) -> Result<(), ScanError<E, Self::Error>>,
+        F: FnMut(&CompactBlock) -> Result<(), ScanError<E, Self::Error>>,
     {
         let blocks = self
             .0
             .iter()
             .filter(|block| from_height.is_none_or(|height| block.height >= u64::from(height)));
         for block in blocks.take(limit.unwrap_or(usize::MAX)) {
-            with_block(block.clone())?;
+            with_block(block)?;
         }
         Ok(())
     }
@@ -574,6 +574,10 @@ impl VaultWallet {
         self.release_confirmed_reservations()
     }
 
+    pub(crate) fn network(&self) -> VaultNetwork {
+        self.network
+    }
+
     pub fn scanned_height(&self) -> Result<Option<u32>, String> {
         self.db
             .block_fully_scanned()
@@ -812,7 +816,7 @@ impl VaultWallet {
                 propose(&mut self.db, confirmations, NoteSelection::PreferConsolidation)
                     .map_err(|error| {
                         let covers_one_note = |db: &mut Database, policy| {
-                            propose(db, policy, NoteSelection::PreferSingle).is_ok_and(|proposal| {
+                            propose(db, policy, NoteSelection::PreferConsolidation).is_ok_and(|proposal| {
                                 proposal.steps().first().shielded_inputs().is_some_and(|inputs| {
                                     inputs.notes().len() <= loki_signer_core::signing_session::MAX_SPENDS
                                 })

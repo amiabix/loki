@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.97"
 name = "zakura-orchard"
-version = "2.2.0"
+version = "7.0.0-rc.1"
 authors = [
     "Dev Ojha <ValarDragon@users.noreply.github.com>",
     "Sean Bowe <ewillbefull@gmail.com>",
@@ -38,7 +38,12 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/zakura-core/common"
 
 [package.metadata.docs.rs]
-all-features = true
+features = [
+    "test-dependencies",
+    "unstable-frost",
+    "weighted-merkle",
+    "circuit-composition",
+]
 rustdoc-args = [
     "--cfg",
     "docsrs",
@@ -47,59 +52,93 @@ rustdoc-args = [
 ]
 
 [features]
+aarch64-asm = [
+    "sensei?/aarch64-asm",
+    "orchard-legacy?/aarch64-asm",
+]
+backend-halo2 = ["dep:orchard-legacy"]
+backend-sensei = ["dep:sensei"]
 circuit = [
-    "dep:halo2_gadgets",
-    "dep:halo2_proofs",
-    "std",
+    "prover",
+    "verifier",
+]
+circuit-composition = [
+    "backend-halo2",
+    "prover",
 ]
 circuit-fixtures = [
+    "orchard-legacy?/circuit-fixtures",
     "circuit",
-    "halo2_proofs/unstable-circuit-fixtures",
 ]
 default = [
+    "backend-halo2",
+    "wallet",
+    "zip32-addresses",
     "circuit",
     "multicore",
     "std",
 ]
 dev-graph = [
-    "halo2_proofs?/dev-graph",
+    "orchard-legacy?/dev-graph",
     "image",
     "plotters",
 ]
+image = []
 multicore = [
-    "halo2_proofs?/multicore",
+    "sensei?/multicore",
+    "orchard-legacy?/multicore",
     "dep:maybe-rayon",
     "maybe-rayon/threads",
 ]
-orbits = ["halo2_proofs?/orbits"]
+orbits = ["orchard-legacy?/orbits"]
 portable = [
-    "pasta_curves/portable",
-    "halo2_proofs?/portable",
+    "sensei?/portable",
+    "orchard-legacy?/portable",
+]
+prover = [
+    "std",
+    "sensei?/prover",
+    "orchard-legacy?/circuit",
 ]
 prover-fingerprint = [
+    "orchard-legacy?/prover-fingerprint",
+    "zip32-addresses",
     "circuit",
-    "halo2_proofs/unstable-prover-fingerprint",
 ]
 std = [
     "corez/std",
-    "group/wnaf-memuse",
-    "reddsa/std",
+    "sensei?/std",
+    "orchard-legacy?/std",
 ]
 test-dependencies = [
+    "wallet",
+    "sensei?/test-dependencies",
+    "orchard-legacy?/test-dependencies",
     "proptest",
     "rand/std",
     "rand/std_rng",
 ]
-unstable-frost = []
-unstable-voting-circuits = ["dep:visibility"]
-verifier-fingerprint = [
-    "circuit",
-    "halo2_proofs/unstable-verifier-fingerprint",
+unstable-frost = ["dep:visibility"]
+verifier = [
+    "std",
+    "sensei?/verifier",
+    "orchard-legacy?/circuit",
 ]
+verifier-fingerprint = [
+    "orchard-legacy?/verifier-fingerprint",
+    "zip32-addresses",
+    "circuit",
+]
+wallet = ["dep:zip32"]
 weighted-merkle = []
 x86_64-asm = [
-    "pasta_curves/x86_64-asm",
-    "halo2_proofs?/x86_64-asm",
+    "sensei?/x86_64-asm",
+    "orchard-legacy?/x86_64-asm",
+]
+zip32-addresses = [
+    "wallet",
+    "dep:aes",
+    "dep:fpe",
 ]
 
 [lib]
@@ -107,67 +146,109 @@ name = "orchard"
 path = "src/lib.rs"
 bench = false
 
-[[example]]
-name = "generate_lagrange_coeffs"
-path = "examples/generate_lagrange_coeffs.rs"
-required-features = [
-    "circuit",
-    "unstable-voting-circuits",
-]
-
 [[test]]
 name = "builder"
 path = "tests/builder.rs"
 
 [[test]]
+name = "composition_api"
+path = "tests/composition_api.rs"
+required-features = [
+    "circuit-composition",
+    "test-dependencies",
+]
+
+[[test]]
 name = "ironwood_batch_timings"
 path = "tests/ironwood_batch_timings.rs"
-required-features = ["circuit"]
+required-features = [
+    "test-dependencies",
+    "circuit",
+    "zip32-addresses",
+]
 
 [[test]]
 name = "platform_smoke"
 path = "tests/platform_smoke.rs"
 
 [[bench]]
+name = "batch_validation"
+path = "benches/batch_validation.rs"
+harness = false
+required-features = [
+    "test-dependencies",
+    "circuit",
+    "multicore",
+    "zip32-addresses",
+]
+
+[[bench]]
+name = "binding_key"
+path = "benches/binding_key.rs"
+harness = false
+required-features = [
+    "test-dependencies",
+    "std",
+]
+
+[[bench]]
 name = "circuit"
 path = "benches/circuit.rs"
 harness = false
-required-features = ["circuit"]
+required-features = [
+    "test-dependencies",
+    "circuit",
+    "zip32-addresses",
+]
 
 [[bench]]
 name = "ironwood_k11_prover"
 path = "benches/ironwood_k11_prover.rs"
 harness = false
-required-features = ["circuit"]
+required-features = [
+    "test-dependencies",
+    "circuit",
+    "zip32-addresses",
+]
 
 [[bench]]
 name = "merkle"
 path = "benches/merkle.rs"
 harness = false
+required-features = ["test-dependencies"]
 
 [[bench]]
 name = "note_decryption"
 path = "benches/note_decryption.rs"
 harness = false
-required-features = ["circuit"]
+required-features = [
+    "test-dependencies",
+    "circuit",
+    "zip32-addresses",
+]
 
 [[bench]]
 name = "post_nu6_3_k11_keygen"
 path = "benches/post_nu6_3_k11_keygen.rs"
 harness = false
-required-features = ["circuit"]
+required-features = [
+    "test-dependencies",
+    "circuit",
+    "zip32-addresses",
+]
 
 [[bench]]
 name = "small"
 path = "benches/small.rs"
 harness = false
+required-features = [
+    "test-dependencies",
+    "zip32-addresses",
+]
 
 [dependencies.aes]
-version = "0.8"
-
-[dependencies.bitvec]
-version = "1"
-default-features = false
+version = "0.9"
+optional = true
 
 [dependencies.blake2b_simd]
 version = "1"
@@ -178,45 +259,19 @@ version = "0.1.1"
 features = ["alloc"]
 default-features = false
 
-[dependencies.ff]
-version = "0.14"
-default-features = false
-
 [dependencies.fpe]
-version = "0.6"
+version = "0.7"
 features = ["alloc"]
+optional = true
 default-features = false
 
 [dependencies.getset]
 version = "0.1"
 
-[dependencies.group]
-version = "0.14"
-
-[dependencies.halo2_gadgets]
-version = "2.2.0"
-optional = true
-default-features = false
-package = "zakura-halo2-gadgets"
-
-[dependencies.halo2_proofs]
-version = "2.2.0"
-features = [
-    "batch",
-    "floor-planner-v1-legacy-pdqsort",
-]
-optional = true
-default-features = false
-package = "zakura-halo2-proofs"
-
 [dependencies.hex]
 version = "0.4"
 features = ["alloc"]
 default-features = false
-
-[dependencies.image]
-version = "0.24"
-optional = true
 
 [dependencies.incrementalmerkletree]
 version = "0.8.1"
@@ -224,10 +279,6 @@ version = "0.8.1"
 [dependencies.maybe-rayon]
 version = "0.1.0"
 optional = true
-default-features = false
-
-[dependencies.memuse]
-version = "0.2.2"
 default-features = false
 
 [dependencies.nonempty]
@@ -242,23 +293,15 @@ features = [
 ]
 default-features = false
 
-[dependencies.pasta_curves]
-version = "2.2.0"
-features = [
-    "default",
-    "glv",
-]
+[dependencies.orchard-legacy]
+version = "7.0.0-rc.1"
+optional = true
 default-features = false
-package = "zakura-pasta-curves"
+package = "zakura-orchard-legacy"
 
 [dependencies.plotters]
 version = "0.3.0"
 optional = true
-
-[dependencies.poseidon]
-version = "2.2.0"
-default-features = false
-package = "zakura-halo2-poseidon"
 
 [dependencies.proptest]
 version = ">=1.0.0, <1.7.0"
@@ -268,29 +311,16 @@ optional = true
 version = "0.10"
 default-features = false
 
-[dependencies.rand_core]
-version = "0.10"
+[dependencies.sensei]
+version = "0.2.0-rc.1"
+optional = true
 default-features = false
-
-[dependencies.rand_core_06]
-version = "0.6"
-default-features = false
-package = "rand_core"
-
-[dependencies.reddsa]
-version = "2.2.0"
-default-features = false
-package = "zakura-reddsa"
+package = "zakura-sensei"
 
 [dependencies.serde]
 version = "1.0"
 features = ["derive"]
 default-features = false
-
-[dependencies.sinsemilla]
-version = "2.2.0"
-default-features = false
-package = "zakura-sinsemilla"
 
 [dependencies.subtle]
 version = "2.6"
@@ -305,23 +335,25 @@ version = "0.1.1"
 optional = true
 
 [dependencies.zcash_note_encryption]
-version = "0.4.2"
+version = "7.0.0-rc.1"
+features = ["alloc"]
+default-features = false
+package = "zakura-note-encryption"
 
 [dependencies.zcash_spec]
 version = "0.2.1"
 
+[dependencies.zeroize]
+version = "1.4"
+default-features = false
+
 [dependencies.zip32]
 version = "0.2.0"
+optional = true
 default-features = false
 
 [dev-dependencies.criterion]
 version = "0.5"
-
-[dev-dependencies.halo2_gadgets]
-version = "2.2.0"
-features = ["test-dependencies"]
-default-features = false
-package = "zakura-halo2-gadgets"
 
 [dev-dependencies.hex]
 version = "0.4"
@@ -347,15 +379,21 @@ version = "1"
 [dev-dependencies.shardtree]
 version = "0.6"
 
-[dev-dependencies.sinsemilla]
-version = "2.2.0"
-features = ["test-dependencies"]
-default-features = false
-package = "zakura-sinsemilla"
-
 [dev-dependencies.zcash_note_encryption]
-version = "0.4.2"
-features = ["pre-zip-212"]
+version = "7.0.0-rc.1"
+features = [
+    "alloc",
+    "pre-zip-212",
+]
+default-features = false
+package = "zakura-note-encryption"
+
+[target.'cfg(all(target_arch = "aarch64", target_family = "unix"))'.dependencies.sensei]
+version = "0.2.0-rc.1"
+features = ["aarch64-asm"]
+optional = true
+default-features = false
+package = "zakura-sensei"
 
 [target."cfg(unix)".dev-dependencies.pprof]
 version = "0.15"

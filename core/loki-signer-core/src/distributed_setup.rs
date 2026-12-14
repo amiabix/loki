@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use blake2b_simd::Params;
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 
 pub struct Member {
     number: u16,
@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn general_dkg_sign_aggregate_verify() {
-        use reddsa_frost::frost::redpallas as frost;
+        use reddsa_frost::redpallas as frost;
         for (t, n) in [(2u16, 3u16), (2, 5), (3, 5), (4, 7)] {
             let certified = run_dkg(t, n);
             assert_eq!(certified.len(), usize::from(n));

@@ -1,10 +1,11 @@
 //! In-band secret distribution for Orchard bundles.
 
+#[allow(unused_imports)]
+use crate::backend::prelude::*;
 use alloc::vec::Vec;
 use core::fmt;
 
 use blake2b_simd::{Hash, Params};
-use group::ff::PrimeField;
 use zcash_note_encryption::{
     BatchDomain, COMPACT_NOTE_SIZE, Domain, ENC_CIPHERTEXT_SIZE, EphemeralKeyBytes,
     NOTE_PLAINTEXT_SIZE, NotePlaintextBytes, OUT_PLAINTEXT_SIZE, OutPlaintextBytes,
@@ -149,16 +150,6 @@ pub struct NoteEncryptionDomain<P> {
     policy: P,
 }
 
-impl<P> memuse::DynamicUsage for NoteEncryptionDomain<P> {
-    fn dynamic_usage(&self) -> usize {
-        self.rho.dynamic_usage()
-    }
-
-    fn dynamic_usage_bounds(&self) -> (usize, Option<usize>) {
-        self.rho.dynamic_usage_bounds()
-    }
-}
-
 impl<V: DomainVersion> NoteEncryptionDomain<V> {
     pub(crate) fn from_rho(rho: Rho) -> Self {
         Self {
@@ -173,6 +164,7 @@ impl<V: DomainVersion> NoteEncryptionDomain<V> {
     }
 
     /// Constructs a domain that can be used to trial-decrypt a PCZT action's output note.
+    #[cfg(feature = "wallet")]
     pub fn for_pczt_action(act: &crate::pczt::Action) -> Self {
         Self::from_rho(Rho::from_nf_old(act.spend().nullifier))
     }
@@ -373,13 +365,9 @@ impl<P: DomainPolicy> BatchDomain for NoteEncryptionDomain<P> {
     where
         Self::PreparedEphemeralPublicKey: 'a,
     {
-        // One GLV decomposition and digit recoding of the viewing key for
-        // the whole batch, then one synchronized ladder over every prepared
-        // ephemeral key (see `PreparedEphemeralPublicKey::batch_agree`).
-        let decomposed =
-            pasta_curves::glv::Decomposed::<pasta_curves::pallas::Point>::new(&ivk.raw_scalar());
+        // Apply the selected backend's prepared agreement path to the complete batch.
         let epks: Vec<_> = epks.collect();
-        PreparedEphemeralPublicKey::batch_agree(ivk, &decomposed, &epks)
+        PreparedEphemeralPublicKey::batch_agree(ivk, &epks)
     }
 }
 
@@ -412,6 +400,7 @@ impl<P: DomainPolicy, T> ShieldedOutput<NoteEncryptionDomain<P>, ENC_CIPHERTEXT_
     }
 }
 
+#[cfg(feature = "wallet")]
 impl<P: DomainPolicy> ShieldedOutput<NoteEncryptionDomain<P>, ENC_CIPHERTEXT_SIZE>
     for crate::pczt::Action
 {
@@ -526,6 +515,8 @@ impl CompactAction {
 /// Utilities for constructing test data.
 #[cfg(feature = "test-dependencies")]
 pub mod testing {
+    #[allow(unused_imports)]
+    use crate::backend::prelude::*;
     use rand::Rng;
     use zcash_note_encryption::Domain;
 
@@ -579,9 +570,11 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::backend::prelude::*;
     use alloc::vec::Vec;
 
-    use crate::rng_compat::{OsRng, RngCore06};
+    use crate::rng_compat::OsRng;
     use zcash_note_encryption::{
         BatchDomain, Domain, EphemeralKeyBytes, NoteEncryption, batch, try_compact_note_decryption,
         try_note_decryption, try_output_recovery_with_ovk,
@@ -619,7 +612,10 @@ mod tests {
         let fvk = crate::keys::FullViewingKey::from(&sk);
         let incoming_viewing_key = fvk.to_ivk(Scope::External);
         let prepared_ivk = PreparedIncomingViewingKey::new(&incoming_viewing_key);
-        let recipient = fvk.address_at(0u32, Scope::External);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
         let nf_old = Nullifier::dummy(&mut rng);
         let rho = Rho::from_nf_old(nf_old);
         let note = Note::new(
@@ -636,11 +632,7 @@ mod tests {
         let encrypted_note = TransmittedNoteCiphertext {
             epk_bytes: IronwoodDomain::epk_bytes(encryptor.epk()).0,
             enc_ciphertext: encryptor.encrypt_note_plaintext(),
-            out_ciphertext: encryptor.encrypt_outgoing_plaintext(
-                &cv_net,
-                &cmx,
-                &mut RngCore06::new(&mut rng),
-            ),
+            out_ciphertext: encryptor.encrypt_outgoing_plaintext(&cv_net, &cmx, &mut rng),
         };
         let action = Action::from_parts(
             nf_old,
@@ -760,7 +752,7 @@ mod tests {
 
             assert_eq!(ne.encrypt_note_plaintext().as_ref(), &tv.c_enc[..]);
             assert_eq!(
-                &ne.encrypt_outgoing_plaintext(&cv_net, &cmx, &mut RngCore06::new(&mut OsRng),)[..],
+                &ne.encrypt_outgoing_plaintext(&cv_net, &cmx, &mut OsRng)[..],
                 &tv.c_out[..]
             );
         }
@@ -771,7 +763,10 @@ mod tests {
         let mut rng = OsRng;
         let sk = crate::keys::SpendingKey::random(&mut rng);
         let fvk = crate::keys::FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, crate::keys::Scope::External);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            crate::keys::Scope::External,
+        );
         let rho = Rho::from_nf_old(Nullifier::dummy(&mut rng));
         let memo = [0u8; 512];
 
@@ -901,14 +896,39 @@ mod tests {
         .collect();
 
         let mut actions = vec![
-            encrypted_compact_action::<V>(&mut rng, our_fvk.address_at(0u32, Scope::External)),
-            encrypted_compact_action::<V>(&mut rng, our_fvk.address_at(0u32, Scope::Internal)),
-            encrypted_compact_action::<V>(&mut rng, other_fvk.address_at(0u32, Scope::External)),
+            encrypted_compact_action::<V>(
+                &mut rng,
+                our_fvk.address(
+                    crate::keys::Diversifier::from_bytes(Default::default()),
+                    Scope::External,
+                ),
+            ),
+            encrypted_compact_action::<V>(
+                &mut rng,
+                our_fvk.address(
+                    crate::keys::Diversifier::from_bytes(Default::default()),
+                    Scope::Internal,
+                ),
+            ),
+            encrypted_compact_action::<V>(
+                &mut rng,
+                other_fvk.address(
+                    crate::keys::Diversifier::from_bytes(Default::default()),
+                    Scope::External,
+                ),
+            ),
         ];
         for i in 0..5u32 {
             actions.push(encrypted_compact_action::<V>(
                 &mut rng,
-                foreign_fvk.address_at(i, Scope::External),
+                foreign_fvk.address(
+                    crate::keys::Diversifier::from_bytes({
+                        let mut d = [0; 11];
+                        d[..4].copy_from_slice(&i.to_le_bytes());
+                        d
+                    }),
+                    Scope::External,
+                ),
             ));
         }
         // An ephemeral key that decodes to the identity is rejected during
@@ -980,7 +1000,14 @@ mod tests {
             .map(|i| {
                 encrypted_compact_action::<OrchardVersion>(
                     &mut rng,
-                    our_fvk.address_at(i, Scope::External),
+                    our_fvk.address(
+                        crate::keys::Diversifier::from_bytes({
+                            let mut d = [0; 11];
+                            d[..4].copy_from_slice(&i.to_le_bytes());
+                            d
+                        }),
+                        Scope::External,
+                    ),
                 )
                 .ephemeral_key
             })
@@ -992,7 +1019,7 @@ mod tests {
         assert!(batch_prepared.last().unwrap().0.is_none());
         assert!(batch_prepared[..12].iter().all(|(p, _)| p.is_some()));
 
-        let wnaf_prepared: Vec<Option<crate::keys::PreparedEphemeralPublicKey>> = keys
+        let individually_prepared: Vec<Option<crate::keys::PreparedEphemeralPublicKey>> = keys
             .iter()
             .map(|key| OrchardDomain::epk(key).map(OrchardDomain::prepare_epk))
             .collect();
@@ -1017,12 +1044,11 @@ mod tests {
                 .collect();
             assert_eq!(batched, expected);
 
-            // The batched agreement's fallback arm (individually-prepared
-            // inputs) must also match.
+            // Independently owned, individually prepared tables must also match.
             let batched_wnaf: Vec<Option<[u8; 32]>> =
                 <OrchardDomain as BatchDomain>::batch_ka_agree_dec(
                     ivk,
-                    wnaf_prepared.iter().map(|p| p.as_ref()),
+                    individually_prepared.iter().map(|p| p.as_ref()),
                 )
                 .into_iter()
                 .map(|s| s.map(|s| s.to_bytes()))
@@ -1033,14 +1059,13 @@ mod tests {
 
     #[test]
     fn batched_agreement_matches_per_item_large_batch() {
-        // Enough ephemeral keys to cross the GLV batch-affine threshold in
-        // `pasta_curves` (32 live points) with wide margin, so the
+        // Enough ephemeral keys to cross both backends' GLV batch-affine
+        // thresholds with wide margin, so the
         // synchronized batched-inversion ladder — not just its small-batch
         // fallback — stays exercised through the public batch API even if
         // the threshold is retuned upward. The ephemeral keys are
         // synthesized as arbitrary non-identity Pallas points; only their
         // group structure matters to key agreement.
-        use group::{Group, GroupEncoding};
 
         let mut rng = OsRng;
         let fvk = FullViewingKey::from(&SpendingKey::random(&mut rng));
@@ -1049,8 +1074,8 @@ mod tests {
         let mut keys: Vec<EphemeralKeyBytes> = (1..=520u64)
             .map(|i| {
                 EphemeralKeyBytes(
-                    (pasta_curves::pallas::Point::generator()
-                        * pasta_curves::pallas::Scalar::from(i))
+                    (crate::backend::pallas::Point::generator()
+                        * crate::backend::pallas::Scalar::from(i))
                     .to_bytes(),
                 )
             })

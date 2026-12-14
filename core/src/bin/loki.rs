@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, env, path::PathBuf, process};
 
 use loki_poc::{state::MemberDir, tx_finalize::finalized_sighash, vault};
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 
 const MEMBERS: [(&str, u16); 3] = [("alice", 1), ("bob", 2), ("carol", 3)];
 
@@ -692,8 +692,9 @@ fn check_randomized_spend(
         .serialize()
         .try_into()
         .map_err(|_| "alpha length")?;
-    let scalar =
-        loki_poc::candidate::alpha_from_canonical_bytes(&alpha).ok_or("noncanonical alpha")?;
+    let scalar = orchard::primitives::redpallas::SpendAuthRandomizer::from_bytes(alpha)
+        .into_option()
+        .ok_or("noncanonical alpha")?;
     let fvk = vault::test_only_fvk(ak).map_err(|e| format!("{e:?}"))?;
     let expected: orchard::primitives::redpallas::VerificationKey<
         orchard::primitives::redpallas::SpendAuth,
@@ -1231,7 +1232,7 @@ fn review_sign(args: &[String]) -> Result<(), String> {
                 }
             ));
         }
-        if *checked.global().tx_version() != 6 {
+        if !loki_poc::candidate::has_builder_tx_version(checked.global()) {
             return Err(format!(
                 "{name}: REFUSED: {}",
                 Refusal::WrongNetworkOrVersion(format!(
@@ -1245,7 +1246,7 @@ fn review_sign(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("{name}: signer: {e:?}"))?
             .shielded_sighash();
 
-        let mut found: BTreeMap<[u8; 32], (pasta_curves::pallas::Scalar, [u8; 32])> =
+        let mut found: BTreeMap<[u8; 32], (orchard::primitives::redpallas::SpendAuthRandomizer, [u8; 32])> =
             BTreeMap::new();
         LowLevelSigner::new(checked.clone())
             .sign_ironwood_with::<pczt::roles::low_level_signer::OrchardParseError, _>(
@@ -1307,7 +1308,8 @@ fn review_sign(args: &[String]) -> Result<(), String> {
                 .get(want_nf)
                 .ok_or(format!("{name}: spend {i} carries no alpha"))?;
 
-            let scalar = loki_poc::candidate::alpha_from_canonical_bytes(&recomputed_bytes)
+            let scalar = orchard::primitives::redpallas::SpendAuthRandomizer::from_bytes(recomputed_bytes)
+                .into_option()
                 .ok_or(format!("{name}: recomputed alpha is noncanonical"))?;
             if in_pczt_alpha != scalar {
                 return Err(format!(
@@ -1495,7 +1497,8 @@ fn finish(args: &[String]) -> Result<(), String> {
 
     println!("{name}  building the proving key...");
     let pk =
-        orchard::circuit::ProvingKey::build(orchard::circuit::OrchardCircuitVersion::PostNu6_3);
+        orchard::circuit::ProvingKey::build(orchard::circuit::OrchardCircuitVersion::PostNu6_3)
+            .map_err(|e| format!("proving key: {e:?}"))?;
     let proved = Prover::new(updated)
         .create_ironwood_proof(&pk)
         .map_err(|e| format!("prove: {e:?}"))?
@@ -1928,7 +1931,8 @@ fn prove_and_extract(
 
     println!("{label}  building the proving key...");
     let pk =
-        orchard::circuit::ProvingKey::build(orchard::circuit::OrchardCircuitVersion::PostNu6_3);
+        orchard::circuit::ProvingKey::build(orchard::circuit::OrchardCircuitVersion::PostNu6_3)
+            .map_err(|e| format!("proving key: {e:?}"))?;
     let proved = Prover::new(updated)
         .create_ironwood_proof(&pk)
         .map_err(|e| format!("prove: {e:?}"))?

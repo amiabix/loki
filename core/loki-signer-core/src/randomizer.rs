@@ -1,4 +1,4 @@
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use std::collections::BTreeMap;
 
 type Commitments = BTreeMap<frost::Identifier, frost::round1::SigningCommitments>;

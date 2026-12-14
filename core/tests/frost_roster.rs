@@ -1,6 +1,6 @@
 use loki_poc::frost_roster::FrostRoster;
 use loki_poc::setup_transport::Identity;
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 
 #[test]
 fn roster_fingerprint_ignores_insertion_order_and_maps_relay_peers() {

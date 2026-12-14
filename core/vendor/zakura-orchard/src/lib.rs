@@ -6,6 +6,44 @@
 //! types. For example, [`Address`] is documented as being a shielded payment address; we
 //! implicitly mean it is an Orchard payment address (as opposed to e.g. a Sapling payment
 //! address, which is also shielded).
+//!
+//! ## Backend selection
+//!
+//! `backend-halo2` (enabled by default) and `backend-sensei` each select a
+//! complete cryptographic implementation. Builds with defaults disabled must
+//! select one explicitly, and a build that selects no backend or both fails
+//! to compile with a diagnostic naming the available selections.
+//!
+//! Backend features are mutually exclusive, and the selection is resolved
+//! once for the final artifact. Cargo unifies features across every
+//! dependant, so a library that hard-enabled a backend would force it on the
+//! whole build; the workspace crates that depend on this one (`zakura-keys`,
+//! `zakura-primitives`, `zakura-proofs`) instead forward both selections
+//! through features of their own, with `backend-halo2` enabled by default.
+//! An application selecting `backend-sensei` disables default features along
+//! that chain and selects the backend, plus the capabilities it needs, at
+//! each crate. `--all-features` is unsupported because the backends conflict.
+//!
+//! ## Proof capabilities
+//!
+//! `prover` and `verifier` independently enable proof creation and
+//! verification; `circuit` enables both. Protocol primitives also work
+//! without `std`. Circuit synthesis and arithmetic representations are
+//! private implementation details.
+//!
+//! The two features split the API, not the dependency footprint: both enable
+//! `std` and the selected backend's circuit dependencies, and a verifier-only
+//! build still synthesizes the circuit shape to derive its verifying key.
+//! Choose them to limit what a crate can do, not to shrink its build.
+//!
+//! ## ZIP 32 addresses
+//!
+//! The default-enabled `zip32-addresses` feature provides indexed address
+//! generation and diversifier-index recovery using FF1. Consumers that disable
+//! default features must enable it explicitly to use these wallet APIs. Direct
+//! address construction from diversifiers and note decryption
+//! remain available without it.
+//!
 
 #![no_std]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -25,72 +63,83 @@ extern crate std;
 
 use alloc::vec::Vec;
 
+#[cfg(all(feature = "backend-halo2", feature = "backend-sensei"))]
+compile_error!(
+    "select exactly one Orchard backend; disable default features to select backend-sensei"
+);
+#[cfg(not(any(feature = "backend-halo2", feature = "backend-sensei")))]
+compile_error!("select an Orchard backend: backend-halo2 or backend-sensei");
+
 mod action;
 mod address;
+mod backend;
 pub mod builder;
 pub mod bundle;
-#[cfg(feature = "circuit")]
+#[cfg(any(feature = "prover", feature = "verifier"))]
 pub mod circuit;
-#[cfg(not(feature = "unstable-voting-circuits"))]
+#[cfg_attr(feature = "backend-halo2", path = "backend/halo2/constants.rs")]
+#[cfg_attr(feature = "backend-sensei", path = "backend/sensei/constants.rs")]
 mod constants;
-#[cfg(feature = "unstable-voting-circuits")]
-pub mod constants;
 pub mod keys;
 pub mod note;
 pub mod note_encryption;
 mod once;
+#[cfg(feature = "wallet")]
 pub mod pczt;
 pub mod primitives;
+#[cfg(test)]
 mod rng_compat;
-#[cfg(not(feature = "unstable-voting-circuits"))]
+#[cfg_attr(feature = "backend-halo2", path = "backend/halo2/spec.rs")]
+#[cfg_attr(feature = "backend-sensei", path = "backend/sensei/spec.rs")]
 mod spec;
-#[cfg(feature = "unstable-voting-circuits")]
-pub mod spec;
 pub mod tree;
 pub mod value;
+#[cfg(feature = "wallet")]
 pub mod zip32;
 
 #[cfg(test)]
 mod test_vectors;
 
-// This private trait bridges sibling-module privacy for manual circuit
-// benchmarks; it is not part of the crate's benchmark-facing API.
-#[cfg(all(test, feature = "circuit"))]
-trait BenchmarkCircuitWitnesses {
-    fn benchmark_circuits(&self) -> &[circuit::Circuit];
-}
-
-// Proving and verifying keys are immutable and depend only on the circuit
-// version, so tests in this process can share one of each per version.
-#[cfg(all(test, feature = "circuit"))]
+// Tests share the current proving key and one verifying key per circuit version.
+// Historical proofs are frozen fixtures and cannot be regenerated.
+#[cfg(all(test, any(feature = "prover", feature = "verifier")))]
 struct CachedTestKeys {
     circuit_version: circuit::OrchardCircuitVersion,
-    proving_key: std::sync::OnceLock<circuit::ProvingKey>,
+    #[cfg(feature = "verifier")]
     verifying_key: std::sync::OnceLock<circuit::VerifyingKey>,
 }
 
-#[cfg(all(test, feature = "circuit"))]
+#[cfg(all(test, any(feature = "prover", feature = "verifier")))]
 impl CachedTestKeys {
     const fn new(circuit_version: circuit::OrchardCircuitVersion) -> Self {
         Self {
             circuit_version,
-            proving_key: std::sync::OnceLock::new(),
+            #[cfg(feature = "verifier")]
             verifying_key: std::sync::OnceLock::new(),
         }
     }
 
+    #[cfg(feature = "prover")]
     fn proving_key(&self) -> &circuit::ProvingKey {
-        self.proving_key
-            .get_or_init(|| circuit::ProvingKey::build(self.circuit_version))
+        assert!(
+            self.circuit_version.supports_proving(),
+            "historical tests must use frozen proofs"
+        );
+        static CURRENT: std::sync::OnceLock<circuit::ProvingKey> = std::sync::OnceLock::new();
+        CURRENT.get_or_init(|| {
+            circuit::ProvingKey::build(circuit::OrchardCircuitVersion::PostNu6_3)
+                .expect("current circuit supports proving")
+        })
     }
 
+    #[cfg(feature = "verifier")]
     fn verifying_key(&self) -> &circuit::VerifyingKey {
         self.verifying_key
             .get_or_init(|| circuit::VerifyingKey::build(self.circuit_version))
     }
 }
 
-#[cfg(all(test, feature = "circuit"))]
+#[cfg(all(test, any(feature = "prover", feature = "verifier")))]
 fn cached_test_keys(circuit_version: circuit::OrchardCircuitVersion) -> &'static CachedTestKeys {
     use circuit::OrchardCircuitVersion;
 
@@ -105,7 +154,7 @@ fn cached_test_keys(circuit_version: circuit::OrchardCircuitVersion) -> &'static
     }
 }
 
-pub use action::{Action, ActionFromPartsError};
+pub use action::{Action, ActionDecodeError, ActionEncoding, ActionFromPartsError};
 pub use address::Address;
 pub use bundle::Bundle;
 pub use constants::MERKLE_DEPTH_ORCHARD as NOTE_COMMITMENT_TREE_DEPTH;
@@ -138,16 +187,6 @@ impl AsRef<[u8]> for Proof {
     }
 }
 
-impl memuse::DynamicUsage for Proof {
-    fn dynamic_usage(&self) -> usize {
-        self.0.dynamic_usage()
-    }
-
-    fn dynamic_usage_bounds(&self) -> (usize, Option<usize>) {
-        self.0.dynamic_usage_bounds()
-    }
-}
-
 impl Proof {
     /// Constructs a new Proof value.
     pub fn new(bytes: Vec<u8>) -> Self {
@@ -157,15 +196,15 @@ impl Proof {
     /// The canonical byte length of a proof authorizing a bundle of `num_actions` actions.
     ///
     /// A valid Orchard proof always has exactly this length. The constants are fixed by the
-    /// halo2 action circuit; they are cross-checked against [`halo2_proofs::dev::CircuitCost`]
+    /// Action protocol; they are pinned by the independently verified proof fixtures
     /// in the circuit tests. Use this to reject non-canonical (e.g. padded) proofs when
     /// constructing a bundle from untrusted bytes; see [`Bundle::try_from_parts`].
     ///
     /// [`Bundle::try_from_parts`]: crate::Bundle::try_from_parts
     pub const fn expected_proof_size(num_actions: usize) -> usize {
         // The proof is a fixed base size plus a fixed contribution per action. These constants
-        // are determined by the halo2 action circuit; see the `circuit` module's round-trip
-        // tests, which cross-check them against `CircuitCost::proof_size`.
+        // are determined by the Action protocol; see the `circuit` module's compatibility
+        // tests and the independently verified baseline proof lengths.
         const BASE: usize = 2720;
         const PER_ACTION: usize = 2272;
         BASE + PER_ACTION * num_actions
@@ -210,3 +249,20 @@ pub enum ProtocolVersion {
     /// transfers are permitted and notes use V3 plaintexts.
     V3,
 }
+
+impl ProtocolVersion {
+    /// Whether new bundles can be constructed under this protocol version.
+    pub fn supports_proving(self) -> bool {
+        matches!(self, Self::V3)
+    }
+}
+
+#[cfg(all(test, feature = "backend-halo2", feature = "prover"))]
+trait BenchmarkCircuitWitnesses {
+    fn benchmark_circuits(&self) -> &[circuit::Circuit];
+}
+
+mod scope;
+
+#[cfg(all(test, feature = "circuit-composition"))]
+mod composition_tests;

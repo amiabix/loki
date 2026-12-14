@@ -1,12 +1,13 @@
 //! PCZT support for Orchard.
 
+#[allow(unused_imports)]
+use crate::backend::prelude::*;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
 use getset::Getters;
-use pasta_curves::pallas;
 use zcash_note_encryption::OutgoingCipherKey;
 use zip32::ChildIndex;
 
@@ -32,16 +33,16 @@ pub use io_finalizer::IoFinalizerError;
 mod updater;
 pub use updater::{ActionUpdater, Updater, UpdaterError};
 
-#[cfg(feature = "circuit")]
+#[cfg(feature = "prover")]
 mod prover;
-#[cfg(feature = "circuit")]
+#[cfg(feature = "prover")]
 pub use prover::ProverError;
 
 mod signer;
 pub use signer::SignerError;
 
 mod tx_extractor;
-pub use tx_extractor::{TxExtractorError, Unbound};
+pub use tx_extractor::{BindingError, TxExtractorError, Unbound};
 
 /// PCZT fields that are specific to producing the transaction's Orchard bundle (if any).
 ///
@@ -233,7 +234,7 @@ pub struct Spend {
     /// - This is required by the Signer for creating `spend_auth_sig`, and may be used to
     ///   validate `rk`.
     /// - After`zkproof` / `spend_auth_sig` has been set, this can be redacted.
-    pub(crate) alpha: Option<pallas::Scalar>,
+    pub(crate) alpha: Option<crate::primitives::redpallas::SpendAuthRandomizer>,
 
     /// The ZIP 32 derivation path at which the spending key can be found for the note
     /// being spent.
@@ -382,12 +383,13 @@ impl Zip32Derivation {
     }
 }
 
-#[cfg(all(test, feature = "circuit"))]
+#[cfg(all(test, feature = "prover"))]
 mod tests {
+    use crate::backend::pallas;
+    #[allow(unused_imports)]
+    use crate::backend::prelude::*;
     use crate::rng_compat::OsRng;
-    use ff::{Field, PrimeField};
     use incrementalmerkletree::{Marking, Retention};
-    use pasta_curves::pallas;
     use shardtree::{ShardTree, store::memory::MemoryShardStore};
 
     use crate::{
@@ -423,10 +425,16 @@ mod tests {
     ) {
         let spend_sk = SpendingKey::random(&mut rng);
         let spend_fvk = FullViewingKey::from(&spend_sk);
-        let spend_recipient = spend_fvk.address_at(0u32, Scope::External);
+        let spend_recipient = spend_fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
         let change_sk = SpendingKey::random(&mut rng);
         let change_fvk = FullViewingKey::from(&change_sk);
-        let change_recipient = change_fvk.address_at(0u32, Scope::Internal);
+        let change_recipient = change_fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::Internal,
+        );
         let bundle_version = BundleVersion::orchard_v3();
         let note_version = bundle_version.note_version();
 
@@ -473,11 +481,14 @@ mod tests {
     fn minimal_finalized_pczt_bundle(mut rng: OsRng) -> super::Bundle {
         let sk = SpendingKey::random(&mut rng);
         let fvk = FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, Scope::External);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
         let mut builder = Builder::new(
             BundleType::DEFAULT,
-            BundleVersion::orchard_v2(),
-            BundleVersion::orchard_v2().default_flags(),
+            BundleVersion::ironwood_v3(),
+            BundleVersion::ironwood_v3().default_flags(),
             empty_roots()[MERKLE_DEPTH_ORCHARD].into(),
         )
         .unwrap();
@@ -487,14 +498,56 @@ mod tests {
         let mut pczt_bundle = builder.build_for_pczt(&mut rng).unwrap().0;
 
         let sighash = [0; 32];
-        pczt_bundle.finalize_io(sighash, rng).unwrap();
         pczt_bundle
+            .finalize_io(crate::bundle::SignatureDigests::shared(sighash), rng)
+            .unwrap();
+        pczt_bundle
+    }
+
+    #[test]
+    fn parsed_historical_pczt_cannot_be_proven_with_a_current_key() {
+        let pk = crate::cached_test_keys(OrchardCircuitVersion::PostNu6_3).proving_key();
+        for version in [
+            BundleVersion::orchard_insecure_v1(),
+            BundleVersion::orchard_v2(),
+        ] {
+            for populated in [false, true] {
+                let mut source = minimal_finalized_pczt_bundle(OsRng);
+                if populated {
+                    // Parsing historical data must remain supported. Witness validity is
+                    // irrelevant: version rejection must precede all witness processing.
+                    for action in &mut source.actions {
+                        action.output.note_version = NoteVersion::V2;
+                    }
+                } else {
+                    source.actions.clear();
+                }
+                let mut parsed = super::Bundle::parse(
+                    source.actions,
+                    version.default_flags().to_byte(version).unwrap(),
+                    version,
+                    (0, false),
+                    source.anchor.to_bytes(),
+                    None,
+                    None,
+                )
+                .unwrap();
+                let before = alloc::format!("{parsed:?}");
+                assert!(
+                    matches!(parsed.create_proof(pk, OsRng), Err(ProverError::UnsupportedProtocolVersion(v)) if v == version.protocol_version())
+                );
+                assert_eq!(alloc::format!("{parsed:?}"), before);
+            }
+        }
     }
 
     fn ironwood_output_pczt_bundle(mut rng: OsRng) -> super::Bundle {
         let sk = SpendingKey::random(&mut rng);
         let fvk = FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, Scope::External);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
         let mut builder = Builder::new(
             BundleType::DEFAULT,
             BundleVersion::ironwood_v3(),
@@ -515,13 +568,16 @@ mod tests {
 
     #[test]
     fn shielding_bundle() {
-        let bundle_version = BundleVersion::orchard_v2();
+        let bundle_version = BundleVersion::ironwood_v3();
         let pk = crate::cached_test_keys(bundle_version.circuit_version()).proving_key();
         let mut rng = OsRng;
 
         let sk = SpendingKey::random(&mut rng);
         let fvk = FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, Scope::External);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
 
         // Run the Creator and Constructor roles.
         let mut builder = Builder::new(
@@ -540,7 +596,9 @@ mod tests {
 
         // Run the IO Finalizer role.
         let sighash = [0; 32];
-        pczt_bundle.finalize_io(sighash, rng).unwrap();
+        pczt_bundle
+            .finalize_io(crate::bundle::SignatureDigests::shared(sighash), rng)
+            .unwrap();
 
         // Run the Prover role.
         pczt_bundle.create_proof(pk, rng).unwrap();
@@ -550,11 +608,14 @@ mod tests {
 
         assert_eq!(bundle.value_balance(), &(-5000));
         // We can successfully bind the bundle.
-        bundle.apply_binding_signature(sighash, rng).unwrap();
+        bundle
+            .apply_binding_signature(crate::bundle::SignatureDigests::shared(sighash), rng)
+            .unwrap();
     }
 
+    #[cfg(feature = "verifier")]
     #[test]
-    fn create_proof_uses_proving_key_circuit_version() {
+    fn create_proof_uses_current_circuit_version() {
         let keys = crate::cached_test_keys(OrchardCircuitVersion::PostNu6_3);
         let pk = keys.proving_key();
         let vk = keys.verifying_key();
@@ -562,20 +623,19 @@ mod tests {
 
         let mut pczt_bundle = minimal_finalized_pczt_bundle(rng);
         let sighash = [0; 32];
-        // This is the load-bearing assertion: if PCZT proving still built FixedPostNu6_2
-        // circuits unconditionally, `Proof::create` would reject them for this post-NU 6.3 key.
         pczt_bundle.create_proof(pk, rng).unwrap();
 
         let bundle = pczt_bundle
             .extract::<i64>()
             .unwrap()
             .unwrap()
-            .apply_binding_signature(sighash, rng)
+            .apply_binding_signature(crate::bundle::SignatureDigests::shared(sighash), rng)
             .unwrap();
 
         assert!(bundle.verify_proof(vk).is_ok());
     }
 
+    #[cfg(feature = "verifier")]
     #[test]
     fn qr_output_version_checks_note_commitment() {
         let mut rng = OsRng;
@@ -585,7 +645,10 @@ mod tests {
 
         let sk = SpendingKey::random(&mut rng);
         let fvk = FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, Scope::External);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
 
         let mut builder = Builder::new(
             BundleType::DEFAULT,
@@ -608,10 +671,14 @@ mod tests {
             .expect("V3 output version verifies the QR note commitment");
 
         let sighash = [0; 32];
-        pczt_bundle.finalize_io(sighash, rng).unwrap();
+        pczt_bundle
+            .finalize_io(crate::bundle::SignatureDigests::shared(sighash), rng)
+            .unwrap();
         pczt_bundle
             .create_proof(pk, rng)
             .expect("V3 output version reconstructs the QR note for proving");
+        #[cfg(feature = "backend-sensei")]
+        let original_proof = pczt_bundle.zkproof.as_ref().unwrap().as_ref().to_vec();
 
         pczt_bundle.actions_mut()[output_action_index]
             .output
@@ -621,14 +688,42 @@ mod tests {
             action.output.verify_note_commitment(&action.spend),
             Err(VerifyError::InvalidExtractedNoteCommitment)
         ));
-        pczt_bundle.create_proof(pk, rng).unwrap();
-        let bundle = pczt_bundle
-            .extract::<i64>()
-            .unwrap()
-            .unwrap()
-            .apply_binding_signature(sighash, rng)
-            .unwrap();
-        assert!(bundle.verify_proof(vk).is_err());
+        #[cfg(feature = "backend-sensei")]
+        {
+            // Sensei rejects this mismatch before producing a proof, preserving
+            // the previously proven bundle rather than replacing its proof bytes.
+            assert!(matches!(
+                pczt_bundle.create_proof(pk, rng),
+                Err(ProverError::ProofFailed(
+                    crate::circuit::ProofError::InvalidInput
+                ))
+            ));
+            assert_eq!(
+                pczt_bundle.zkproof.as_ref().unwrap().as_ref(),
+                original_proof
+            );
+            pczt_bundle.actions_mut()[output_action_index]
+                .output
+                .note_version = NoteVersion::V3;
+            let bundle = pczt_bundle
+                .extract::<i64>()
+                .unwrap()
+                .unwrap()
+                .apply_binding_signature(crate::bundle::SignatureDigests::shared(sighash), rng)
+                .unwrap();
+            assert!(bundle.verify_proof(vk).is_ok());
+        }
+        #[cfg(feature = "backend-halo2")]
+        {
+            pczt_bundle.create_proof(pk, rng).unwrap();
+            let bundle = pczt_bundle
+                .extract::<i64>()
+                .unwrap()
+                .unwrap()
+                .apply_binding_signature(crate::bundle::SignatureDigests::shared(sighash), rng)
+                .unwrap();
+            assert!(bundle.verify_proof(vk).is_err());
+        }
     }
 
     #[test]
@@ -638,7 +733,10 @@ mod tests {
 
         let sk = SpendingKey::random(&mut rng);
         let fvk = FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, Scope::External);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
 
         let value = NoteValue::from_raw(15_000);
         let note = {
@@ -705,7 +803,9 @@ mod tests {
             .verify_nullifier(None)
             .expect("V3 spend version verifies the QR note nullifier");
 
-        pczt_bundle.finalize_io([0; 32], rng).unwrap();
+        pczt_bundle
+            .finalize_io(crate::bundle::SignatureDigests::shared([0; 32]), rng)
+            .unwrap();
         pczt_bundle
             .create_proof(pk, rng)
             .expect("V3 spend version reconstructs the QR note for proving");
@@ -726,7 +826,7 @@ mod tests {
 
     #[test]
     fn shielded_bundle() {
-        let bundle_version = BundleVersion::orchard_v2();
+        let bundle_version = BundleVersion::ironwood_v3();
         let pk = crate::cached_test_keys(bundle_version.circuit_version()).proving_key();
         let mut rng = OsRng;
 
@@ -735,7 +835,10 @@ mod tests {
         let sk = SpendingKey::random(&mut rng);
         let ask = SpendAuthorizingKey::from(&sk);
         let fvk = FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, Scope::External);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
 
         // Pretend we already received a note.
         let value = NoteValue::from_raw(15_000);
@@ -781,7 +884,7 @@ mod tests {
         };
 
         // Run the Creator and Constructor roles.
-        let bundle_version = BundleVersion::orchard_v2();
+        let bundle_version = BundleVersion::ironwood_v3();
         let mut builder = Builder::new(
             BundleType::DEFAULT,
             bundle_version,
@@ -798,7 +901,10 @@ mod tests {
         builder
             .add_output(
                 Some(fvk.to_ovk(Scope::Internal)),
-                fvk.address_at(0u32, Scope::Internal),
+                fvk.address(
+                    crate::keys::Diversifier::from_bytes(Default::default()),
+                    Scope::Internal,
+                ),
                 NoteValue::from_raw(5_000),
                 [0u8; 512],
             )
@@ -809,7 +915,9 @@ mod tests {
 
         // Run the IO Finalizer role.
         let sighash = [0; 32];
-        pczt_bundle.finalize_io(sighash, rng).unwrap();
+        pczt_bundle
+            .finalize_io(crate::bundle::SignatureDigests::shared(sighash), rng)
+            .unwrap();
 
         // Run the Updater role.
         for action in pczt_bundle.actions_mut() {
@@ -843,7 +951,9 @@ mod tests {
 
         assert_eq!(bundle.value_balance(), &0);
         // We can successfully bind the bundle.
-        bundle.apply_binding_signature(sighash, rng).unwrap();
+        bundle
+            .apply_binding_signature(crate::bundle::SignatureDigests::shared(sighash), rng)
+            .unwrap();
     }
 
     /// Proves the preverified signing parse produces a byte-identical `spend_auth_sig` to
@@ -859,14 +969,17 @@ mod tests {
         use super::{Action, Spend};
         use rand::{SeedableRng, rngs::StdRng};
 
-        let bundle_version = BundleVersion::orchard_v2();
+        let bundle_version = BundleVersion::ironwood_v3();
         let mut rng = OsRng;
 
         // Derive the spending key material (the seed-derived `ask` the signer uses).
         let sk = SpendingKey::random(&mut rng);
         let ask = SpendAuthorizingKey::from(&sk);
         let fvk = FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, Scope::External);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
 
         // Pretend we already received a note.
         let value = NoteValue::from_raw(15_000);
@@ -928,7 +1041,10 @@ mod tests {
         builder
             .add_output(
                 Some(fvk.to_ovk(Scope::Internal)),
-                fvk.address_at(0u32, Scope::Internal),
+                fvk.address(
+                    crate::keys::Diversifier::from_bytes(Default::default()),
+                    Scope::Internal,
+                ),
                 NoteValue::from_raw(5_000),
                 [0u8; 512],
             )
@@ -937,7 +1053,9 @@ mod tests {
 
         // IO Finalizer sets the `alpha`/`rk` consistency needed for signing.
         let sighash = [0u8; 32];
-        pczt_bundle.finalize_io(sighash, rng).unwrap();
+        pczt_bundle
+            .finalize_io(crate::bundle::SignatureDigests::shared(sighash), rng)
+            .unwrap();
 
         // Find the real spend action (the one whose `ask` we hold) and capture the raw
         // on-the-wire component bytes of its spend. The `fvk` IS present on the wire here,
@@ -983,7 +1101,7 @@ mod tests {
                     .expect("path is length 32"),
             )
         });
-        let alpha_bytes = spend.alpha().map(|alpha| alpha.to_repr());
+        let alpha_bytes = spend.alpha().map(|alpha| alpha.to_bytes());
         let note_version = *spend.note_version();
 
         // Build the spend's component bytes once, and a helper to parse with either path.
@@ -1143,7 +1261,7 @@ mod tests {
 
     #[test]
     fn create_proof_rejects_identity_rk() {
-        let pk = crate::cached_test_keys(OrchardCircuitVersion::FixedPostNu6_2).proving_key();
+        let pk = crate::cached_test_keys(OrchardCircuitVersion::PostNu6_3).proving_key();
         let rng = OsRng;
 
         let mut pczt_bundle = minimal_finalized_pczt_bundle(rng);
@@ -1157,7 +1275,7 @@ mod tests {
 
     #[test]
     fn extract_rejects_identity_rk() {
-        let pk = crate::cached_test_keys(OrchardCircuitVersion::FixedPostNu6_2).proving_key();
+        let pk = crate::cached_test_keys(OrchardCircuitVersion::PostNu6_3).proving_key();
         let rng = OsRng;
 
         let mut pczt_bundle = minimal_finalized_pczt_bundle(rng);
@@ -1176,7 +1294,7 @@ mod tests {
 
     #[test]
     fn extract_rejects_non_canonical_proof() {
-        let pk = crate::cached_test_keys(OrchardCircuitVersion::FixedPostNu6_2).proving_key();
+        let pk = crate::cached_test_keys(OrchardCircuitVersion::PostNu6_3).proving_key();
         let rng = OsRng;
 
         let mut pczt_bundle = minimal_finalized_pczt_bundle(rng);
@@ -1313,61 +1431,38 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "verifier")]
     #[test]
-    fn create_proof_supports_cross_address_disabled_only_for_post_nu6_3() {
+    fn create_proof_enforces_cross_address_restriction() {
         let rng = OsRng;
         let sighash = [0; 32];
-
-        // Structural same-expanded-receiver violations are rejected before any key-capability
-        // check, for every circuit version.
-        for circuit_version in [
-            OrchardCircuitVersion::FixedPostNu6_2,
-            OrchardCircuitVersion::PostNu6_3,
-        ] {
-            let pk = crate::cached_test_keys(circuit_version).proving_key();
-
-            let mut mismatched_pczt_bundle = minimal_finalized_pczt_bundle(rng);
-            mismatched_pczt_bundle.flags = Flags::CROSS_ADDRESS_DISABLED;
-            assert!(matches!(
-                mismatched_pczt_bundle.create_proof(pk, rng),
-                Err(ProverError::DisallowedCrossAddressTransfer(_)),
-            ));
-        }
-
-        let (mut pczt_bundle, bundle_meta, spend_ask, change_ask) = restricted_pczt_bundle(rng);
-        pczt_bundle.finalize_io(sighash, rng).unwrap();
-
-        // A pre-NU 6.3 proving key rejects the structurally-conforming restricted
-        // statement at the instance check, leaving the bundle unmodified.
-        let pk = crate::cached_test_keys(OrchardCircuitVersion::FixedPostNu6_2).proving_key();
-        assert!(matches!(
-            pczt_bundle.create_proof(pk, rng),
-            Err(ProverError::ProofFailed(
-                halo2_proofs::plonk::Error::InvalidInstances
-            )),
-        ));
-        assert!(pczt_bundle.zkproof.is_none());
-
-        // A post-NU 6.3 proving key proves the same statement, and the proof verifies
-        // in the extracted bundle under the post-NU 6.3 verifying key.
         let keys = crate::cached_test_keys(OrchardCircuitVersion::PostNu6_3);
         let pk = keys.proving_key();
-        pczt_bundle.create_proof(pk, rng).unwrap();
-
-        pczt_bundle.actions_mut()[bundle_meta.spend_action_index(0).unwrap()]
+        let mut mismatched = minimal_finalized_pczt_bundle(rng);
+        mismatched.flags = Flags::CROSS_ADDRESS_DISABLED;
+        assert!(matches!(
+            mismatched.create_proof(pk, rng),
+            Err(ProverError::DisallowedCrossAddressTransfer(_))
+        ));
+        let (mut bundle, meta, spend_ask, change_ask) = restricted_pczt_bundle(rng);
+        bundle
+            .finalize_io(crate::bundle::SignatureDigests::shared(sighash), rng)
+            .unwrap();
+        bundle.create_proof(pk, rng).unwrap();
+        bundle.actions_mut()[meta.spend_action_index(0).unwrap()]
             .sign(sighash, &spend_ask, rng)
             .unwrap();
-        pczt_bundle.actions_mut()[bundle_meta.output_action_index(0).unwrap()]
+        bundle.actions_mut()[meta.output_action_index(0).unwrap()]
             .sign(sighash, &change_ask, rng)
             .unwrap();
-
-        let bundle = pczt_bundle
+        bundle
             .extract::<i64>()
             .unwrap()
             .unwrap()
-            .apply_binding_signature(sighash, rng)
+            .apply_binding_signature(crate::bundle::SignatureDigests::shared(sighash), rng)
+            .unwrap()
+            .verify_proof(keys.verifying_key())
             .unwrap();
-        bundle.verify_proof(keys.verifying_key()).unwrap();
     }
 
     #[test]
@@ -1376,7 +1471,9 @@ mod tests {
         let (mut pczt_bundle, bundle_meta, spend_ask, change_ask) = restricted_pczt_bundle(rng);
 
         let sighash = [0; 32];
-        pczt_bundle.finalize_io(sighash, rng).unwrap();
+        pczt_bundle
+            .finalize_io(crate::bundle::SignatureDigests::shared(sighash), rng)
+            .unwrap();
         pczt_bundle.verify_cross_address_restriction().unwrap();
 
         let spend_action_index = bundle_meta.spend_action_index(0).unwrap();
@@ -1407,7 +1504,10 @@ mod tests {
         let mut rng = OsRng;
         let spend_sk = SpendingKey::random(&mut rng);
         let spend_fvk = FullViewingKey::from(&spend_sk);
-        let spend_recipient = spend_fvk.address_at(0u32, Scope::External);
+        let spend_recipient = spend_fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
         let note_version = NoteVersion::V2;
 
         let rho = Rho::from_nf_old(Nullifier::dummy(&mut rng));
@@ -1444,7 +1544,9 @@ mod tests {
         );
 
         let sighash = [0; 32];
-        pczt_bundle.finalize_io(sighash, rng).unwrap();
+        pczt_bundle
+            .finalize_io(crate::bundle::SignatureDigests::shared(sighash), rng)
+            .unwrap();
 
         // The IO Finalizer signed the padding dummy spend and cleared its `dummy_sk`;
         // the real spend still needs its signature.
@@ -1471,7 +1573,10 @@ mod tests {
         let spend_recipient = pczt_bundle.actions()[0].spend.recipient.unwrap();
         let other_recipient = loop {
             let fvk = FullViewingKey::from(&SpendingKey::random(&mut rng));
-            let recipient = fvk.address_at(0u32, Scope::External);
+            let recipient = fvk.address(
+                crate::keys::Diversifier::from_bytes(Default::default()),
+                Scope::External,
+            );
             if !spend_recipient.same_expanded_receiver(&recipient) {
                 break recipient;
             }
@@ -1479,7 +1584,7 @@ mod tests {
         pczt_bundle.actions_mut()[0].output.recipient = Some(other_recipient);
 
         assert!(matches!(
-            pczt_bundle.finalize_io([0; 32], rng),
+            pczt_bundle.finalize_io(crate::bundle::SignatureDigests::shared([0; 32]), rng),
             Err(IoFinalizerError::CrossAddressRestriction(
                 VerifyError::DisallowedCrossAddressTransfer
             )),

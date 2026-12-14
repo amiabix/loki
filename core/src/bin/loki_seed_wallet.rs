@@ -7,13 +7,11 @@ use std::{
 
 use bip39::{Language, Mnemonic};
 use blake2b_simd::Params;
-use group::ff::Field;
 use loki_poc::{setup_transport::Identity, state::MemberDir};
 use orchard::keys::{SpendAuthorizingKey, SpendingKey};
-use pasta_curves::pallas;
 use rand_zp::rand_core::UnwrapErr;
 use rand_zp::rngs::SysRng;
-use reddsa_frost::{orchard::SpendAuth, Signature, VerificationKey};
+use reddsa::{orchard::SpendAuth, Signature, VerificationKey};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
@@ -114,8 +112,9 @@ fn prove(args: &[String]) -> Result<(), String> {
     let spending =
         SpendingKey::from_zip32_seed(&seed[..], 1, zip32::AccountId::try_from(0).unwrap())
             .map_err(|e| format!("ZIP 32 account: {e:?}"))?;
-    let signer = SpendAuthorizingKey::from(&spending).randomize(&pallas::Scalar::ZERO);
-    let raw_signer = reddsa_frost::SigningKey::<SpendAuth>::try_from(<[u8; 32]>::from(&signer))
+    let signer = SpendAuthorizingKey::from(&spending)
+        .randomize(&orchard::primitives::redpallas::SpendAuthRandomizer::from_bytes([0; 32]).unwrap());
+    let raw_signer = reddsa::SigningKey::<SpendAuth>::try_from(<[u8; 32]>::from(&signer))
         .map_err(|_| "invalid Orchard signing scalar")?;
     let key = VerificationKey::<SpendAuth>::from(&raw_signer);
     let ak: [u8; 32] = key.into();

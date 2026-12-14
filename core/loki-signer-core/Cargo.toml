@@ -16,15 +16,15 @@ loki-relay-protocol = { path = "../../communication/protocol" }
 # sighashes and signs but does NOT prove (proving is the server-side builder). Native
 # loki-poc keeps the circuit via its own orchard dep (cargo unifies features), so the
 # native build is unaffected.
-orchard            = { package = "zakura-orchard", version = "=2.2.0", default-features = false, features = ["std", "unstable-frost", "unstable-voting-circuits"] }
+orchard            = { package = "zakura-orchard", version = "=7.0.0-rc.1", default-features = false, features = ["std", "unstable-frost"] }
 # default-features=false drops `circuits`+`multicore` (orchard/sapling halo2 + rayon),
 # which don't build on wasm. Native loki-poc re-enables them via its own primitives dep.
-zcash_primitives   = { package = "zakura-primitives", version = "=2.2.0", default-features = false, features = ["std"] }
-pczt               = { package = "zakura-pczt", version = "=0.1.0-rc4", features = ["orchard", "signer", "io-finalizer", "spend-finalizer", "tx-extractor", "zcp-builder"] }
-reddsa_frost       = { package = "zakura-reddsa", version = "=2.2.0", features = ["frost"] }
+zcash_primitives   = { package = "zakura-primitives", version = "=7.0.0-rc.1", default-features = false, features = ["std"] }
+pczt               = { package = "zakura-pczt", version = "=0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries", rev = "baf6b11fcaec46606827bd251d0d29fc4ee477a3", features = ["orchard", "signer", "io-finalizer", "spend-finalizer", "tx-extractor", "zcp-builder"] }
+reddsa_frost       = { package = "zakura-reddsa-frost", version = "=7.0.0-rc.1" }
 frost-core         = { version = "=3.0.0", features = ["serialization"] }
 frost-rerandomized = { version = "=3.0.0", features = ["serialization"] }
-pasta_curves       = { package = "zakura-pasta-curves", version = "=2.2.0" }
+pasta_curves       = { package = "zakura-pasta-curves", version = "=7.0.0-rc.1" }
 group              = "0.14"
 incrementalmerkletree = "0.8.2"
 ff                 = "0.14"
@@ -48,17 +48,17 @@ p256               = { version = "0.13", default-features = false, features = ["
 base64             = "0.22"
 ciborium           = "0.2"
 serde_json         = "1"
-zcash_address      = { package = "zakura-address", version = "=2.2.0" }
-zip321             = { package = "zakura-zip321", version = "=2.2.0" }
-zcash_protocol     = { package = "zakura-protocol", version = "=2.2.0" }
-zcash_keys         = { package = "zakura-keys", version = "=2.2.0", features = ["orchard", "unstable-frost"] }
+zcash_address      = { package = "zakura-address", version = "=7.0.0-rc.1" }
+zip321             = { package = "zakura-zip321", version = "=7.0.0-rc.1" }
+zcash_protocol     = { package = "zakura-protocol", version = "=7.0.0-rc.1" }
+zcash_keys         = { package = "zakura-keys", version = "=7.0.0-rc.1", features = ["orchard", "unstable-frost"] }
 uuid               = { version = "1", features = ["v4", "serde"] }
 serde              = { version = "1", features = ["derive"] }
-zcash_note_encryption = "0.4.2"
-zcash_client_backend = { package = "zakura-client-backend", version = "=0.1.0-rc7", default-features = false, features = ["orchard"] }
+zcash_note_encryption = { package = "zakura-note-encryption", version = "=7.0.0-rc.1" }
+zcash_client_backend = { package = "zakura-client-backend", version = "=0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries", rev = "baf6b11fcaec46606827bd251d0d29fc4ee477a3", default-features = false, features = ["orchard"] }
 prost             = "0.14"
-zcash_transparent  = { package = "zakura-transparent", version = "=2.2.0" }
-sapling-crypto     = { package = "zakura-sapling-crypto", version = "=2.2.0", default-features = false, features = ["std"] }
+zcash_transparent  = { package = "zakura-transparent", version = "=7.0.0-rc.1" }
+sapling-crypto     = { package = "zakura-sapling-crypto", version = "=7.0.0-rc.1", default-features = false, features = ["std"] }
 ciborium-io        = "0.2"
 sha2               = "=0.10.9"
 

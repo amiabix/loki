@@ -34,7 +34,7 @@ pub fn probe_zip2005(ak: [u8; 32], nk: [u8; 32], qsk: [u8; 32]) -> orchard::keys
 
 #[cfg(test)]
 mod checkpoint_1 {
-    use reddsa_frost::frost::redpallas as frost;
+    use reddsa_frost::redpallas as frost;
     use std::collections::BTreeMap;
 
     #[test]

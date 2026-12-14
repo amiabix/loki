@@ -6,9 +6,9 @@ retained for provenance. No Git workspace inheritance is needed to build Loki.
 
 | Package | Version | Published source revision | Archive SHA-256 (registry checksum) |
 | --- | --- | --- | --- |
-| `zakura-orchard` | 2.2.0 | Common `b6cf4cefe38fdccc6d2b0dc868f7d6ef01683413`, `crates/orchard` | `b460a562603ba2e9820cb988b5f873ef470bd007c6c2f86e50abaa91b45e241e` |
-| `zakura-primitives` | 2.2.0 | Common `b6cf4cefe38fdccc6d2b0dc868f7d6ef01683413`, `crates/zcash_primitives` | `1799865d3780d60184209d04132037d4179e3fa6dbf9daf525966a967a0472c4` |
-| `zakura-pczt` (registry, unmodified) | 0.1.0-rc4 | wallet `f94186c7153ba14af6f9ce21898942c2c788d611`, `librustzcash/pczt` | `d9804652bad6d01e18e4ce5b993aacdb1eaa1cfaa08a63f53d252fc3bdce6814` |
+| `zakura-orchard` | 7.0.0-rc.1 | Common `2a8261e8690d516112d1f68e81ab91c8f30163b2`, `crates/orchard` | `58dfa534ff5992564192c6bc1037552303c9d8a0929ad3c9a9bb13d6417e5d55` |
+| `zakura-primitives` | 7.0.0-rc.1 | Common `2a8261e8690d516112d1f68e81ab91c8f30163b2`, `crates/zcash_primitives` | `684d0486f39b48be089f2625b1a9a3d21485b0ce46774527c348b0b0698a8337` |
+| `zakura-pczt` (Git, unmodified) | 0.2.0-alpha.1 | wallet `baf6b11fcaec46606827bd251d0d29fc4ee477a3`, `librustzcash/pczt` | Git source, no archive |
 
 The revisions above come from each published `.cargo_vcs_info.json`; archive hashes
 were calculated before extraction. Source repositories are
@@ -22,7 +22,7 @@ upstream audit to these releases, the local patches, or Loki's integration.
 
 `zakura-orchard-b2-alpha.patch` changes only `src/builder.rs`:
 
-- `SpendInfo` carries `Option<pallas::Scalar>`, initialized to `None` at all four
+- `SpendInfo` carries `Option<pallas::Scalar>`, initialized to `None` at all five
   construction sites.
 - `new_with_alpha`, `unwitnessed_with_alpha`, and
   `Builder::add_spend_unwitnessed_with_alpha` preserve the original ownership,
@@ -33,14 +33,14 @@ upstream audit to these releases, the local patches, or Loki's integration.
   alpha across builds, and continued sampling when alpha is absent.
 
 `zakura-primitives-b2-alpha.patch` changes its normalized `Cargo.toml` and
-`src/transaction/builder.rs`. It adds the shared `zakura-pasta-curves 2.2.0` type
+`src/transaction/builder.rs`. It adds the shared `zakura-pasta-curves 7.0.0-rc.1` type
 alias and `DeferredPcztBuilder::add_ironwood_spend_with_alpha`, preserving the V3
 note-version check and delegating through the Orchard builder. This adds no second
 Pallas family. Existing unparameterized methods retain their behavior.
 
-The actual published manifests consistently require note-encryption 0.4 and Merkle
-0.8. Loki resolves `zcash_note_encryption 0.4.2` and `incrementalmerkletree 0.8.2`.
-PCZT therefore needs no local manifest correction or vendoring.
+The published 7.0.0-rc.1 manifests require `zakura-note-encryption 7.0.0-rc.1` and Merkle 0.8,
+which Loki resolves. No published PCZT release pairs with Common 7.0.0-rc.1, so `core/Cargo.toml`
+takes it from Git and redirects its Common Git pins to the published release.
 
 ## Reproduce the patch base
 
@@ -48,19 +48,19 @@ From `poc/`, use a new disposable directory for pristine sources:
 
 ```sh
 mkdir -p /tmp/loki-zakura-pristine
-curl -fLsS https://static.crates.io/crates/zakura-orchard/zakura-orchard-2.2.0.crate -o /tmp/zakura-orchard-2.2.0.crate
-curl -fLsS https://static.crates.io/crates/zakura-primitives/zakura-primitives-2.2.0.crate -o /tmp/zakura-primitives-2.2.0.crate
-shasum -a 256 /tmp/zakura-orchard-2.2.0.crate /tmp/zakura-primitives-2.2.0.crate
-tar -xzf /tmp/zakura-orchard-2.2.0.crate -C /tmp/loki-zakura-pristine
-tar -xzf /tmp/zakura-primitives-2.2.0.crate -C /tmp/loki-zakura-pristine
-patch -d /tmp/loki-zakura-pristine/zakura-orchard-2.2.0 -p1 < vendor/zakura-orchard-b2-alpha.patch
-patch -d /tmp/loki-zakura-pristine/zakura-primitives-2.2.0 -p1 < vendor/zakura-primitives-b2-alpha.patch
+curl -fLsS https://static.crates.io/crates/zakura-orchard/zakura-orchard-7.0.0-rc.1.crate -o /tmp/zakura-orchard-7.0.0-rc.1.crate
+curl -fLsS https://static.crates.io/crates/zakura-primitives/zakura-primitives-7.0.0-rc.1.crate -o /tmp/zakura-primitives-7.0.0-rc.1.crate
+shasum -a 256 /tmp/zakura-orchard-7.0.0-rc.1.crate /tmp/zakura-primitives-7.0.0-rc.1.crate
+tar -xzf /tmp/zakura-orchard-7.0.0-rc.1.crate -C /tmp/loki-zakura-pristine
+tar -xzf /tmp/zakura-primitives-7.0.0-rc.1.crate -C /tmp/loki-zakura-pristine
+patch -d /tmp/loki-zakura-pristine/zakura-orchard-7.0.0-rc.1 -p1 < vendor/zakura-orchard-b2-alpha.patch
+patch -d /tmp/loki-zakura-pristine/zakura-primitives-7.0.0-rc.1 -p1 < vendor/zakura-primitives-b2-alpha.patch
 cargo test --locked --manifest-path vendor/zakura-orchard/Cargo.toml --lib loki_b2
 ```
 
 Both patches were applied to freshly extracted releases and the resulting files were
 compared byte-for-byte with the vendored implementation. The standalone Orchard
-lockfile resolves the same Zakura 2.2.0 family; its additional dependencies serve
+lockfile resolves the same Zakura 7.0.0-rc.1 family; its additional dependencies serve
 upstream tests and benchmarks, not Loki's production graph.
 
 Historical bases were `orchard 0.16.0` at Zcash commit

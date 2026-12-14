@@ -7,8 +7,15 @@ between two already-built revisions, not for microbenchmarking isolated
 arithmetic.
 
 The commands below pin Rust 1.97.1 for comparable performance measurements.
-This does not change the workspace's minimum supported Rust version of 1.91,
+This does not change the workspace's minimum supported Rust version of 1.97,
 which is tested separately.
+
+Every Criterion target requires `test-dependencies` for its fixture generators.
+The commands below use the default Halo2 backend. For the public Criterion
+targets, select Sensei with `--no-default-features` and replace the feature list
+with `backend-sensei,circuit,multicore,zip32-addresses,test-dependencies`. The
+library-internal witness-assignment and batch-verifier corpus harnesses are
+Halo2-only.
 
 ## Merkle hashing
 
@@ -16,7 +23,8 @@ The Merkle harness measures one parent hash and construction of complete
 subtrees, scalar and batched:
 
 ```console
-cargo +1.97.1 bench --locked -p zakura-orchard --bench merkle
+cargo +1.97.1 bench --locked -p zakura-orchard --bench merkle \
+    --features test-dependencies
 ```
 
 - `1024-leaves[-batch]`: one fixed vector of seeded pseudorandom leaves,
@@ -35,7 +43,7 @@ Build or run the Criterion target with one Rayon worker:
 
 ```console
 RAYON_NUM_THREADS=1 cargo +1.97.1 bench --locked \
-    -p zakura-orchard --features circuit \
+    -p zakura-orchard --features circuit,test-dependencies \
     --bench ironwood_k11_prover
 ```
 
@@ -76,7 +84,7 @@ For a multicore run, set both thread-count variables to the same value:
 ```console
 RAYON_NUM_THREADS=10 IRONWOOD_K11_PROVER_THREADS=10 \
     cargo +1.97.1 bench --locked \
-    -p zakura-orchard --features circuit \
+    -p zakura-orchard --features circuit,test-dependencies \
     --bench ironwood_k11_prover
 ```
 
@@ -87,7 +95,7 @@ and Ironwood V3 pools, and the same Criterion timing configuration:
 
 ```console
 RAYON_NUM_THREADS=10 cargo +1.97.1 bench --locked \
-    -p zakura-orchard --features circuit \
+    -p zakura-orchard --features circuit,test-dependencies \
     --bench post_nu6_3_k11_keygen
 ```
 
@@ -98,13 +106,13 @@ batch rows contain 100 distinct Actions from 50 two-Action payments, rather
 than cloning one ciphertext:
 
 ```console
-cargo +1.97.1 bench --locked -p zakura-orchard --features circuit \
+cargo +1.97.1 bench --locked -p zakura-orchard --features circuit,test-dependencies \
     --bench note_decryption
 ```
 
 [`IronwoodDomain`]: ../src/note_encryption.rs
 
-## Witness assignment
+## Witness assignment (Halo2)
 
 The ignored witness-assignment benchmark uses the production post-NU6.3
 circuit with deterministic Ironwood payments. Every Action has a real V3 spend
@@ -116,8 +124,8 @@ one-, two-, and four-Action synthesis with 50 warmups and 1,000 samples:
 
 ```console
 RAYON_NUM_THREADS=10 cargo +1.97.1 test --locked --release \
-    -p zakura-orchard --features circuit --lib \
-    circuit::benchmark::benchmark_witness_assignment \
+    -p zakura-orchard --features circuit,test-dependencies --lib \
+    circuit::halo2::benchmark::benchmark_witness_assignment \
     -- --ignored --exact --nocapture
 ```
 
@@ -126,7 +134,7 @@ a `BTreeMap` to identify advice columns because column indices are intentionally
 not public API; compare revisions with the same harness instead of treating its
 absolute timings as complete-prover phase measurements.
 
-## Batch verifier fixture corpus
+## Batch verifier fixture corpus (Halo2)
 
 The batch-verifier harness is an ignored library test because it needs access
 to Orchard's internal Halo 2 instance representation. Build the test binary
@@ -134,7 +142,7 @@ without running it:
 
 ```console
 cargo +1.97.1 test --locked --release \
-    -p zakura-orchard --features circuit --lib --no-run
+    -p zakura-orchard --features circuit,test-dependencies --lib --no-run
 ```
 
 Cargo prints the test executable path. Copy that executable to a stable path
@@ -147,7 +155,7 @@ RAYON_NUM_THREADS=1 \
 IRONWOOD_BATCH_FIXTURE_CORPUS=/absolute/path/ironwood-batch-v2.bin \
 IRONWOOD_BATCH_FIXTURE_GENERATE=1 \
 ./orchard-test-control --ignored --exact \
-    circuit::benchmark::benchmark_ironwood_batch_verifier \
+    circuit::halo2::benchmark::benchmark_ironwood_batch_verifier \
     --test-threads=1 --nocapture
 ```
 
@@ -160,7 +168,7 @@ bytes for every binary:
 RAYON_NUM_THREADS=1 \
 IRONWOOD_BATCH_FIXTURE_CORPUS=/absolute/path/ironwood-batch-v2.bin \
 ./orchard-test-candidate --ignored --exact \
-    circuit::benchmark::benchmark_ironwood_batch_verifier \
+    circuit::halo2::benchmark::benchmark_ironwood_batch_verifier \
     --test-threads=1 --nocapture
 ```
 
@@ -180,13 +188,78 @@ at several proof-batch and worker counts:
 
 ```console
 cargo +1.97.1 test --locked --release -p zakura-orchard \
-    --features circuit --test ironwood_batch_timings -- --ignored --nocapture
+    --features circuit,test-dependencies --test ironwood_batch_timings -- --ignored --nocapture
 ```
 
 Set `IRONWOOD_ARM=1` to prepare the verifying key before validation. Fixture
 construction, proving, and signing are outside every timed sample.
 
 [`BatchValidator`]: ../src/bundle/batch.rs
+
+This harness sweeps worker counts by installing outer Rayon pools inside one
+process. That resizes the pool Halo2 and Orchard's own fan-out use, but not
+Sensei's private pool, which is sized once per process. For the Sensei
+backend, use the `batch_validation` target below with one process per worker
+setting.
+
+## Batch validation by backend
+
+The `batch_validation` target measures the same `BatchValidator` path for
+whichever backend is compiled in, signatures included, over a corpus of
+distinct two-Action payments it proves at startup. Build once, then run the
+executable Cargo reports, one fresh process per worker setting:
+
+```console
+cargo +1.97.1 bench --locked --no-run -p zakura-orchard \
+    --bench batch_validation --no-default-features \
+    --features backend-sensei,circuit,multicore,zip32-addresses,test-dependencies,x86_64-asm
+```
+
+Use `aarch64-asm` on Apple silicon, and `backend-halo2` in place of
+`backend-sensei` for the Halo2 comparison. The first argument selects the mode
+(`isolated` by default, `concurrent`, or `cold`); an unknown mode fails before
+any key or proof is built.
+
+```console
+RAYON_NUM_THREADS=16 BATCH_BUNDLES=1,16,64 BATCH_REPS=50 BATCH_WARMUP=5 \
+    ./batch-validation-sensei isolated
+
+RAYON_NUM_THREADS=16 BATCH_SIZE=64 BATCH_CONCURRENT=4 BATCH_SECONDS=6 \
+    ./batch-validation-sensei concurrent
+```
+
+Read the results with these qualifications:
+
+- **Worker counts.** `RAYON_NUM_THREADS` sizes both Rayon's global pool and
+  Sensei's private pool. Every result line reports the effective counts as
+  `rayon_workers` and, for the Sensei backend, `sensei_workers`; the latter
+  is one if the private pool could not be built. A worker count is an
+  experimental setting, not a topology: twelve workers on a 12P+4E host are
+  not pinned to performance cores, and sixteen on a 16-core/32-thread host
+  are not one per physical core. Record the affinity if you set one.
+- **Baselines.** Sensei revisions before the `configure_workers` change
+  ignore `RAYON_NUM_THREADS` and size their private pool from the detected
+  parallelism, so running this harness against such a revision with a
+  different environment value does not change its Sensei worker count. State
+  which revision a "before" figure comes from; an intermediate commit of the
+  same branch is a legitimate baseline only when it is named as one.
+- **`cold`.** It times the first validation after the same process has
+  proven its corpus and prepared the verifying key. Proving has already
+  initialized the shared workers, SRS, and prover state, and the mode does
+  not call Sensei's verifier scratch warm-up. It is the first validation
+  after setup, not process-startup latency. Sensei's ignored
+  `benchmark_cold_verification` and `benchmark_verification_stages` unit
+  tests measure proof-only first calls, with and without scratch warm-up, in
+  a process that has not proven anything.
+- **Memory.** `rss_kib` and `peak_rss_kib` come from `/proc/self/status` and
+  cover the whole process. The peak is a high-water mark that includes corpus
+  proving and every earlier cell, so compare memory with one concurrency
+  cell per process (a single `BATCH_CONCURRENT` value) and label the figure
+  as whole-process. These fields print `None` on macOS; use `/usr/bin/time
+  -l` there and record its units.
+- **Repetitions.** The calls within one process share one machine condition.
+  For small differences, use the comparison protocol below instead of adding
+  repetitions.
 
 ## Comparison protocol
 
@@ -200,8 +273,29 @@ For final comparisons:
    multicore prover runs, set `IRONWOOD_K11_PROVER_THREADS` to the same value.
 5. Qualify the host with two control runs before comparing revisions.
 6. Run one balanced control/candidate/candidate/control bracket.
-7. Retain raw samples, binary and corpus hashes, source commits, feature sets,
-   and pre/post host telemetry.
+7. Retain raw samples, binary and corpus hashes, source commits (of the
+   library and, when it differs, of the harness), feature sets, the exact CPU
+   model and core topology, operating system, compiler version, the effective
+   worker counts each binary reports, any CPU affinity, and pre/post host
+   telemetry.
 
 Do not generate proofs, compile code, or load the fixture file inside a timed
 sample.
+
+## Historical sweeps
+
+When a sweep crosses the backend-selection change, read `required-features` from
+each revision's benchmark target in `Cargo.toml`. Current targets need
+`test-dependencies`; payment/proof targets also need `circuit` and
+`zip32-addresses`. With defaults disabled, select `backend-halo2` or
+`backend-sensei` explicitly. Older revisions may not recognize those selectors.
+Record the resolved features alongside each binary and result.
+
+Private Halo2 test harness names moved from `circuit::benchmark::...` to
+`circuit::halo2::benchmark::...`; confirm an exact test filter actually runs one
+test instead of reporting a successful zero-test run.
+
+The `first-after-build-and-prepare` group's cache-reset interpretation applies to
+Halo2's per-key state. Sensei uses shared process state, so constructing another
+key does not reset its caches. Cross-backend cold-start comparisons need fresh
+processes and an appropriate timing harness.

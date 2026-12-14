@@ -14,7 +14,7 @@ use loki_poc::transport::{Incoming, Outbound, Peer, RelayLog, Transport};
 use orchard::note::{RandomSeed, Rho};
 use orchard::value::NoteValue;
 use orchard::NoteVersion;
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use tempfile::TempDir;
 use uuid::Uuid;
 use zeroize::Zeroizing;

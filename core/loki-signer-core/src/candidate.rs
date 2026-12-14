@@ -31,6 +31,18 @@ impl Parameters for Regtest {
     }
 }
 
+/// Whether a PCZT carries the transaction version the deferred builder uses for its consensus
+/// branch: V6 from NU6.3 through NU8, where ZIP 248 keeps V7 for transactions that need it.
+pub fn has_builder_tx_version(global: &pczt::common::Global) -> bool {
+    use zcash_primitives::transaction::TxVersion;
+    zcash_protocol::consensus::BranchId::try_from(*global.consensus_branch_id()).is_ok_and(|branch| {
+        let version = TxVersion::suggested_for_branch(branch);
+        // The PCZT stores the version number without the Overwinter flag.
+        *global.tx_version() == version.header() & !(1 << 31)
+            && *global.version_group_id() == version.version_group_id()
+    })
+}
+
 pub fn alpha_from_canonical_bytes(bytes: &[u8; 32]) -> Option<pallas::Scalar> {
     use ff::PrimeField;
     Option::from(pallas::Scalar::from_repr(*bytes))
@@ -272,7 +284,7 @@ pub fn forbidden_sapling_bundle() -> Result<sapling_crypto::pczt::Bundle, String
 mod tests {
     use super::*;
     use crate::{intent::*, zip2005};
-    use reddsa_frost::frost::redpallas as frost;
+    use reddsa_frost::redpallas as frost;
     use std::collections::BTreeMap;
 
     fn a_test_fvk() -> FullViewingKey {
@@ -429,6 +441,10 @@ mod tests {
                         .enumerate()
                         .find(|(_, action)| action.spend().nullifier() == &nf)
                         .unwrap();
+                    let alpha = orchard::primitives::redpallas::SpendAuthRandomizer::from_bytes(
+                        ff::PrimeField::to_repr(&alpha),
+                    )
+                    .unwrap();
                     assert_eq!(*action.spend().alpha(), Some(alpha));
                     assert_eq!(
                         <[u8; 32]>::from(action.spend().rk()),
@@ -629,8 +645,8 @@ mod tests {
             );
 
             assert_eq!(
-                real[0].spend().alpha(),
-                &Some(alpha),
+                real[0].spend().alpha().map(|a| a.to_bytes()),
+                Some(ff::PrimeField::to_repr(&alpha)),
                 "the spend must carry the derived alpha"
             );
             rks.push(<[u8; 32]>::from(real[0].spend().rk()));

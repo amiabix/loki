@@ -282,7 +282,7 @@ mod tests {
     use super::*;
     use orchard::{
         keys::{Scope, SpendingKey},
-        note::{ExtractedNoteCommitment, Note, NoteVersion, Nullifier, Rho},
+        note::{ExtractedNoteCommitment, Note, NoteVersion, Nullifier, RandomSeed, Rho},
         note_encryption::{IronwoodDomain, IronwoodNoteEncryption},
         value::NoteValue,
     };
@@ -296,7 +296,11 @@ mod tests {
     }
 
     fn action(to: &FullViewingKey, scope: Scope, value: u64, nf_old: Nullifier) -> (Note, CompactOrchardAction) {
-        let note = Note::new(to.address_at(0u32, scope), NoteValue::from_raw(value), Rho::from_nf_old(nf_old), NoteVersion::V3, rand_zp::rng());
+        let rho = Rho::from_bytes(&nf_old.to_bytes()).unwrap();
+        let note = std::iter::repeat_with(rand_zp::random::<[u8; 32]>)
+            .find_map(|seed| RandomSeed::from_bytes(seed, &rho).into_option()
+                .and_then(|rseed| Note::from_parts(to.address_at(0u32, scope), NoteValue::from_raw(value), rho, rseed, NoteVersion::V3).into_option()))
+            .unwrap();
         let enc = IronwoodNoteEncryption::new(None, note, [0u8; 512]);
         (note, CompactOrchardAction {
             nullifier: nf_old.to_bytes().to_vec(),

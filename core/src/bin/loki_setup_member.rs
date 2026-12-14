@@ -14,7 +14,7 @@ use loki_poc::{
     setup_transport::{FreshKey, Identity}, state::MemberDir, vault, zip2005,
 };
 use rand_core::{OsRng, RngCore};
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use zcash_protocol::consensus::Parameters;
 use zeroize::Zeroize;
 

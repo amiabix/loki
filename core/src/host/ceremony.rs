@@ -12,7 +12,7 @@ use axum::{
 };
 use base64::Engine;
 use rand_core::{OsRng, RngCore};
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;

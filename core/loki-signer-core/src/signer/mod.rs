@@ -73,7 +73,7 @@ pub fn opfs_exists(path: &str) -> bool {
 }
 
 pub use crate::setup_transport::{DkgWire, DkgWireKind};
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session(pub [u8; 32]);

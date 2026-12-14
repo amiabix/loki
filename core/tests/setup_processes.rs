@@ -275,7 +275,7 @@ fn three_processes_create_one_vault_without_sharing_secrets() {
             signer::Signer,
             verifier::{OrchardError, Verifier},
         };
-        use reddsa_frost::frost::redpallas as frost;
+        use reddsa_frost::redpallas as frost;
         use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
 
         let public =
@@ -655,7 +655,7 @@ fn three_processes_create_one_vault_without_sharing_secrets() {
     assert!(!first.join("signing").exists());
 
     let intent = loki_poc::intent::Intent {
-        proposer: reddsa_frost::frost::redpallas::Identifier::try_from(1u16)
+        proposer: reddsa_frost::redpallas::Identifier::try_from(1u16)
             .unwrap()
             .serialize(),
         created_height: 1,

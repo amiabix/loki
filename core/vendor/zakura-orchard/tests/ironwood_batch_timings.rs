@@ -24,7 +24,9 @@ use orchard::{
 #[path = "../benches/support/mod.rs"]
 mod payment_support;
 
-use payment_support::payment_fixture_with_index;
+use payment_support::{
+    PaymentFixture, payment_fixture_with_index, payment_fixtures_with_shared_anchor,
+};
 
 const BATCH_SIZES: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
 const THREADS: [usize; 3] = [1, 8, 32];
@@ -70,10 +72,27 @@ fn ironwood_bundle(
     pk: &ProvingKey,
     index: u64,
 ) -> (Bundle<orchard::bundle::Authorized, i64>, [u8; 32]) {
+    ironwood_bundle_with_actions(pk, PAYMENT_ACTIONS, index)
+}
+
+/// Like [`ironwood_bundle`], with `action_count` Actions.
+fn ironwood_bundle_with_actions(
+    pk: &ProvingKey,
+    action_count: usize,
+    index: u64,
+) -> (Bundle<orchard::bundle::Authorized, i64>, [u8; 32]) {
+    authorize(pk, payment_fixture_with_index(action_count, index), index)
+}
+
+/// Proves and signs `fixture` with seeds and a sighash derived from `index`.
+fn authorize(
+    pk: &ProvingKey,
+    fixture: PaymentFixture,
+    index: u64,
+) -> (Bundle<orchard::bundle::Authorized, i64>, [u8; 32]) {
     let mut sighash = [SIGHASH_DOMAIN; 32];
     sighash[..8].copy_from_slice(&index.to_le_bytes());
 
-    let fixture = payment_fixture_with_index(PAYMENT_ACTIONS, index);
     assert_eq!(
         fixture.bundle().circuit_version(),
         OrchardCircuitVersion::PostNu6_3,
@@ -92,6 +111,146 @@ fn ironwood_bundle(
     (authorized, sighash)
 }
 
+/// How [`validate_batch`] corrupts the bundle at the chosen index.
+#[derive(Clone, Copy, Debug)]
+enum Corruption {
+    /// Validate against a different sighash, invalidating every signature.
+    Sighash,
+    /// Replace only the binding signature with another bundle's.
+    BindingSignature,
+}
+
+fn validate_batch(
+    vk: &VerifyingKey,
+    corpus: &[(Bundle<orchard::bundle::Authorized, i64>, [u8; 32])],
+    corrupt: Option<(usize, Corruption)>,
+) -> bool {
+    let mut validator = BatchValidator::new(vk);
+    for (index, (bundle, sighash)) in corpus.iter().enumerate() {
+        let mut sighash = *sighash;
+        let mut bundle = bundle.clone();
+        match corrupt {
+            Some((bad, Corruption::Sighash)) if bad == index => sighash[31] ^= 1,
+            Some((bad, Corruption::BindingSignature)) if bad == index => {
+                let donor = corpus[(index + 1) % corpus.len()]
+                    .0
+                    .authorization()
+                    .binding_signature()
+                    .clone();
+                bundle = bundle.map_authorization(
+                    &mut (),
+                    |_, _, signature| signature,
+                    |_, authorized| {
+                        orchard::bundle::Authorized::from_parts(authorized.proof().clone(), donor)
+                    },
+                );
+            }
+            _ => {}
+        }
+        validator
+            .add_bundle(&bundle, sighash)
+            .expect("the key supports ironwood bundles");
+    }
+    validator.validate(StdRng::from_seed([7; 32]))
+}
+
+/// Batch validation derives every bundle's binding key and normalizes all
+/// bundles' points together, across the pool once the batch is large enough.
+/// Mixed Action counts give each bundle a differently sized run of points, so
+/// a valid batch only validates if every bundle reads its own points, and a
+/// corrupted bundle anywhere in the batch must be rejected.
+#[test]
+fn batch_validation_keeps_each_bundles_points() {
+    let version = OrchardCircuitVersion::PostNu6_3;
+    let vk = VerifyingKey::build(version);
+    let pk = ProvingKey::build(version).expect("current circuit supports proving");
+    let corpus: Vec<_> = [1, 2, 4, 2, 1, 4]
+        .into_iter()
+        .zip(100u64..)
+        .map(|(actions, index)| ironwood_bundle_with_actions(&pk, actions, index))
+        .collect();
+
+    for threads in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("test thread pool must build");
+        pool.install(|| {
+            for len in [1, 3, corpus.len()] {
+                let batch = &corpus[..len];
+                assert!(
+                    validate_batch(&vk, batch, None),
+                    "threads {threads}, {len} bundles"
+                );
+                for bad in [0, len - 1] {
+                    for corruption in [Corruption::Sighash, Corruption::BindingSignature] {
+                        if len == 1 && matches!(corruption, Corruption::BindingSignature) {
+                            // The only donor is the bundle itself.
+                            continue;
+                        }
+                        assert!(
+                            !validate_batch(&vk, batch, Some((bad, corruption))),
+                            "threads {threads}, {len} bundles, {corruption:?} at {bad}",
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Bundles built against one note commitment tree commit the same anchor, so
+/// batch validation shares its instance term across bundles as well as across
+/// each bundle's Actions. The batch mixes those bundles (with 1, 2 and 4
+/// Actions) with bundles anchored to their own trees, and a corrupted bundle
+/// anywhere in it must still be rejected.
+#[test]
+fn batch_validation_with_a_shared_anchor() {
+    let version = OrchardCircuitVersion::PostNu6_3;
+    let vk = VerifyingKey::build(version);
+    let pk = ProvingKey::build(version).expect("current circuit supports proving");
+    let shared = payment_fixtures_with_shared_anchor(&[2, 1, 2, 4, 2, 1], 200);
+    let anchor = *shared[0].bundle().anchor();
+    assert!(
+        shared
+            .iter()
+            .all(|fixture| *fixture.bundle().anchor() == anchor)
+    );
+    let mut corpus: Vec<_> = shared
+        .into_iter()
+        .zip(200u64..)
+        .map(|(fixture, index)| authorize(&pk, fixture, index))
+        .collect();
+    // Bundles with their own anchors, inside and at the end of the batch.
+    corpus.insert(3, ironwood_bundle_with_actions(&pk, 2, 300));
+    corpus.push(ironwood_bundle_with_actions(&pk, 2, 301));
+    assert_ne!(*corpus[3].0.anchor(), anchor);
+
+    for threads in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("test thread pool must build");
+        pool.install(|| {
+            for len in [2, 5, corpus.len()] {
+                let batch = &corpus[..len];
+                assert!(
+                    validate_batch(&vk, batch, None),
+                    "threads {threads}, {len} bundles"
+                );
+                for bad in [0, 1, len - 1] {
+                    for corruption in [Corruption::Sighash, Corruption::BindingSignature] {
+                        assert!(
+                            !validate_batch(&vk, batch, Some((bad, corruption))),
+                            "threads {threads}, {len} bundles, {corruption:?} at {bad}",
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
 #[test]
 #[ignore = "manual timing harness; see the module docs"]
 fn ironwood_batch_validation_timings() {
@@ -99,7 +258,7 @@ fn ironwood_batch_validation_timings() {
 
     let start = Instant::now();
     let vk = VerifyingKey::build(version);
-    let pk = ProvingKey::build(version);
+    let pk = ProvingKey::build(version).expect("current circuit supports proving");
     println!(
         "ironwood keys built in {:.1}s",
         start.elapsed().as_secs_f64()

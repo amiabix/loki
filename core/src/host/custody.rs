@@ -15,7 +15,7 @@ use std::path::Path;
 
 use icu_properties::{props::{BidiClass, QuotationMark}, CodePointMapData, CodePointSetData};
 use orchard::keys::FullViewingKey;
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use serde_json::Value;
 use zcash_protocol::consensus::Parameters;
 

@@ -38,7 +38,7 @@ use loki_poc::transport::{
     FrostdLoginKey, FrostdTransport, Incoming, Outbound, Peer, RelayLog, SealedCandidate,
     Transport,
 };
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 

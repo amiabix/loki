@@ -61,12 +61,12 @@ pub fn regtest_unified_receiver(raw: [u8; 43]) -> String {
 
 pub fn unified_receiver(raw: [u8; 43], network: zcash_protocol::consensus::NetworkType) -> String {
     use zcash_address::{
-        unified::{Address as Ua, Encoding, Receiver},
+        unified::{Address as Ua, Encoding, Receiver, Revision, Uitem},
         ToAddress, ZcashAddress,
     };
 
     let network = crate::network::refuse_mainnet(network).expect("Loki never encodes a mainnet address");
-    let ua = Ua::try_from_items(vec![Receiver::Orchard(raw)])
+    let ua = Ua::try_from_items(Revision::R0, vec![Uitem::Data(Receiver::Orchard(raw))])
         .expect("one Orchard receiver is a valid unified address");
 
     ZcashAddress::from_unified(network, ua).to_string()
@@ -75,7 +75,7 @@ pub fn unified_receiver(raw: [u8; 43], network: zcash_protocol::consensus::Netwo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reddsa_frost::frost::redpallas as frost;
+    use reddsa_frost::redpallas as frost;
 
     fn dkg_group_ak() -> [u8; 32] {
         let rng = rand_core::OsRng;
@@ -143,7 +143,7 @@ pub fn orchard_receiver_from_ua(
     use zcash_address::unified::{Address as Ua, Container, Encoding, Receiver};
 
     crate::network::refuse_mainnet(expect)?;
-    let (net, ua) = Ua::decode(s.trim()).map_err(|e| format!("not a unified address: {e:?}"))?;
+    let (net, _, ua) = Ua::decode(s.trim()).map_err(|e| format!("not a unified address: {e:?}"))?;
     if net != expect {
         return Err(format!(
             "that address is for {net:?}, this network is {expect:?}"
@@ -165,7 +165,7 @@ mod address_tests {
     use super::*;
 
     fn real_ak() -> [u8; 32] {
-        use reddsa_frost::frost::redpallas as frost;
+        use reddsa_frost::redpallas as frost;
         let (_, public) = frost::keys::generate_with_dealer(
             3,
             2,
@@ -224,11 +224,11 @@ mod address_tests {
 
     #[test]
     fn a_real_mainnet_ua_is_refused_at_decode_and_encode() {
-        use zcash_address::{unified::{Address as Ua, Encoding, Receiver}, ToAddress, ZcashAddress};
+        use zcash_address::{unified::{Address as Ua, Encoding, Receiver, Revision, Uitem}, ToAddress, ZcashAddress};
         use zcash_protocol::consensus::NetworkType;
 
         let raw = test_only_address(&test_only_fvk(&real_ak()).unwrap()).to_raw_address_bytes();
-        let ua = Ua::try_from_items(vec![Receiver::Orchard(raw)]).unwrap();
+        let ua = Ua::try_from_items(Revision::R0, vec![Uitem::Data(Receiver::Orchard(raw))]).unwrap();
         let mainnet = ZcashAddress::from_unified(NetworkType::Main, ua).to_string();
         assert!(mainnet.starts_with("u1"), "{mainnet}");
         for expect in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {

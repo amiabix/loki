@@ -7,7 +7,7 @@ rm -rf "$build"
 mkdir -p "$build/src"
 git -C "$checkout" archive HEAD | tar -x -C "$build/src"
 
-export RUSTUP_TOOLCHAIN=1.95.0 CARGO_HOME=$build/cargo CARGO_TARGET_DIR=$build/target
+export RUSTUP_TOOLCHAIN=1.97.0 CARGO_HOME=$build/cargo CARGO_TARGET_DIR=$build/target
 export SOURCE_DATE_EPOCH=1700000000 CARGO_INCREMENTAL=0
 flags="--remap-path-prefix=$build=/build -C codegen-units=1"
 

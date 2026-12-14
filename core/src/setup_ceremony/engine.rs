@@ -1138,7 +1138,7 @@ mod tests {
     #[test]
     fn certificate_reopen_without_decryption_accepts_both_even_y_parities() {
         use crate::dkg_core::{DkgCore, DkgPhase};
-        use reddsa_frost::frost::redpallas::{self as frost, keys::EvenY};
+        use reddsa_frost::redpallas::{self as frost, keys::EvenY};
         for count in [3u16, 4] {
             let identities: Vec<_> = (1..=count).map(Identity::new).collect();
             let document = serde_json::to_vec(&serde_json::json!({

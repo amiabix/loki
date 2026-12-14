@@ -1,19 +1,19 @@
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -153,6 +153,10 @@
+@@ -168,6 +168,10 @@
+ [dependencies.proptest]
  version = ">=1,<1.7"
  optional = true
- 
-+[dependencies.pasta_curves]
-+version = "2.2.0"
-+package = "zakura-pasta-curves"
 +
++[dependencies.pasta_curves]
++version = "7.0.0-rc.1"
++package = "zakura-pasta-curves"
+ 
  [dependencies.rand_core]
  version = "0.10"
- default-features = false
 --- a/src/transaction/builder.rs
 +++ b/src/transaction/builder.rs
-@@ -607,6 +607,27 @@
+@@ -790,6 +790,27 @@
              .map_err(Error::IronwoodSpend)
      }
  

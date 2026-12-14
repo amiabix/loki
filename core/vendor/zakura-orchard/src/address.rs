@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::backend::prelude::*;
 use subtle::CtOption;
 
 use crate::{
@@ -13,7 +15,8 @@ use crate::{
 /// use orchard::keys::{SpendingKey, FullViewingKey, Scope};
 ///
 /// let sk = SpendingKey::from_bytes([7; 32]).unwrap();
-/// let address = FullViewingKey::from(&sk).address_at(0u32, Scope::External);
+/// let address = FullViewingKey::from(&sk).address(
+///     orchard::keys::Diversifier::from_bytes(Default::default()), Scope::External);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Address {
@@ -36,13 +39,11 @@ impl Address {
     }
 
     /// Returns the diversified base point for this address.
-    #[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
     pub(crate) fn g_d(&self) -> NonIdentityPallasPoint {
         diversify_hash(self.d.as_array())
     }
 
     /// Returns the diversified transmission key for this address.
-    #[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
     pub(crate) fn pk_d(&self) -> &DiversifiedTransmissionKey {
         &self.pk_d
     }
@@ -82,20 +83,19 @@ impl Address {
 #[cfg(any(test, feature = "test-dependencies"))]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-dependencies")))]
 pub mod testing {
+    #[allow(unused_imports)]
+    use crate::backend::prelude::*;
     use proptest::prelude::*;
 
-    use crate::keys::{
-        FullViewingKey, Scope,
-        testing::{arb_diversifier_index, arb_spending_key},
-    };
+    use crate::keys::{Diversifier, FullViewingKey, Scope, testing::arb_spending_key};
 
     use super::Address;
 
     prop_compose! {
         /// Generates an arbitrary payment address.
-        pub(crate) fn arb_address()(sk in arb_spending_key(), j in arb_diversifier_index()) -> Address {
+        pub(crate) fn arb_address()(sk in arb_spending_key(), d in prop::array::uniform11(any::<u8>())) -> Address {
             let fvk = FullViewingKey::from(&sk);
-            fvk.address_at(j, Scope::External)
+            fvk.address(Diversifier::from_bytes(d), Scope::External)
         }
     }
 }

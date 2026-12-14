@@ -5,7 +5,7 @@ use crate::signer::secure_element::{SealedShare, SecureElement, SoftwareSecureEl
 use crate::signer::Network;
 use crate::setup_transport::Identity;
 use crate::zip2005;
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
@@ -68,7 +68,7 @@ pub struct BackupMaterial {
 
 impl BackupMaterial {
     fn group_ak(&self) -> Result<[u8; 32], String> {
-        let public = reddsa_frost::frost::redpallas::keys::PublicKeyPackage::deserialize(
+        let public = reddsa_frost::redpallas::keys::PublicKeyPackage::deserialize(
             &self.public_package,
         )
         .map_err(|e| format!("public package: {e}"))?;
@@ -383,7 +383,7 @@ mod tests {
     use crate::signer::nonce::NonceState;
     use crate::signer::secure_element::SoftwareSecureElement;
     use crate::signer::{CandidateRef, Signer};
-    use reddsa_frost::frost::redpallas as frost;
+    use reddsa_frost::redpallas as frost;
 
     fn tempdir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(

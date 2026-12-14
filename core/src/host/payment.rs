@@ -13,11 +13,12 @@ use axum::{
 use loki_relay_protocol::nonce::VaultRoster;
 use orchard::keys::FullViewingKey;
 use rand_core::{OsRng, RngCore};
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 use zcash_client_backend::proto::service::{BlockId, Empty, RawTransaction};
+use zcash_primitives::transaction::TxVersion;
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkUpgrade, Parameters},
     memo::MemoBytes,
@@ -480,17 +481,22 @@ impl<'a> RelayLease<'a> {
     }
 }
 
+/// The consensus branch at the payment's target height, and the transaction version the
+/// deferred PCZT builder uses in it (V6 from NU6.3 through NU8; ZIP 248 keeps V7 for
+/// transactions that need it).
+fn tx_era(network: VaultNetwork, p: &Payment) -> (BranchId, TxVersion) {
+    let branch = BranchId::for_height(&network, BlockHeight::from_u32(p.target_height));
+    (branch, TxVersion::suggested_for_branch(branch))
+}
+
 fn review_candidate(bytes: &[u8], payment: &Payment, vault: &Vault) -> Result<[u8; 32], SignerError> {
     let parsed = pczt::Pczt::parse(bytes).map_err(|e| format!("candidate: {e:?}"))?;
-    if *parsed.global().tx_version() != zcash_protocol::constants::V6_TX_VERSION
+    let (branch, _) = tx_era(vault.network, payment);
+    if !crate::candidate::has_builder_tx_version(parsed.global())
         || !parsed.transparent().inputs().is_empty() || !parsed.transparent().outputs().is_empty()
         || !parsed.sapling().spends().is_empty() || !parsed.sapling().outputs().is_empty()
         || !parsed.orchard().actions().is_empty()
-        || *parsed.global().consensus_branch_id()
-        != u32::from(BranchId::for_height(
-            &vault.network,
-            BlockHeight::from_u32(payment.target_height),
-        ))
+        || *parsed.global().consensus_branch_id() != u32::from(branch)
         || *parsed.global().expiry_height() != tx_expiry(payment)
     {
         return Err(SignerError::Other("candidate network or expiry differs from reviewed intent".into()));
@@ -531,16 +537,14 @@ fn check_signed_copy(
     if pinned.is_some_and(|hash| hash != sighash) {
         return Err("signed transaction differs from the locally reviewed candidate".into());
     }
-    check_final_transaction(p, raw, txid, sighash)
+    check_final_transaction(v.network, p, raw, txid, sighash)
 }
 
-fn check_final_transaction(p: &Payment, mut raw: &[u8], txid: &str, sighash: [u8; 32]) -> Result<(), String> {
-    let tx = zcash_primitives::transaction::Transaction::read(
-        &mut raw,
-        BranchId::Nu7,
-    )
-    .map_err(|e| format!("signed transaction: {e}"))?;
-    if !raw.is_empty() || tx.version() != zcash_primitives::transaction::TxVersion::V6
+fn check_final_transaction(network: VaultNetwork, p: &Payment, mut raw: &[u8], txid: &str, sighash: [u8; 32]) -> Result<(), String> {
+    let (branch, version) = tx_era(network, p);
+    let tx = zcash_primitives::transaction::Transaction::read(&mut raw, branch)
+        .map_err(|e| format!("signed transaction: {e}"))?;
+    if !raw.is_empty() || tx.version() != version || tx.consensus_branch_id() != branch
         || tx.txid().to_string() != txid
         || u32::from(tx.expiry_height()) != tx_expiry(p)
         || finalized_sighash(&tx)? != sighash
@@ -1402,7 +1406,7 @@ fn reconcile(data: &Path, pass: &str, vault: &str, slot: u16, w: &mut VaultWalle
             if let Some(hash) = pinned_sighash(data, pass, &p)? {
                 let expected = zcash_primitives::transaction::TxId::from_bytes(hash).to_string();
                 let checked_raw = p.raw_tx.as_ref().and_then(|raw| hex::decode(raw).ok())
-                    .is_some_and(|raw| check_final_transaction(&p, &raw, &expected, hash).is_ok());
+                    .is_some_and(|raw| check_final_transaction(w.network(), &p, &raw, &expected, hash).is_ok());
                 if checked_raw || mined.as_ref() == Some(&expected) {
                     p.txid = Some(expected);
                     p.tx_verified = true;
@@ -3579,6 +3583,109 @@ mod tests {
         assert!(review_candidate(&pczt, &p, &v).is_err());
     }
 
+    /// A payment signed for either side of Testnet NU8 carries the branch and version of its
+    /// target height, and only that era's final-transaction check accepts it.
+    #[test]
+    fn final_transaction_follows_the_target_height_era() {
+        let nu8 = VaultNetwork::Testnet
+            .activation_height(NetworkUpgrade::Nu8)
+            .map(u32::from);
+        assert_eq!(nu8, Some(4_726_000));
+        let eras = [(TESTNET_NU7_BIRTH + 1, BranchId::Nu7), (4_726_000 + 1, BranchId::Nu8)];
+        let (shares, public) =
+            frost::keys::generate_with_dealer(3, 2, frost::keys::IdentifierList::Default, &mut OsRng)
+                .unwrap();
+        let ak: [u8; 32] = public.verifying_key().serialize().unwrap().try_into().unwrap();
+        let fvk = zip2005::frost_viewing_key(&ak, &[42u8; 32]).unwrap();
+        let rho = Rho::from_bytes(&[1u8; 32]).unwrap();
+        let rseed = RandomSeed::from_bytes([2u8; 32], &rho).unwrap();
+        let note = orchard::Note::from_parts(
+            fvk.address_at(0u64, Scope::External),
+            NoteValue::from_raw(625_000_000),
+            rho,
+            rseed,
+            NoteVersion::V3,
+        )
+        .unwrap();
+        let cmx = orchard::note::ExtractedNoteCommitment::from(note.commitment()).to_bytes();
+        let tree = crate::witness::CommitmentTree::build(&[cmx]).unwrap();
+        let signers: Vec<_> = [1u16, 2].map(|id| frost::Identifier::try_from(id).unwrap()).into();
+        let packages: BTreeMap<_, _> = signers
+            .iter()
+            .map(|id| (*id, frost::keys::KeyPackage::try_from(shares[id].clone()).unwrap()))
+            .collect();
+
+        let mut signed = Vec::new();
+        for (target_height, branch) in eras {
+            let (nonces, commitments): (BTreeMap<_, _>, BTreeMap<_, _>) = signers
+                .iter()
+                .map(|id| {
+                    let (n, c) = frost::round1::commit(packages[id].signing_share(), &mut OsRng);
+                    ((*id, n), (*id, c))
+                })
+                .unzip();
+            let (params, seed) = frost_rerandomized::RandomizedParams::new_from_commitments(
+                public.verifying_key(),
+                &commitments,
+                OsRng,
+            )
+            .unwrap();
+            let alpha: [u8; 32] = params.randomizer().serialize().try_into().unwrap();
+            let payment = crate::signer::PublicPaymentParams {
+                recipient: fvk.address_at(7u64, Scope::External),
+                amount: Zatoshis::const_from_u64(40_000_000),
+                memo: MemoBytes::empty(),
+                target_height,
+                expiry_height: target_height + 1_152,
+            };
+            let candidate =
+                crate::builder::build_unsigned(&fvk, &VaultNetwork::Testnet, &payment, &[note], &[alpha])
+                    .unwrap();
+            let candidate = pczt::Pczt::parse(&candidate).unwrap();
+            assert_eq!(*candidate.global().consensus_branch_id(), u32::from(branch));
+            assert_eq!(*candidate.global().tx_version(), zcash_protocol::constants::V6_TX_VERSION);
+
+            let nf = note.nullifier(&fvk).to_bytes();
+            let index = candidate.ironwood().actions().iter().position(|a| a.spend().nullifier() == &nf).unwrap();
+            let mut signer = pczt::roles::signer::Signer::new(candidate).unwrap();
+            let sighash = signer.shielded_sighash();
+            let package = frost::SigningPackage::new(commitments, &sighash);
+            let sig_shares: BTreeMap<_, _> = signers
+                .iter()
+                .map(|id| {
+                    let share = frost_rerandomized::sign_with_randomizer_seed(
+                        &package,
+                        &nonces[id],
+                        &packages[id],
+                        &seed,
+                    )
+                    .unwrap();
+                    (*id, share)
+                })
+                .collect();
+            let sig = frost_rerandomized::aggregate(&package, &sig_shares, &public, &params).unwrap();
+            let sig: [u8; 64] = sig.serialize().unwrap().try_into().unwrap();
+            signer.apply_ironwood_signature(index, sig.into()).unwrap();
+            let pczt = signer.finish();
+            let (raw, txid) = crate::tx_finalize::prove(
+                pczt,
+                sighash,
+                vec![(index, tree.path(0).unwrap())],
+                tree.root().to_bytes(),
+            )
+            .unwrap();
+            let p = Payment { target_height, expiry_height: target_height + 1_152, ..Default::default() };
+            check_final_transaction(VaultNetwork::Testnet, &p, &raw, &txid.to_string(), sighash).unwrap();
+            signed.push((raw, txid, sighash));
+        }
+
+        // Each transaction is refused under the other era's height.
+        for ((raw, txid, sighash), (target_height, _)) in signed.iter().zip(eras.iter().rev()) {
+            let p = Payment { target_height: *target_height, expiry_height: target_height + 1_152, ..Default::default() };
+            assert!(check_final_transaction(VaultNetwork::Testnet, &p, raw, &txid.to_string(), *sighash).is_err());
+        }
+    }
+
     fn member(identity: &Identity, peers: &BTreeMap<u16, PublicIdentity>) -> Vault {
         let (shares, public) = frost::keys::generate_with_dealer(
             3,
@@ -4728,6 +4835,8 @@ mod tests {
                         }], txid.as_ref().to_vec(), n + 1),
                         None => block(height + 1, vec![], vec![12; 32], n),
                     },
+                    // Anchors sit one block behind the tip's confirmation depth (ZIP 218).
+                    block(height + 2, vec![], vec![0xee; 32], n + u32::from(spender.is_some())),
                 ],
             )
             .unwrap();

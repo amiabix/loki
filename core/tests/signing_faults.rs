@@ -4,7 +4,7 @@ use loki_poc::{
     signing_session::{AttemptId, Mailbox, MessageKind, SessionContext, SigningSession},
     vault,
 };
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use std::{collections::BTreeMap, fs, sync::Arc, thread};
 
 fn context() -> SessionContext {

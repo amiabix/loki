@@ -16,7 +16,7 @@ use orchard::{
     Note, NoteVersion,
 };
 use pczt::roles::{creator::Creator, io_finalizer::IoFinalizer};
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
