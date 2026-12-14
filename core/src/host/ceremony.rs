@@ -513,6 +513,7 @@ pub(super) async fn create(State(st): State<Shared>, Json(body): Json<Value>) ->
         Err(e) => return e,
     };
     blocking(move || {
+        check_lightwalletd(&st)?;
         let _guard = st.ceremony.lock().map_err(|e| e.to_string())?;
         let me = identity(&data, &pass, 1)?;
         let mut vault = [0u8; 32];
@@ -603,6 +604,7 @@ pub(super) async fn join(State(st): State<Shared>, Json(body): Json<Value>) -> R
         Err(e) => return e,
     };
     blocking(move || {
+        check_lightwalletd(&st)?;
         let _guard = st.ceremony.lock().map_err(|e| e.to_string())?;
         let me = identity(&data, &pass, invite.slot)?;
         let wire = WireIdentity::from_public(me.public());
@@ -707,7 +709,7 @@ fn enroll_member(st: &Shared, data: &Path, pass: &str, vault: &str, slot: u16, t
         c.fingerprint = Some(hex::encode(roster_of(&c)?.fingerprint()));
         let network = VaultNetwork::parse(&st.config.network)?;
         if network == VaultNetwork::Testnet && c.birth_height.is_none() {
-            c.birth_height = Some(setup_birth_height(network, 1, None, || testnet_tip(st, network))?);
+            c.birth_height = Some(setup_birth_height(network, 1, None, || lightwalletd_tip(st, network))?);
         }
     }
     save(data, pass, &c)?;
@@ -1241,7 +1243,18 @@ fn setup_birth_height(
     Ok(height)
 }
 
-fn testnet_tip(st: &Shared, network: VaultNetwork) -> Result<u32, String> {
+/// Every create and join checks this member's own lightwalletd before anything else, so a
+/// wrong-chain endpoint is refused on the first step of every member rather than only when the
+/// creator later fetches the birth tip. A regtest member without lightwalletd has nothing to check.
+fn check_lightwalletd(st: &Shared) -> Result<(), String> {
+    let network = VaultNetwork::parse(&st.config.network)?;
+    if network == VaultNetwork::Regtest && st.config.lightwalletd.is_none() {
+        return Ok(());
+    }
+    lightwalletd_tip(st, network).map(drop)
+}
+
+fn lightwalletd_tip(st: &Shared, network: VaultNetwork) -> Result<u32, String> {
     let url = st.config.lightwalletd.as_deref().ok_or("Testnet vault requires a lightwalletd URL")?;
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let channel = runtime.block_on(crate::wallet_store::lightwalletd_endpoint(url)?.connect())
@@ -1249,10 +1262,7 @@ fn testnet_tip(st: &Shared, network: VaultNetwork) -> Result<u32, String> {
     let mut client = crate::wallet_store::Lightwalletd::new(channel);
     let info = runtime.block_on(client.get_lightd_info(zcash_client_backend::proto::service::Empty {}))
         .map_err(|e| format!("lightwalletd info: {e}"))?.into_inner();
-    if info.chain_name != "test"
-        || Some(info.sapling_activation_height) != network.activation_height(zcash_protocol::consensus::NetworkUpgrade::Sapling).map(u64::from) {
-        return Err("lightwalletd serves another chain".into());
-    }
+    network.require_lightwalletd_chain(&info.chain_name, info.sapling_activation_height)?;
     u32::try_from(info.block_height).map_err(|_| "chain height overflow".into())
 }
 
@@ -1384,7 +1394,7 @@ fn run_background(st: Shared, data: &Path, pass: &str, vault_id: &str) -> Result
             VaultNetwork::Regtest => Network::Regtest,
             VaultNetwork::Testnet => Network::Testnet,
         };
-        let mut prompts = hosted_prompts(&signer_dir, pass, super::approval_policy(st.approval.clone(), signer_network, c.my_slot, None));
+        let mut prompts = hosted_prompts(&signer_dir, pass, super::approval_policy(st.approval.clone(), signer_network, c.my_slot, None, None));
         let confirmed = c.roster_code.clone();
         prompts.roster = Box::new(move |code| roster_decision(confirmed.as_deref(), code));
         let mut signer = if existing {
@@ -1921,6 +1931,81 @@ mod tests {
             registration: None, bind: "127.0.0.1".parse().unwrap(), peer_port: None, advertise_url: None,
             secure_element: "software".into(), nonce_witnesses: None, loopback_peers: false,
         }
+    }
+
+    /// A lightwalletd that answers only GetLightdInfo, as a regtest node does (`test`, Sapling at 1).
+    #[derive(Clone)]
+    struct RegtestLightwalletd;
+
+    impl tonic::server::NamedService for RegtestLightwalletd {
+        const NAME: &'static str = "cash.z.wallet.sdk.rpc.CompactTxStreamer";
+    }
+
+    impl tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for RegtestLightwalletd {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+            Box::pin(async move { Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default()).unary(Info, request).await) })
+        }
+    }
+
+    struct Info;
+
+    impl tonic::codegen::Service<tonic::Request<zcash_client_backend::proto::service::Empty>> for Info {
+        type Response = tonic::Response<zcash_client_backend::proto::service::LightdInfo>;
+        type Error = tonic::Status;
+        type Future = std::future::Ready<Result<Self::Response, tonic::Status>>;
+
+        fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), tonic::Status>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: tonic::Request<zcash_client_backend::proto::service::Empty>) -> Self::Future {
+            std::future::ready(Ok(tonic::Response::new(zcash_client_backend::proto::service::LightdInfo {
+                chain_name: "test".into(), sapling_activation_height: 1, block_height: 5_000_000, ..Default::default()
+            })))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_create_and_join_refuses_a_lightwalletd_on_another_chain() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lightwalletd = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(tonic::transport::Server::builder().add_service(RegtestLightwalletd)
+            .serve_with_incoming(tonic::codegen::tokio_stream::wrappers::TcpListenerStream::new(listener)));
+        let testnet = |data: &Path, port| Config { network: "testnet".into(), lightwalletd: Some(lightwalletd.clone()), ..test_config(data, port) };
+        let unlocked = |config: Config| async move {
+            let data = config.data.clone();
+            let st = std::sync::Arc::new(AppState::new(config));
+            *st.session.write().await = Some(Session { passphrase: Zeroizing::new("pass".into()), data });
+            st
+        };
+        let wrong_chain = |reply: &Reply| reply.0 == StatusCode::BAD_REQUEST
+            && reply.1 .0["error"].as_str().is_some_and(|e| e.starts_with("lightwalletd serves another chain"));
+
+        let creator = std::env::temp_dir().join(format!("loki-wrong-chain-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&creator).unwrap();
+        let body = json!({"name":"test","members":3,"threshold":2});
+        let refused = create(State(unlocked(testnet(&creator, 3001)).await), Json(body.clone())).await;
+        assert!(wrong_chain(&refused), "create: {}", refused.1 .0);
+        let created = create(State(unlocked(test_config(&creator, 3001)).await), Json(body)).await;
+        assert_eq!(created.0, StatusCode::OK, "{}", created.1 .0);
+        for slot in 2..=3 {
+            let code = created.1 .0["invites"].as_array().unwrap().iter()
+                .find(|item| item["slot"] == slot).unwrap()["code"].clone();
+            let data = std::env::temp_dir().join(format!("loki-wrong-chain-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&data).unwrap();
+            let refused = join(State(unlocked(testnet(&data, 3001 + slot)).await), Json(json!({"invite":code}))).await;
+            assert!(wrong_chain(&refused), "join {slot}: {}", refused.1 .0);
+            std::fs::remove_dir_all(data).unwrap();
+        }
+        std::fs::remove_dir_all(creator).unwrap();
     }
 
     #[tokio::test]

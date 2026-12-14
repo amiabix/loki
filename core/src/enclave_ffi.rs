@@ -188,7 +188,7 @@ pub extern "C" fn loki_signer_approval_selftest(approve: NativeApprove) -> i32 {
             3,
             |_| crate::signer::secure_element::SoftwareSecureElement::generate(),
             |slot| Some(crate::host::approval_policy(Some(ask.clone()), crate::signer::Network::Regtest, slot,
-                Some(Arc::new(ApprovalAttempt::named("Native vault".into()))))),
+                Some(Arc::new(ApprovalAttempt::named("Native vault".into()))), None)),
         )
     });
     match r {

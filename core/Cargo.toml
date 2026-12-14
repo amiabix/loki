@@ -149,6 +149,8 @@ version = "=0.10.9"
 # DkgState fixtures) that used to be same-crate. A dev-dependency enables `test-support`
 # only for the test build; a normal `cargo build` never compiles those helpers.
 loki-signer-core = { path = "loki-signer-core", features = ["test-support"] }
+# A fake lightwalletd (GetLightdInfo only) for the wrong-chain join test.
+tonic-prost = "0.14.6"
 
 # Dependencies (Argon2id, Pallas, halo2, ed25519, HPKE, SQLite) are optimized in dev
 # builds too; Loki's own crate keeps opt-level 0, debug assertions and fault injection.
