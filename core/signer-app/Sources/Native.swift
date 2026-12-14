@@ -277,6 +277,8 @@ private func zec(_ zat: UInt64) -> String {
 
 private struct PaymentReview: Decodable {
     let recipient: String
+    /// Present when `recipient` is the approved address and the transaction was checked to pay this, its Orchard receiver.
+    let orchard_receiver: String?
     let amount_zat: UInt64
     let fee_zat: UInt64
     let fee_verified: Bool
@@ -294,7 +296,9 @@ private struct PaymentReview: Decodable {
 
     var valid: Bool {
         network == "testnet" && member > 0 && !recipient.isEmpty &&
-            recipient.utf8.allSatisfy { (48...57).contains($0) || (97...122).contains($0) } &&
+            ([recipient] + (orchard_receiver.map { [$0] } ?? [])).allSatisfy {
+                !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) || (97...122).contains($0) }
+            } &&
             branch_id.range(of: "\\A[0-9a-f]{8}\\z", options: .regularExpression) != nil &&
             [vault, payment, attempt, sighash].allSatisfy {
                 $0.range(of: "\\A[0-9a-f]{64}\\z", options: .regularExpression) != nil
@@ -304,7 +308,9 @@ private struct PaymentReview: Decodable {
     func page() -> SignerReview {
         let r = SignerReview.self
         let full = r.label(recipient, size: 13, weight: .semibold, mono: true, selectable: true)
-        let destination = r.card("Destination", [r.label("Shielded recipient", weight: .semibold), full] +
+        let checked = orchard_receiver.map { [r.label("✓  Pays its Orchard receiver, checked on this Mac", size: 11, weight: .semibold, tone: r.mint),
+                                              r.label($0, size: 11, tone: r.muted, mono: true, selectable: true)] } ?? []
+        let destination = r.card("Destination", [r.label("Shielded recipient", weight: .semibold), full] + checked +
             (memo.isEmpty ? [] : [r.label("Memo · sender’s text", size: 12, tone: r.muted, mono: true), r.quote(memo)]))
         let breakdown = r.card("Transaction breakdown", [
             r.row("Network fee", zec(fee_zat)),
@@ -354,7 +360,7 @@ private func nativeApprove(_ summary: UnsafePointer<CChar>?, _ context: UnsafeRa
         alert.messageText = "Approve this payment?"
         let memo = payment.memo
         alert.informativeText = """
-            Recipient: \(payment.recipient)
+            Recipient: \(payment.recipient)\(payment.orchard_receiver.map { " (pays its Orchard receiver \($0), checked)" } ?? "")
             Amount: \(zec(payment.amount_zat))
             Fee: \(zec(payment.fee_zat))
             Change back to the vault: \(zec(payment.change_zat))

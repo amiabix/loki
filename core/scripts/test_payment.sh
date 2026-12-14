@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 
 bin="${LOKI_MEMBER_APP_BIN:-$PWD/target/debug/loki_member_app}"
 frostd="${FROSTD_URL:-http://127.0.0.1:2744}"
+network="${NETWORK:-testnet}"
 base_port="${BASE_PORT:-3300}"
 funding_timeout="${FUNDING_TIMEOUT:-3600}"
 vault="${VAULT:-}"
@@ -81,7 +82,7 @@ fi
 echo "nonce witnesses: $witnesses"
 for i in 1 2 3; do
   port=$((base_port+i))
-  "$bin" --data "$tmp/$i" --port "$port" --network testnet \
+  "$bin" --data "$tmp/$i" --port "$port" --network "$network" \
     --lightwalletd-url "$LIGHTWALLETD_URL" --frostd-url "$frostd" \
     --nonce-witnesses "$witnesses" --development-http --approve-from "$tmp/$i.approvals" \
     --peer "1=http://127.0.0.1:$((base_port+1))" \
@@ -154,8 +155,8 @@ review_signing() {
       sighash="$(jq -r '.sighash' <<<"$summary")"
       [[ "$seen" == *" $sighash "* ]] && continue
       seen+="$sighash "
-      if jq -e --arg recipient "$recipient" --arg amount "$AMOUNT_ZAT" \
-        '.recipient == $recipient and (.amount_zat | tostring) == $amount and .network == "testnet" and .fee_verified' \
+      if jq -e --arg recipient "$recipient" --arg amount "$AMOUNT_ZAT" --arg network "$network" \
+        '.recipient == $recipient and (.amount_zat | tostring) == $amount and .network == $network and .fee_verified' \
         <<<"$summary" >/dev/null; then
         echo "approve $sighash" >>"$tmp/$i.approvals"
       else

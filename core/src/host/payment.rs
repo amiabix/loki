@@ -2123,7 +2123,7 @@ fn sign_with_opened(
     };
     eprintln!("payment {}: opening signer for member {}", p.attempt, v.slot);
     let approval = payment_approval(data, pass, p, &v.network,
-        super::approval_policy(st.approval.clone(), signer_network, v.slot, attempt.clone()),
+        super::approval_policy(st.approval.clone(), signer_network, v.slot, attempt.clone(), Some(p.recipient.clone())),
         attempt.as_ref().map(|_| st),
         fresh_approval.clone().map(|refresh| Box::new(move || refresh().is_ok()) as _))?;
     let mut signer = payment_signer_for_round(st, data, pass, p, v, approval, opened)?;
@@ -2292,6 +2292,9 @@ fn payment_approval(
                 .read_sealed(&format!("{}.consent-sighash", p.attempt), &pass)
                 .map_err(|e| e.to_string())?;
             let view = request.view;
+            if view.to != to {
+                eprintln!("payment {}: refused to sign: the transaction does not pay the Orchard receiver of the approved recipient {}", p.attempt, p.recipient);
+            }
             Ok(candidates.contains(request.candidate)
                 && pinned == request.sighash
                 && view.to == to
@@ -2889,7 +2892,7 @@ fn ask_proposals(st: &Shared, data: &Path, pass: &str, vault: &str) -> Result<()
     let (v, pending) = {
         let _guard = st.payment.lock().map_err(|e| e.to_string())?;
         let v = load_vault(st, data, pass, vault)?;
-        let pending = pending_for(data, pass, vault, v.slot)?;
+        let pending = requests_for(data, pass, vault, v.slot, true)?;
         (v, pending)
     };
     for row in pending {
@@ -2901,7 +2904,7 @@ fn ask_proposals(st: &Shared, data: &Path, pass: &str, vault: &str) -> Result<()
         };
         let Ok((review, p)) = reviewed else { continue };
         let summary = json!({
-            "vault_name": super::vault_label(&v.name), "proposer": p.proposer, "recipient": p.recipient,
+            "vault_name": super::vault_label(&v.name), "proposer": p.proposer, "yours": p.proposer == v.slot, "recipient": p.recipient,
             "amount_zat": p.amount_zat, "fee_zat": p.fee_zat, "change_zat": p.change_zat, "memo": p.memo,
             "approvals": p.approvals.len(), "threshold": v.threshold, "replaces": p.replaces.as_ref().map(|r| &r.attempt),
         });
@@ -3201,6 +3204,12 @@ fn held_tx_expiry(v: &Vault, p: &Payment) -> Option<u32> {
 }
 
 fn pending_for(data: &Path, pass: &str, vault: &str, slot: u16) -> Result<Vec<Value>, String> {
+    requests_for(data, pass, vault, slot, false)
+}
+
+/// With `own`, also this member's own published requests it has not approved yet: a headless
+/// proposer has no UI to approve its own request, so the terminal asks it too.
+fn requests_for(data: &Path, pass: &str, vault: &str, slot: u16, own: bool) -> Result<Vec<Value>, String> {
     let dir = payment_dir(data, vault)?;
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir.path()).map_err(|e| e.to_string())? {
@@ -3214,7 +3223,7 @@ fn pending_for(data: &Path, pass: &str, vault: &str, slot: u16) -> Result<Vec<Va
         }
         let p = read_payment(data, pass, vault, attempt)?;
         if p.phase == "signing"
-            && p.proposer != slot
+            && (own || p.proposer != slot)
             && (p.signers.is_empty() || p.signers.contains(&slot))
             && !p.approval_requested
             && p.error.is_none()
@@ -3938,7 +3947,7 @@ mod tests {
                 else { super::super::ApprovalAnswer::Refuse }
             })
         };
-        let native = || super::super::approval_policy(Some(dialog.clone()), Network::Testnet, 1, None);
+        let native = || super::super::approval_policy(Some(dialog.clone()), Network::Testnet, 1, None, None);
         let mut policy = payment_approval(&data, "pass", &p, &v.network, native(), None, None).unwrap();
         let mut approves = |candidate: &CandidateRef, sighash: [u8; 32], view: &crate::signer::wysiwys::PaymentView| {
             policy(&crate::signer::local::ApprovalRequest { candidate, sighash, view })
@@ -3977,7 +3986,7 @@ mod tests {
         assert!(!policy(&request));
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
         let mut headless = payment_approval(&data, "pass", &p, &v.network,
-            super::super::approval_policy(None, Network::Testnet, 1, None), None, None).unwrap();
+            super::super::approval_policy(None, Network::Testnet, 1, None, None), None, None).unwrap();
         assert!(!headless(&crate::signer::local::ApprovalRequest { candidate: &candidate, sighash, view: &view }));
 
         let st = state(&data, "http://127.0.0.1:9");
@@ -5100,6 +5109,14 @@ mod tests {
             .collect();
         seen.sort();
         assert_eq!(seen, vec![hex::encode([1u8; 32]), hex::encode([6u8; 32])]);
+        let mut asked: Vec<String> = requests_for(&data, "pass", &vault, 2, true)
+            .unwrap()
+            .iter()
+            .map(|p| p["attempt"].as_str().unwrap().to_owned())
+            .collect();
+        asked.sort();
+        assert_eq!(asked, vec![hex::encode([1u8; 32]), hex::encode([4u8; 32]), hex::encode([6u8; 32])],
+            "the terminal also asks the proposer about its own unapproved request");
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -5222,7 +5239,7 @@ mod tests {
             fee_verified: true,
         };
         let declines: super::super::LocalApproval = Arc::new(|_, _| super::super::ApprovalAnswer::Refuse);
-        let native = super::super::approval_policy(Some(declines), Network::Testnet, 2, None);
+        let native = super::super::approval_policy(Some(declines), Network::Testnet, 2, None, None);
         let mut policy = payment_approval(&data, "pass", &earlier, &v.network, native, None, None).unwrap();
         assert!(!policy(&crate::signer::local::ApprovalRequest { candidate: &candidate, sighash, view: &view }));
         assert!(!approved_before(&data, "pass", &v, &retry));

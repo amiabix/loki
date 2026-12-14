@@ -123,7 +123,8 @@ fn terminal_roster_confirmation(summary: &str) -> RosterAnswer {
     ask().unwrap_or(RosterAnswer::NoAnswer)
 }
 
-/// Asked once per request from another member: approve, decline, or (`Timeout`) leave it pending.
+/// Asked once per request from another member, or about this member's own published request
+/// (`yours`): approve, decline, or (`Timeout`) leave it pending.
 pub type LocalProposal = std::sync::Arc<dyn Fn(&str) -> ApprovalAnswer + Send + Sync>;
 
 fn terminal_proposal(summary: &str) -> ApprovalAnswer {
@@ -135,9 +136,12 @@ fn terminal_proposal(summary: &str) -> ApprovalAnswer {
 fn proposal_prompt(facts: &serde_json::Value) -> Option<String> {
     let zat = |name: &str| facts[name].as_u64();
     let replaces = facts["replaces"].as_str().map_or(String::new(), |attempt| format!("Replaces request: {attempt}\n"));
+    let proposer = facts["proposer"].as_u64()?;
+    let who = if facts["yours"] == true { format!("you proposed this payment as member {proposer}") }
+        else { format!("member {proposer} requests a payment") };
     Some(format!(
-        "\nLokiSigner — member {} requests a payment.\nVault: {}\nRecipient: {}\nAmount: {} zatoshis\nFee: {} zatoshis\nChange: {} zatoshis\nMemo: {:?}\nApprovals: {} of {} needed\n{replaces}Type the amount in zatoshis exactly as shown to approve, 'refuse' to decline, or nothing to decide later:",
-        facts["proposer"].as_u64()?, facts["vault_name"].as_str()?, facts["recipient"].as_str()?,
+        "\nLokiSigner — {who}.\nVault: {}\nRecipient: {}\nAmount: {} zatoshis\nFee: {} zatoshis\nChange: {} zatoshis\nMemo: {:?}\nApprovals: {} of {} needed\n{replaces}Type the amount in zatoshis exactly as shown to approve, 'refuse' to decline, or nothing to decide later:",
+        facts["vault_name"].as_str()?, facts["recipient"].as_str()?,
         zat("amount_zat")?, zat("fee_zat")?, zat("change_zat")?, facts["memo"].as_str()?,
         facts["approvals"].as_u64()?, facts["threshold"].as_u64()?,
     ))
@@ -152,9 +156,13 @@ fn terminal_approval(summary: &str, _: &ApprovalAttempt) -> ApprovalAnswer {
 fn approval_prompt(facts: &serde_json::Value) -> Option<String> {
     let zat = |name: &str| facts[name].as_u64();
     let vault = facts["vault_name"].as_str().or(facts["vault"].as_str())?;
+    let recipient = match facts["orchard_receiver"].as_str() {
+        Some(orchard) => format!("{} (pays its Orchard receiver {orchard}, checked)", facts["recipient"].as_str()?),
+        None => facts["recipient"].as_str()?.to_owned(),
+    };
     Some(format!(
         "\nLokiSigner — approve this payment?\nVault: {vault}\nRecipient: {}\nAmount: {} zatoshis\nFee: {} zatoshis ({})\nChange: {} zatoshis\nMemo: {:?}\nNetwork: {}\nType the amount in zatoshis exactly as shown to approve, or 'refuse':",
-        facts["recipient"].as_str()?, zat("amount_zat")?, zat("fee_zat")?,
+        recipient, zat("amount_zat")?, zat("fee_zat")?,
         if facts["fee_verified"] == true { "verified" } else { "NOT verified" },
         zat("change_zat")?, facts["memo"].as_str()?, facts["network"].as_str()?,
     ))
@@ -218,18 +226,26 @@ pub(crate) fn vault_label(name: &str) -> &str {
     if unsupported || !has_letter { HIDDEN_VAULT_NAME } else { name }
 }
 
+/// `recipient` is the address of the payment intent the member approved; see [`approval_summary`].
 pub fn approval_policy(
     approval: Option<LocalApproval>,
     network: crate::signer::Network,
     slot: u16,
     attempt: Option<std::sync::Arc<ApprovalAttempt>>,
+    recipient: Option<String>,
 ) -> crate::signer::local::ApprovalPolicy {
     use std::sync::atomic::Ordering;
     let attempt = attempt.unwrap_or_default();
     Box::new(move |request| {
         let approved = approval.as_ref().is_some_and(|approve| {
             if attempt.ended().is_some() { return false; }
-            let summary = approval_summary(request, network, slot, attempt.vault_name.as_deref());
+            let summary = match approval_summary(request, network, slot, attempt.vault_name.as_deref(), recipient.as_deref()) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    eprintln!("payment {}: member {slot} refused to sign: {error}", hex::encode(request.candidate.attempt_id));
+                    return false;
+                }
+            };
             attempt.waiting.store(true, Ordering::Release);
             let answer = approve(&summary, &attempt);
             attempt.waiting.store(false, Ordering::Release);
@@ -281,15 +297,21 @@ pub fn file_approval(file: std::path::PathBuf, timeout: std::time::Duration) -> 
     })
 }
 
-pub fn approval_summary(request: &crate::signer::local::ApprovalRequest<'_>, network: crate::signer::Network, slot: u16, vault_name: Option<&str>) -> String {
+/// With the approved intent's `recipient`, shows that address once the transaction's own output
+/// is checked to pay its Orchard receiver (also shown, as `orchard_receiver`); a mismatch is an error.
+pub fn approval_summary(
+    request: &crate::signer::local::ApprovalRequest<'_>, network: crate::signer::Network, slot: u16,
+    vault_name: Option<&str>, recipient: Option<&str>,
+) -> Result<String, String> {
     use zcash_protocol::consensus::NetworkType;
     let (label, kind) = match network {
         crate::signer::Network::Regtest => ("regtest", NetworkType::Regtest),
         crate::signer::Network::Testnet => ("testnet", NetworkType::Test),
     };
     let view = request.view;
+    let receiver = crate::vault::unified_receiver(view.to, kind);
     let mut summary = serde_json::json!({
-        "recipient": crate::vault::unified_receiver(view.to, kind),
+        "recipient": receiver,
         "amount_zat": view.amount_zat,
         "fee_zat": view.fee_zat,
         "fee_verified": view.fee_verified,
@@ -307,7 +329,14 @@ pub fn approval_summary(request: &crate::signer::local::ApprovalRequest<'_>, net
         summary["vault_name"] = vault_label(name).into();
         summary["expiry_height"] = view.expiry_height.into();
     }
-    summary.to_string()
+    if let Some(intent) = recipient {
+        if crate::vault::orchard_receiver_from_ua(intent, kind)?.to_raw_address_bytes() != view.to {
+            return Err(format!("the transaction pays {receiver}, not the Orchard receiver of the approved recipient {intent}"));
+        }
+        summary["recipient"] = intent.into();
+        summary["orchard_receiver"] = receiver.into();
+    }
+    Ok(summary.to_string())
 }
 
 pub fn config_from_args(args: &[String]) -> Result<Config, String> {
@@ -524,7 +553,7 @@ mod tests {
         };
         let candidate = CandidateRef { vault_id: [1; 32], payment_id: [2; 32], attempt_id: [3; 32] };
         let request = ApprovalRequest { candidate: &candidate, sighash: [9; 32], view: &view };
-        assert!(!(super::approval_policy(None, Network::Testnet, 2, None))(&request));
+        assert!(!(super::approval_policy(None, Network::Testnet, 2, None, None))(&request));
 
         let asked = Arc::new(Mutex::new(Vec::new()));
         let decision = Arc::new(Mutex::new(false));
@@ -534,7 +563,7 @@ mod tests {
             if *answer.lock().unwrap() { ApprovalAnswer::Approve } else { ApprovalAnswer::Refuse }
         });
         let policy = || super::approval_policy(Some(approve.clone()), Network::Testnet, 2,
-            Some(Arc::new(ApprovalAttempt::named("Household".into()))));
+            Some(Arc::new(ApprovalAttempt::named("Household".into()))), None);
         assert!(!policy()(&request), "the member's refusal refuses");
         *decision.lock().unwrap() = true;
         assert!(policy()(&request), "the member's approval approves");
@@ -558,11 +587,52 @@ mod tests {
         assert_eq!(shown["sighash"], hex::encode([9; 32]));
 
         let hidden: serde_json::Value = serde_json::from_str(&super::approval_summary(
-            &request, Network::Testnet, 2, Some("Household\nExpiry height: 999"))).unwrap();
+            &request, Network::Testnet, 2, Some("Household\nExpiry height: 999"), None).unwrap()).unwrap();
         assert_eq!(hidden["vault_name"], super::HIDDEN_VAULT_NAME);
         let headless: serde_json::Value = serde_json::from_str(&super::approval_summary(
-            &request, Network::Testnet, 2, None)).unwrap();
+            &request, Network::Testnet, 2, None, None).unwrap()).unwrap();
         assert!(headless.get("vault_name").is_none() && headless.get("expiry_height").is_none());
+    }
+
+    #[test]
+    fn signing_shows_the_approved_address_only_when_the_transaction_pays_its_orchard_receiver() {
+        use zcash_address::unified::{Address, Encoding, Receiver};
+        use zcash_protocol::consensus::NetworkType;
+        let address = |seed: u8| {
+            let sk = orchard::keys::SpendingKey::from_bytes([seed; 32]).unwrap();
+            orchard::keys::FullViewingKey::from(&sk).address_at(0u64, orchard::keys::Scope::External).to_raw_address_bytes()
+        };
+        let entered = |orchard| Address::try_from_items(vec![Receiver::Orchard(orchard), Receiver::P2pkh([4; 20])])
+            .unwrap().encode(&NetworkType::Test);
+        let view = PaymentView {
+            to: address(7), amount_zat: 40_000_000, fee_zat: 15_000, change_zat: 5, memo: vec![],
+            expiry_height: 1_152, network_branch_id: 0x77190ad8, fee_verified: true,
+        };
+        let candidate = CandidateRef { vault_id: [1; 32], payment_id: [2; 32], attempt_id: [3; 32] };
+        let request = ApprovalRequest { candidate: &candidate, sighash: [9; 32], view: &view };
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let approve: super::LocalApproval = Arc::new(move |summary, _| {
+            log.lock().unwrap().push(summary.to_owned());
+            ApprovalAnswer::Approve
+        });
+        let policy = |recipient: String| super::approval_policy(Some(approve.clone()), Network::Testnet, 2, None, Some(recipient));
+
+        let intent = entered(address(7));
+        let orchard_only = crate::vault::unified_receiver(view.to, NetworkType::Test);
+        assert_ne!(intent, orchard_only);
+        assert!(policy(intent.clone())(&request), "the transaction pays the approved address");
+        let shown: serde_json::Value = serde_json::from_str(&asked.lock().unwrap()[0]).unwrap();
+        assert_eq!(shown["recipient"], intent);
+        assert_eq!(shown["orchard_receiver"], orchard_only);
+        let prompt = super::approval_prompt(&shown).unwrap();
+        let line = format!("Recipient: {intent} (pays its Orchard receiver {orchard_only}, checked)");
+        assert!(prompt.lines().any(|shown| shown == line), "{prompt}");
+
+        assert!(!policy(entered(address(8)))(&request), "another Orchard receiver refuses");
+        assert_eq!(asked.lock().unwrap().len(), 1, "a mismatch is never shown for approval");
+        let error = super::approval_summary(&request, Network::Testnet, 2, None, Some(&entered(address(8)))).unwrap_err();
+        assert!(error.contains("not the Orchard receiver of the approved recipient"), "{error}");
     }
 
     #[test]
@@ -626,6 +696,11 @@ mod tests {
         let mut replacing = facts.clone();
         replacing["replaces"] = "ab".repeat(32).into();
         assert!(super::proposal_prompt(&replacing).unwrap().contains(&format!("\nReplaces request: {}\n", "ab".repeat(32))));
+        let mut yours = facts.clone();
+        yours["yours"] = true.into();
+        let own = super::proposal_prompt(&yours).unwrap();
+        assert!(own.lines().any(|line| line == "LokiSigner — you proposed this payment as member 1."), "{own}");
+        assert!(own.contains("Amount: 40000000 zatoshis\n") && matches!(super::approval_answer("40000000", &yours), Some(ApprovalAnswer::Approve)));
         assert!(super::proposal_prompt(&serde_json::json!({ "amount_zat": 1 })).is_none(), "an incomplete request asks nothing");
         assert!(matches!(super::terminal_proposal("not json"), ApprovalAnswer::Timeout), "an unreadable request stays pending");
     }
