@@ -164,7 +164,7 @@ struct Invite {
     frostd_url: Option<String>,
 }
 
-#[cfg(any(test, all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication")))]
+#[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
 pub(super) fn embedded_invite_target(config: &super::Config, body: &Value) -> Result<(), &'static str> {
     const INVALID: &str = "invalid invite";
     let raw: Value = body["invite"].as_str().filter(|s| s.len() <= 4096)

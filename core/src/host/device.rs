@@ -297,9 +297,9 @@ pub(super) async fn login(State(st): State<Shared>, Json(body): Json<Value>) -> 
 }
 
 pub(super) async fn revoke(State(st): State<Shared>, req: Request) -> Reply {
-    #[cfg(any(test, all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication")))]
+    #[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
     let local = st.config.native && req.extensions().get::<super::native_member::InProcess>().is_some();
-    #[cfg(not(any(test, all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))))]
+    #[cfg(not(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))))]
     let local = false;
     if !local {
         return err(StatusCode::FORBIDDEN, "Revoke login devices locally in LokiSigner.");

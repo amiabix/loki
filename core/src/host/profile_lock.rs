@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub(crate) const PROFILE_IN_USE: &str = "profile-in-use";
-const O_NOFOLLOW: i32 = 0x0100;
 
 static HELD: Mutex<Option<(PathBuf, File)>> = Mutex::new(None);
 
@@ -26,7 +25,7 @@ pub(crate) fn lock(data: &Path) -> Result<PathBuf, String> {
     options.read(true).write(true).create(true).truncate(false);
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(O_NOFOLLOW);
+        options.mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
     let file = options.open(parent.join(lock)).map_err(failed)?;
     match file.try_lock() {

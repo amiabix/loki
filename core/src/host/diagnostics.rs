@@ -1,4 +1,4 @@
-#![cfg_attr(not(any(test, all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))), allow(dead_code))]
+#![cfg_attr(not(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))), allow(dead_code))]
 
 pub(super) use super::registration::Refusal;
 
@@ -98,8 +98,8 @@ impl Event {
                 DraftRefusal::InsufficientFunds => "Payment draft refused: not enough spendable funds.",
                 DraftRefusal::Other => "Payment draft refused.",
             }, Kind::Info),
-            Event::PaymentApproved => ("Payment approved on this Mac.", Kind::Info),
-            Event::PaymentRefused => ("Payment approval was refused or not completed on this Mac.", Kind::Error),
+            Event::PaymentApproved => ("Payment approved on this device.", Kind::Info),
+            Event::PaymentRefused => ("Payment approval was refused or not completed on this device.", Kind::Error),
             Event::PaymentFailed(reason) => (match reason {
                 PaymentFailure::ApprovalTimeout => "LokiSigner couldn’t complete the payment: approval timed out.",
                 PaymentFailure::Refused => "LokiSigner couldn’t complete the payment: the approval was refused.",

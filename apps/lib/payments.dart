@@ -1601,11 +1601,13 @@ class PaymentReview extends StatefulWidget {
     required this.attempt,
     required this.request,
     required this.close,
+    this.linux = false,
   });
   final Json vault;
   final String attempt;
   final Request request;
   final VoidCallback close;
+  final bool linux;
 
   @override
   State<PaymentReview> createState() => _PaymentReviewState();
@@ -1787,9 +1789,11 @@ class _PaymentReviewState extends State<PaymentReview> {
         if (review != null)
           _PaymentDetails('Proposed payment', review, widget.vault),
         if (showingPreview)
-          const _ReviewNotice(
+          _ReviewNotice(
             'Not yet signed',
-            'Continuing opens the approval screen on this Mac. Touch ID unlocks the key. It does not approve this payment.',
+            widget.linux
+                ? 'Continuing opens signer review in this window. No payment is signed until you approve it there.'
+                : 'Continuing opens the approval screen on this Mac. Touch ID unlocks the key. It does not approve this payment.',
           ),
         if (status != null && !showingPreview) ...[
           Align(alignment: Alignment.centerLeft, child: _phasePill(status)),

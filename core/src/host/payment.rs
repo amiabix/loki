@@ -1948,9 +1948,9 @@ fn payment_worker(
         poll.1.clone()
     };
     let check_running = || {
-        #[cfg(any(test, all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication")))]
+        #[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
         let result = if st.config.native { super::native_member::check_signing(st, poll_control) } else { poll_control() };
-        #[cfg(not(any(test, all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))))]
+        #[cfg(not(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))))]
         let result = poll_control();
         if let Some(approval) = &approval {
             if result.is_err() { approval.end(ApprovalEnd::Failed); }
@@ -2116,7 +2116,7 @@ fn sign_with_opened(
         let (data, pass) = (data.to_owned(), Zeroizing::new(pass.to_owned()));
         move || {
             let refresh = || refresh_approval(&st, &data, &pass, &p, &v, &tx, &attempt);
-            #[cfg(any(test, all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication")))]
+            #[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
             if st.config.native { return super::native_member::check_signing(&st, refresh); }
             refresh()
         }

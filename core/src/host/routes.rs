@@ -172,7 +172,7 @@ async fn auth(State(st): State<Shared>, req: Request, next: Next) -> Result<Resp
     if st.is_stopping() {
         return Err(err(StatusCode::UNAUTHORIZED, "profile is locked").into_response());
     }
-    #[cfg(any(test, all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication")))]
+    #[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
     if st.config.native && req.extensions().get::<super::native_member::InProcess>().is_some() {
         return Ok(next.run(req).await);
     }

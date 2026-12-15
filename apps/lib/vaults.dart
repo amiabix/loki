@@ -201,7 +201,7 @@ class VaultLibrary extends StatelessWidget {
               child: LokiHead(
                 'Workspace',
                 'All vaults',
-                'Your active vaults and setups in progress on this Mac.',
+                'Your active vaults and setups in progress on this device.',
               ),
             ),
             ActionChipButton('Join vault', Icons.link, busy ? null : join),
@@ -445,13 +445,13 @@ class _VaultFormState extends State<VaultForm> {
                     ),
                     SelectableText(creator, style: lokiMono(11)),
                     Text(
-                      'This older invite connects to the creator directly. Its address must be on this Mac’s allowed list.',
+                      'This older invite connects to the creator directly. Its address must be on this signer’s allowed list.',
                       style: lokiSans(11, color: context.colors.muted),
                     ),
                   ] else ...[
                     const ValueRow('Connection', 'Through your signing server'),
                     Text(
-                      'Loki joins through the signing server set up on this Mac and checks the creator’s identity from the invite. It never contacts an address named in the invite.',
+                      'Loki joins through the signing server set up on this device and checks the creator’s identity from the invite. It never contacts an address named in the invite.',
                       style: lokiSans(11, color: context.colors.muted),
                     ),
                   ],

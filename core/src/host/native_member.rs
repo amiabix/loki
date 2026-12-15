@@ -102,14 +102,14 @@ pub(crate) fn request_stop() -> bool {
     }))
 }
 
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(super) fn running_state(data: &Path) -> Option<Shared> {
     RUNNING.lock().ok()?.as_ref()
         .filter(|member| member.state.config.data == data && !member.state.is_stopping())
         .map(|member| member.state.clone())
 }
 
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(super) fn while_running<T>(state: &Shared, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let running = RUNNING.lock().map_err(|_| "LokiSigner could not check that it is running")?;
     if !running.as_ref().is_some_and(|member| Arc::ptr_eq(&member.state, state)) || state.is_stopping() {
@@ -128,7 +128,7 @@ pub(super) fn clear_addresses_on_lock(state: &Shared) {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) fn can_view_addresses() -> bool {
     RUNNING.lock().is_ok_and(|running| running.as_ref().is_some_and(|member| {
         !member.state.is_stopping()
@@ -649,9 +649,9 @@ mod tests {
         stop_rx.recv_timeout(timeout).unwrap().unwrap();
         worker.join().unwrap();
         assert!(state.session.blocking_read().is_none(), "stop clears the retained session");
-        let refused = "Payment approval was refused or not completed on this Mac.";
+        let refused = "Payment approval was refused or not completed on this device.";
         assert_eq!(status(&data, false)["last_error"], refused);
-        #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+        #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
         {
             let args = std::ffi::CString::new(json!({"args": ["--data", data, "--port", "0"]}).to_string()).unwrap();
             let ptr = unsafe { crate::enclave_ffi::loki_member_app_status(args.as_ptr()) };
@@ -784,7 +784,7 @@ mod tests {
         store.write(&se, FileKind::Share, 0, &raw).unwrap();
         let correct = json!({ "vault": id_hex, "name": "Shared reserve", "slot": SLOT, "network": "testnet", "address": expected });
         assert_eq!(vault_addresses().unwrap(), vec![correct.clone()]);
-        #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+        #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
         {
             let reply = crate::enclave_ffi::loki_member_app_vault_addresses();
             assert!(!reply.is_null());

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/services.dart';
@@ -10,7 +11,7 @@ import 'vaults.dart';
 import 'vortex.dart';
 import 'wallet_api.dart';
 
-void main() => runApp(const LokiApp(api: MacWalletApi()));
+void main() => runApp(LokiApp(api: NativeWalletApi(linux: Platform.isLinux)));
 
 /// TEMPORARY verbose diagnostics: stdout goes to the profile's verbose log (VerboseLog.swift
 /// part of WalletChannel.swift). Remove before release.
@@ -82,7 +83,10 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
   WalletApi get api => widget.api;
   DateTime touchIdAgainAfter = DateTime.fromMillisecondsSinceEpoch(0);
   bool appActive = true;
-  MacWalletApi? get macApi => api is MacWalletApi ? api as MacWalletApi : null;
+  NativeWalletApi? get macApi =>
+      api is NativeWalletApi ? api as NativeWalletApi : null;
+  bool get linux => macApi?.linux == true;
+  String get device => linux ? 'this device' : 'this Mac';
   Timer? timer;
   bool polling = false,
       busy = false,
@@ -146,7 +150,15 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     unawaited(poll());
   }
 
-  Future<void> watchNativePrompt(MacWalletApi mac) async {
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (macApi case final api? when api.linux) {
+      unawaited(api.nativePromptAppearance(context.colors.dark));
+    }
+  }
+
+  Future<void> watchNativePrompt(NativeWalletApi mac) async {
     var receivedEvent = false;
     mac.onNativePromptChanged(
       (active) {
@@ -630,13 +642,14 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
         profile['reduce_motion'] == true ||
         page == _Page.send ||
         (page == _Page.history && selection != null);
+    final showVortex = nativePrompt == true
+        ? !linux
+        : !open || !{_Page.vaults, _Page.setup}.contains(page);
     return Scaffold(
       body: Stack(
         fit: StackFit.expand,
         children: [
-          if (nativePrompt == true ||
-              !open ||
-              !{_Page.vaults, _Page.setup}.contains(page))
+          if (showVortex)
             Vortex(
               dark: c.dark,
               still: still || fresh,
@@ -975,9 +988,14 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                               ),
                               const SizedBox(height: 30),
                               if (setup) ...[
-                                caption('On this Mac'),
+                                caption('On $device'),
                                 if (fresh)
-                                  nav('Setup', Icons.laptop_mac, true, null)
+                                  nav(
+                                    'Setup',
+                                    linux ? Icons.computer : Icons.laptop_mac,
+                                    true,
+                                    null,
+                                  )
                                 else
                                   nav(
                                     'Local profile',
@@ -1023,7 +1041,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                                     () => openVault(v),
                                   ),
                                 const SizedBox(height: 22),
-                                caption('On this Mac'),
+                                caption('On $device'),
                                 nav(
                                   'Vault addresses',
                                   Icons.qr_code,
@@ -1049,7 +1067,9 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                             radius: 16,
                             backgroundColor: c.secondary,
                             child: Icon(
-                              setup ? Icons.laptop_mac : Icons.person_outline,
+                              setup
+                                  ? (linux ? Icons.computer : Icons.laptop_mac)
+                                  : Icons.person_outline,
                               color: c.ink,
                               size: 17,
                             ),
@@ -1065,13 +1085,15 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                                   overflow: TextOverflow.ellipsis,
                                 ),
                                 Text(
-                                  'This Mac',
+                                  linux ? 'This device' : 'This Mac',
                                   style: lokiSans(10, color: c.muted),
                                 ),
                               ],
                             ),
                           ),
-                          if (!setup || nativePrompt == true || locking)
+                          if (!setup ||
+                              (!linux && nativePrompt == true) ||
+                              locking)
                             lockControl()
                           else
                             Icon(Icons.lock_outline, color: c.muted, size: 17),
@@ -1098,7 +1120,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
         children: [
           LokiHead(
             'Setup',
-            enteringLink ? 'Enter your coordinator' : 'Set up Loki on this Mac',
+            enteringLink ? 'Enter your coordinator' : 'Set up Loki on $device',
             enteringLink
                 ? 'The server your group uses to find each other. A connection link from the wallet works too.'
                 : null,
@@ -1214,8 +1236,8 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     crossAxisAlignment: CrossAxisAlignment.stretch,
     spacing: 10,
     children: [
-      const Notice(
-        'This Mac didn’t finish joining the coordinator. Enter the coordinator address again, then your passphrase. Loki first tries to finish with this profile. It asks for the same spot again only if the hold on it has expired.',
+      Notice(
+        '${linux ? 'This device' : 'This Mac'} didn’t finish joining the coordinator. Enter the coordinator address again, then your passphrase. Loki first tries to finish with this profile. It asks for the same spot again only if the hold on it has expired.',
       ),
       if (enteringLink) coordinatorAddressField(),
       Wrap(
@@ -1329,6 +1351,7 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
       return PaymentReview(
         vault: vault,
         attempt: attempt,
+        linux: linux,
         request: (path, [body]) => requestReview(epoch, path, body),
         close: () => go(page, attempt: selection),
       );
@@ -1645,10 +1668,10 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
   Widget receive() => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      const LokiHead(
-        'On this Mac',
+      LokiHead(
+        'On $device',
         'Vault addresses',
-        'Receive addresses are verified by this Mac before copying.',
+        'Receive addresses are verified by $device before copying.',
       ),
       if (connectCode case final code?) ...[
         const SizedBox(height: 20),
@@ -1659,8 +1682,8 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
             children: [
               const LokiLabel('Browser connect code'),
               const SizedBox(height: 8),
-              const Text(
-                'Paste this code in the wallet tab to connect it to this Mac. It holds no secrets.',
+              Text(
+                'Paste this code in the wallet tab to connect it to $device. It holds no secrets.',
               ),
               const SizedBox(height: 12),
               CopyButton('Copy connect code', code, 'Connect code copied'),
@@ -1716,8 +1739,8 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const LokiHead(
-          'On this Mac',
+        LokiHead(
+          'On $device',
           'Recovery',
           'Keep each vault’s encrypted backup separate from your recovery words.',
         ),
@@ -1735,8 +1758,8 @@ class _WalletState extends State<_Wallet> with WidgetsBindingObserver {
                     : 'Choose an active vault to export a backup.',
               ),
               const SizedBox(height: 10),
-              const Text(
-                'The 24 words alone cannot recover a vault. Save the encrypted backup away from this Mac.',
+              Text(
+                'The 24 words alone cannot recover a vault. Save the encrypted backup away from $device.',
               ),
               const SizedBox(height: 12),
               Wrap(

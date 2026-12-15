@@ -121,7 +121,7 @@ pub(super) fn connect_code(coordinator: &str, member: &PublicMember) -> Option<S
 
 const COORDINATOR_UNREACHABLE: &str = "LokiSigner couldn’t reach the coordinator. Check your connection, then try again.";
 
-#[cfg(any(test, all(target_os = "macos", feature = "apple-enclave")))]
+#[cfg(any(test, all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))]
 pub(super) async fn fetch_roster(client: &reqwest::Client, origin: &str, signing: &str) -> Result<Vec<PublicMember>, &'static str> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -599,7 +599,7 @@ async fn start_with(st: &Shared, pass: Option<Zeroizing<String>>, notice: Option
 const PAIRING_PENDING: &str = "pairing-registration-pending";
 const RENEW_NOTICE: &str = "Your coordinator held a spot for this Mac, but the hold ran out before setup finished. Loki can ask for the same spot again. Touch ID will then ask once more, because the new hold needs its own approval.";
 
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) fn pairing_pending(data: &std::path::Path) -> bool {
     data.join(PAIRING_PENDING).exists()
 }
@@ -626,7 +626,7 @@ async fn register_member(st: &Shared, pass: Zeroizing<String>, pairing_claim: Op
         let config = &owned.config;
         let launch = config.registration.as_ref().unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-        #[cfg(any(test, all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication")))]
+        #[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
         if config.native && config.data.join(RESTORE_PENDING).is_file() {
             let pinned = RegistrationConfig::resume(&config.data, config.development_http)?;
             if pinned.coordinator != launch.coordinator || !config.data.join("identity.sealed").is_file() {
@@ -736,10 +736,10 @@ async fn keep_registering(st: Shared, pass: Zeroizing<String>, restored: bool, n
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 const ADDRESS_INVALID: &str = "Enter the coordinator address, for example loki.megabyte.sh.";
 
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(super) fn coordinator_address(typed: &str, development_http: bool) -> Result<String, String> {
     let typed = typed.trim();
     if typed.is_empty() || typed.len() > 253 + 16 || typed.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -819,13 +819,13 @@ async fn slot_conflict(st: &Shared, pass: &Zeroizing<String>, origin: &str, slot
     if !mine && taken.iter().any(|m| m.slot == slot) { PairingRefusal::SlotRegistered } else { PairingRefusal::SlotHeld }
 }
 
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) enum AddressPairing {
     Link(String),
     Resume,
 }
 
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) fn request_pairing(args: &[String], typed: &str) -> Result<AddressPairing, String> {
     use super::{diagnostics::Event, native_member::emit};
     let config = super::native_config_from_args(args)?;

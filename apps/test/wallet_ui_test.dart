@@ -434,7 +434,7 @@ void main() {
         },
         'payment-approve': () => approve.future,
       });
-      await start(tester, const MacWalletApi());
+      await start(tester, const NativeWalletApi());
       await _nativePromptChanged(true);
       snapshot.complete(false);
       await tester.pump();
@@ -496,7 +496,7 @@ void main() {
           return lock.future;
         },
       });
-      await start(tester, const MacWalletApi());
+      await start(tester, const NativeWalletApi());
       expect(find.text(notice), findsOneWidget);
       expect(find.text('Welcome back'), findsOneWidget);
       expectInline(tester);
@@ -557,7 +557,7 @@ void main() {
   );
 
   testWidgets('Back, Esc and Cmd-[ return to the previous page', (tester) async {
-    const home = 'Your active vaults and setups in progress on this Mac.';
+    const home = 'Your active vaults and setups in progress on this device.';
     const addresses = 'Receive addresses are verified by this Mac before copying.';
     await start(tester, FixtureWallet());
     expect(find.text(home), findsOneWidget);

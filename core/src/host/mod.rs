@@ -5,9 +5,9 @@ macro_rules! native_event {
             #[allow(unused_imports)]
             use crate::host::diagnostics::{DraftRefusal, Event, PaymentFailure};
             let event: Event = $event;
-            #[cfg(any(test, all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication")))]
+            #[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
             crate::host::native_member::emit_for(state, event);
-            #[cfg(not(any(test, all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))))]
+            #[cfg(not(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))))]
             let _ = event;
         }
     }};
@@ -20,12 +20,12 @@ mod custody;
 mod device;
 mod payment;
 mod native_config;
-#[cfg(any(test, all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication")))]
+#[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
 mod native_member;
-#[cfg(any(test, all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication")))]
+#[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
 mod native_recovery;
 mod nonce_witness;
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 mod profile_lock;
 mod recovery;
 mod registration;
@@ -35,26 +35,28 @@ mod routes;
 mod state;
 
 pub use state::Config;
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) use connect::{ConnectAttempt, LocalConnect};
 pub use registration::RegistrationConfig;
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) use registration::{pairing_pending, request_pairing, AddressPairing};
 pub use native_config::{Deployment, FetchedConfig, NativeConfig};
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) use native_config::SAVED_UNSYNCED as NATIVE_SAVED_UNSYNCED;
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) use native_member::{disconnect_wallet_tabs, run_native, request_stop as native_request_stop, set_aside as native_set_aside, vault_addresses as native_vault_addresses};
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) use native_member::can_view_addresses as native_can_view_addresses;
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) use profile_lock::locked_args as native_locked_args;
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) use native_member::restore_running as native_restore_running;
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) use native_member::{set_log_sink as native_set_log_sink, status as native_status, wallet_request as native_wallet_request};
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) use native_recovery::{clean_staging as native_clean_staging, profile_state as native_profile_state, restore_new as native_restore_new, REFUSED as NATIVE_RESTORE_REFUSED};
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(crate) use state::member_key_message as native_key_message;
 #[cfg(feature = "relay-communication")]
 pub use nonce_witness::WitnessConfig;
 pub use recovery::run_recovery_command;
@@ -90,7 +92,7 @@ impl ApprovalAttempt {
 
     fn ended(&self) -> Option<ApprovalEnd> { *self.state.lock().unwrap() }
 
-    #[cfg(all(target_os = "macos", feature = "apple-enclave"))]
+    #[cfg(any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))]
     pub(crate) fn cancellation_code(&self) -> u8 {
         self.ended().map_or(0, |reason| reason as u8)
     }
@@ -345,7 +347,7 @@ pub fn config_from_args(args: &[String]) -> Result<Config, String> {
 
 pub(crate) fn native_config_from_args(args: &[String]) -> Result<Config, String> {
     let mut config = parse_config(args, true)?;
-    config.secure_element = "apple".into();
+    config.secure_element = if cfg!(target_os = "linux") { "software" } else { "apple" }.into();
     Ok(config)
 }
 
@@ -494,7 +496,7 @@ fn run_local_with<G>(
             if state.config.native {
                 if let Some(notice) = notice {
                     notice(ready, "");
-                    #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+                    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
                     tokio::spawn(native_config::watch_witnesses(state.clone(), notice));
                 }
             } else if let Some(notice) = notice {

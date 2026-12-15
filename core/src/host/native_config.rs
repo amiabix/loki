@@ -88,7 +88,7 @@ pub struct FetchedConfig {
     pin_witnesses: Option<[WitnessConfig; 2]>,
     launch_witnesses: bool,
     staged: bool,
-    #[cfg_attr(not(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication")), allow(dead_code))]
+    #[cfg_attr(not(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))), allow(dead_code))]
     watch: bool,
 }
 
@@ -99,7 +99,7 @@ impl FetchedConfig {
 
     pub(super) fn staged(&self) -> bool { self.staged }
 
-    #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
     pub(crate) fn mark_staged(&mut self) { self.staged = true; }
 
     pub(super) fn save_unlocked(&self, data: &Path) -> Result<(), String> {
@@ -133,13 +133,13 @@ impl NativeConfig {
         Self::resolve(args, pairing_url, fetch)
     }
 
-    #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
     pub(crate) fn recovery_origin(args: &[String], origin: &str) -> Result<String, String> {
         let config = super::native_config_from_args(args)?;
         super::registration::plain_origin(origin, config.development_http)
     }
 
-    #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
     pub(crate) fn validate_wallet(config: &Config) -> Result<(), String> {
         if config.network != "testnet" || config.development_http || !config.bind.is_loopback() {
             return Err("the embedded signer requires testnet, HTTPS and a loopback listener".into());
@@ -150,21 +150,21 @@ impl NativeConfig {
         Ok(())
     }
 
-    #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
     pub(crate) fn preview_restore(args: &[String], origin: &str) -> Result<Self, String> {
         let origin = Self::recovery_origin(args, origin)?;
         let deployment = fetch(&origin)?;
         Self::resolve_restore(args, origin, deployment)
     }
 
-    #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
     fn resolve_restore(args: &[String], origin: String, deployment: Deployment) -> Result<Self, String> {
         let config = super::native_config_from_args(args)?;
         let paired = paired_coordinator(&config.data, config.development_http)?.is_some();
         Self::merge(args, Some((origin, 0)), Some(deployment.clone()), Some(deployment), config.development_http, None, paired, None)
     }
 
-    #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
     pub(crate) fn apply_restore(self, config: &mut Config, args: &[String], origin: &str) -> Result<Option<FetchedConfig>, String> {
         let origin = Self::recovery_origin(args, origin)?;
         let deployment = self.fetched.clone().ok_or("missing restored profile configuration")?;
@@ -201,7 +201,7 @@ impl NativeConfig {
             launch_witnesses: value(args, "--nonce-witnesses").is_some(), staged: false, watch }))
     }
 
-    #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
     pub(crate) fn verify_witness_confirmation(&self, confirmation: Option<&str>) -> Result<(), String> {
         let Some(change) = &self.witness_change else { return Ok(()) };
         if change.offered != self.witness_fingerprint
@@ -215,7 +215,7 @@ impl NativeConfig {
         Ok(())
     }
 
-    #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
     pub(crate) fn trust_witnesses(args: &[String], offered: &str) -> Result<(), String> {
         let config = super::native_config_from_args(args)?;
         let (data, development_http) = (&config.data, config.development_http);
@@ -247,7 +247,7 @@ impl NativeConfig {
         Ok(())
     }
 
-    #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
     pub(crate) fn keep_witnesses() {
         eprintln!("[verbose] nonce witnesses: member kept the current pair");
         super::native_member::emit(super::diagnostics::Event::WitnessChangeKept);
@@ -506,7 +506,7 @@ fn write_private_record(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(super) async fn watch_witnesses(st: super::state::Shared, notice: super::LocalNotice) {
     let Some(running) = st.fetched_config.as_ref().filter(|fetched| fetched.watch) else { return };
     let current = nonce_witness::fingerprint(&running.deployment.nonce_witnesses);
@@ -529,7 +529,7 @@ pub(super) async fn watch_witnesses(st: super::state::Shared, notice: super::Loc
     notice("witness-change", &serde_json::json!({ "saved": current, "offered": offered }).to_string());
 }
 
-#[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 fn short(fingerprint: &str) -> String {
     match (fingerprint.get(..8), fingerprint.get(fingerprint.len().saturating_sub(8)..)) {
         (Some(head), Some(tail)) if fingerprint.len() > 16 => format!("{head}…{tail}"),
