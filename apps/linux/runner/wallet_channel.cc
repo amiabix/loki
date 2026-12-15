@@ -53,6 +53,7 @@ struct Prompt {
   GtkWidget *first_field = nullptr, *previous_focus = nullptr;
   GMainLoop *loop = nullptr;
   int response = GTK_RESPONSE_NONE;
+  gint64 armed = 0; // Ignore clicks until then, like macOS PromptArming.
 
   void finish(int answer) {
     if (response == GTK_RESPONSE_NONE) {
@@ -260,8 +261,10 @@ GtkWidget *add_action(Prompt *p, const char *title, int response) {
   g_object_set_data(G_OBJECT(button), "response", GINT_TO_POINTER(response));
   g_signal_connect(button, "clicked",
                    G_CALLBACK(+[](GtkWidget *button, gpointer data) {
-                     if (gtk_window_is_active(window))
-                       static_cast<Prompt *>(data)->finish(GPOINTER_TO_INT(
+                     auto *p = static_cast<Prompt *>(data);
+                     if (gtk_window_is_active(window) &&
+                         g_get_monotonic_time() >= p->armed)
+                       p->finish(GPOINTER_TO_INT(
                            g_object_get_data(G_OBJECT(button), "response")));
                    }),
                    p);
@@ -386,6 +389,9 @@ int show(Prompt *d) {
   d->loop = g_main_loop_new(nullptr, FALSE);
   if (d->must_acknowledge)
     gtk_window_set_deletable(window, FALSE);
+  d->armed = g_get_monotonic_time() + G_USEC_PER_SEC;
+  if (!gtk_window_is_active(window))
+    gtk_window_set_urgency_hint(window, TRUE);
   gtk_widget_show_all(d->page);
   gtk_widget_grab_focus(d->first_field ? d->first_field : d->page);
   prompt_changed(true);
@@ -399,6 +405,7 @@ void dismiss(Prompt *d) {
   const bool restore_focus =
       focus && (focus == d->page || gtk_widget_is_ancestor(focus, d->page));
   gtk_widget_destroy(d->page);
+  gtk_window_set_urgency_hint(window, FALSE);
   if (d->must_acknowledge)
     gtk_window_set_deletable(window, TRUE);
   if (restore_focus && d->previous_focus && !closing)
@@ -1354,6 +1361,14 @@ void register_wallet_channel(FlBinaryMessenger *messenger, GtkWindow *parent,
                event->keyval == GDK_KEY_KP_Enter;
       }),
       nullptr);
+  // Re-arm a prompt's buttons whenever the window becomes active again.
+  g_signal_connect(parent, "notify::is-active",
+                   G_CALLBACK(+[](GObject *, GParamSpec *, gpointer) {
+                     if (active_prompt && gtk_window_is_active(window))
+                       active_prompt->armed =
+                           g_get_monotonic_time() + G_USEC_PER_SEC;
+                   }),
+                   nullptr);
   g_signal_connect(
       parent, "delete-event",
       G_CALLBACK(+[](GtkWidget *, GdkEvent *, gpointer) -> gboolean {
