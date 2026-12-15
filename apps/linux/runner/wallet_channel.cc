@@ -424,6 +424,78 @@ bool check(const char *title, const std::string &message, const char *action) {
   return result;
 }
 
+// Run on GTK's thread. Keeping, cancelling or closing keeps the current pair.
+bool trust_witnesses(const std::string &coordinator, const std::string &saved,
+                     const std::string &offered) {
+  auto *d = prompt("Your coordinator changed its witnesses",
+                   "Trust new witnesses", "Keep current witnesses");
+  if (!d)
+    return false;
+  label(d, "Loki keeps signing with the current witnesses unless you trust "
+           "the new ones.");
+  label(d, "Coordinator: " + coordinator + "\nIt now lists different witnesses.");
+  label(d, "Current: " + (saved.empty() ? "None saved on this device" : saved) +
+               "\nNew: " + offered,
+        true);
+  label(d, "Only trust the new witnesses if the person who runs your "
+           "coordinator told you they changed. If you weren’t expecting this, "
+           "your coordinator may be compromised: keep the current witnesses "
+           "and contact the person who runs it.");
+  const bool trusted = show(d) == GTK_RESPONSE_ACCEPT;
+  dismiss(d);
+  if (!trusted)
+    loki_member_app_keep_witnesses();
+  return trusted;
+}
+
+// A running signer saw new witnesses. Ask once nothing else is on screen.
+std::string witness_saved, witness_offered;
+guint witness_retry;
+void show_witness_change() {
+  if (witness_offered.empty() || !ready || closing || locking)
+    return;
+  if (active_prompt || file_picker) {
+    if (!witness_retry)
+      witness_retry = g_timeout_add_seconds(1, [](gpointer) -> gboolean {
+        witness_retry = 0;
+        show_witness_change();
+        return G_SOURCE_REMOVE;
+      }, nullptr);
+    return;
+  }
+  const auto offered = std::exchange(witness_offered, "");
+  const auto saved = std::exchange(witness_saved, "");
+  const auto epoch = generation;
+  auto profile = reply(loki_member_app_profile(base_launch.c_str(), 0));
+  auto coordinator = text(profile.get(), "coordinator");
+  if (!trust_witnesses(coordinator.empty() ? "the coordinator" : coordinator,
+                       saved, offered))
+    return;
+  if (!ready || generation != epoch) {
+    notice = "Loki was locked, so it kept the current witnesses.";
+    return;
+  }
+  auto launch = decode(base_launch.c_str());
+  set(launch.get(), "offered_fingerprint", offered);
+  work([args = encode(launch.get())] {
+    auto result = reply(loki_member_app_trust_witnesses(args.c_str()));
+    const bool trusted = flag(result.get(), "trusted");
+    const bool unsynced = flag(result.get(), "unsynced");
+    const auto error = text(result.get(), "error");
+    post([=] {
+      notice =
+          trusted && unsynced
+              ? "Loki replaced the saved witnesses, but couldn’t confirm the "
+                "save finished. The next unlock will most likely use the new "
+                "ones. If Loki asks about them again, review them again."
+          : trusted ? "Loki saved the new witnesses. Signing uses them after "
+                      "you lock and unlock Loki again."
+                    : "Loki kept the current witnesses: " +
+                          (error.empty() ? "Loki couldn’t save them." : error);
+    });
+  });
+}
+
 std::string choose_file(bool save, const std::string &name = {}) {
   if (active_prompt || file_picker || closing || locking)
     return {};
@@ -492,6 +564,16 @@ int notify(const char *kind, const char *message) {
     });
   } else if (type == "locked") {
     post([] { ready = false; });
+  } else if (type == "witness-change") {
+    post([copy = std::string(message)] {
+      auto change = decode(copy.c_str());
+      const auto offered = text(change.get(), "offered");
+      if (offered.empty())
+        return;
+      witness_saved = text(change.get(), "saved");
+      witness_offered = offered;
+      show_witness_change();
+    });
   } else if (type == "registration-warning" ||
              type == "payment-fee-unverified") {
     post([type, copy = std::string(message)] {
@@ -738,27 +820,15 @@ void start(const std::string &input, bool restore) {
       if (!witnesses || fl_value_get_type(witnesses) != FL_VALUE_TYPE_LIST ||
           fl_value_get_length(witnesses) != 2)
         return "A pair of HTTPS nonce witnesses is required.";
-      if (flag(config, "confirm_witness_fingerprint")) {
-        const auto fingerprint = on_ui([] {
-          auto *d = prompt("Verify the nonce witnesses", "Verify witnesses");
-          if (!d)
-            return std::string();
-          label(d, "Enter the pair fingerprint from the witness operators "
-                   "through a trusted channel, not from the wallet.");
-          auto *input = field(d, "Witness pair fingerprint", 128);
-          std::string code =
-              show(d) == GTK_RESPONSE_ACCEPT ? gtk_entry_get_text(input) : "";
-          dismiss(d);
-          return code;
-        });
-        if (fingerprint.empty())
+      auto *change = get(config, "witness_change");
+      if (change && fl_value_get_type(change) == FL_VALUE_TYPE_MAP) {
+        const auto offered = text(change, "offered");
+        if (offered.empty() || !on_ui([&] {
+              return trust_witnesses(text(config, "coordinator"),
+                                     text(change, "saved"), offered);
+            }))
           return kCancelled;
-        if (g_ascii_strcasecmp(fingerprint.c_str(),
-                               text(config, "witness_fingerprint").c_str()) !=
-            0)
-          return "The nonce witness fingerprint did not match. Confirm it with "
-                 "the operators.";
-        set(launch.get(), "witness_confirmation", fingerprint);
+        set(launch.get(), "witness_confirmation", offered);
       }
       const auto endpoints =
           "Coordinator: " + text(config, "coordinator") +
@@ -1034,6 +1104,7 @@ void handle(FlMethodChannel *, FlMethodCall *raw, gpointer) {
     ready = false;
     ++generation;
     notice.clear();
+    witness_offered.clear();
     loki_member_app_stop();
     cancel_prompt();
     if (file_picker)
