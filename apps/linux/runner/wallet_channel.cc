@@ -22,7 +22,10 @@ using Roster = int (*)(const char *);
 using Connect = int (*)(const char *, const char *, const void *, Cancelled);
 char *loki_member_app_profile(const char *, unsigned);
 char *loki_member_app_pairing_target(const char *);
+char *loki_member_app_request_pairing(const char *);
 char *loki_member_app_configuration(const char *);
+char *loki_member_app_trust_witnesses(const char *);
+void loki_member_app_keep_witnesses();
 int loki_member_app_pair(const char *, char *, Notice, Approval, Roster,
                          Connect);
 char *loki_member_app_restore_profile(const char *, char *, size_t, char *,
@@ -462,6 +465,19 @@ int notify(const char *kind, const char *message) {
       dismiss(d);
       return saved ? 1 : 0;
     });
+  // The passphrase already unlocked this profile, so unlike Touch ID nothing
+  // asks again; Rust's message names Touch ID, so use our own words.
+  if (type == "pairing-renew")
+    return on_ui([] {
+      return check("Ask for the same spot again?",
+                   "Your coordinator held a spot for this device, but the hold "
+                   "ran out before setup finished. Loki can ask for the same "
+                   "spot again.\n\nCancel stops connecting. You can connect "
+                   "again later with your coordinator address.",
+                   "Continue")
+                 ? 1
+                 : 0;
+    });
   if (type == "ready" || type == "restore-ready" || type == "restore-pending") {
     post([type] {
       if (closing || locking) {
@@ -653,12 +669,33 @@ bool recovery_fields(Secret &words, std::string &fingerprint) {
   return accepted;
 }
 
-void start(const std::string &link, bool restore) {
+void start(const std::string &input, bool restore) {
   running = true;
   notice.clear();
-  work([link, restore] {
+  work([input, restore] {
+    std::string detail;
     const auto run = [&]() -> const char * {
       auto launch = decode(base_launch.c_str());
+      // Anything but a loki: link is a coordinator address: ask it for a link,
+      // or resume a profile already paired with it.
+      std::string link = input;
+      const bool renew = !restore && !input.empty() &&
+                         g_ascii_strncasecmp(input.c_str(), "loki:", 5) != 0;
+      if (renew) {
+        auto request = decode(base_launch.c_str());
+        set(request.get(), "coordinator", input);
+        auto answer = reply(
+            loki_member_app_request_pairing(encode(request.get()).c_str()));
+        link = flag(answer.get(), "resume") ? "" : text(answer.get(), "link");
+        if (!flag(answer.get(), "resume") && link.empty()) {
+          detail = text(answer.get(), "error");
+          return detail == "different-pairing"
+                     ? "This device is already set up with a different "
+                       "coordinator or member."
+                 : detail.empty() ? "Could not reach that coordinator."
+                                  : detail.c_str();
+        }
+      }
       if (restore) {
         const auto origin = on_ui(restore_origin);
         if (origin.empty())
@@ -763,6 +800,9 @@ void start(const std::string &link, bool restore) {
       fl_value_set_string(launch.get(), "config", config);
       fl_value_set_string_take(launch.get(), "embedded",
                                fl_value_new_bool(TRUE));
+      if (renew)
+        fl_value_set_string_take(launch.get(), "renew_pairing",
+                                 fl_value_new_bool(TRUE));
       const auto args = encode(launch.get());
       if (restore) {
         const auto file = on_ui([] { return choose_file(false); });
@@ -797,21 +837,54 @@ void start(const std::string &link, bool restore) {
         return "Enter a valid profile name of up to 80 bytes.";
       case 10:
         return kCancelled;
+      case 11:
+        return "Loki couldn’t save the witnesses for this profile, so it "
+               "didn’t start and signed nothing. Check that the profile "
+               "folder can be written to, then try again.";
+      case 13:
+        return "Loki saved the witnesses, but couldn’t confirm the save "
+               "finished, so it didn’t start and signed nothing. If Loki asks "
+               "about them again, review them again.";
+      case 14:
+        return "Time ran out before this device finished joining. Enter your "
+               "coordinator address again. Loki asks for the same spot.";
+      case 15:
+        return "Your coordinator is limiting new connections right now. Try "
+               "again later.";
+      case 16:
+        return "Your coordinator is full or has too many connections waiting "
+               "right now. Try again in a few minutes, or ask whoever runs it.";
+      case 17:
+        return "Another member already took this spot. Remove this profile "
+               "and connect again with your coordinator address.";
+      case 18:
+        return "Loki couldn’t reach your coordinator to renew this device’s "
+               "hold. Check your internet connection, then connect again with "
+               "your coordinator address.";
+      case 19:
+        return "Your coordinator didn’t renew this device’s hold. Try again, "
+               "or ask whoever runs it.";
+      case 20:
+        return "Your coordinator is holding this member spot right now. Wait "
+               "two minutes for the hold to end, then connect again with your "
+               "coordinator address. This profile can still finish.";
       default:
         return "Could not start the signer. Quit any other app using this "
                "profile and try again.";
       }
     };
     const auto *error = run();
-    post([error] {
+    // Copy the message: `detail` dies with this worker.
+    post([failed = error != nullptr, cancelled = error == kCancelled,
+          message = std::string(error ? error : kFailure)] {
       running = ready = false;
       ++generation;
       if (auto call = std::exchange(starting, nullptr))
-        fail(call, error ? error : kFailure);
+        fail(call, message.c_str());
       if (auto call = std::exchange(locking, nullptr))
         ok(call);
-      if (error && error != kCancelled)
-        notice = error;
+      if (failed && !cancelled)
+        notice = message;
     });
   });
 }
@@ -973,7 +1046,7 @@ void handle(FlMethodChannel *, FlMethodCall *raw, gpointer) {
     }
     const auto link = text(args, "link");
     if (method == "pair" && (link.empty() || link.size() > 4096)) {
-      fail(call, "Enter the one-use pairing link.");
+      fail(call, "Enter your coordinator address.");
       return;
     }
     start(link, method == "restore");
