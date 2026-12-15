@@ -585,6 +585,56 @@ int notify(const char *kind, const char *message) {
   return 0;
 }
 
+// Unicode Default_Ignorable_Code_Point.
+bool ignorable(gunichar c) {
+  return c == 0xad || c == 0x34f || c == 0x61c || c == 0x115f || c == 0x1160 ||
+         (c >= 0x17b4 && c <= 0x17b5) || (c >= 0x180b && c <= 0x180f) ||
+         (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) ||
+         (c >= 0x2060 && c <= 0x206f) || c == 0x3164 ||
+         (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || c == 0xffa0 ||
+         (c >= 0xfff0 && c <= 0xfff8) || (c >= 0x1bca0 && c <= 0x1bca3) ||
+         (c >= 0x1d173 && c <= 0x1d17a) || (c >= 0xe0000 && c <= 0xe0fff);
+}
+
+// Like macOS untrustedText: show sender text without controls, bidi or
+// invisible formatting, and at most 3 stacked combining marks.
+std::string untrusted(const std::string &value, bool lines = false) {
+  std::string out;
+  int marks = 0;
+  for (const char *p = value.c_str(); *p; p = g_utf8_next_char(p)) {
+    const auto c = g_utf8_get_char(p);
+    const auto type = g_unichar_type(c);
+    if (lines && c == '\n') {
+      out += '\n';
+      marks = 0;
+    } else if (type == G_UNICODE_CONTROL || type == G_UNICODE_FORMAT ||
+               type == G_UNICODE_LINE_SEPARATOR ||
+               type == G_UNICODE_PARAGRAPH_SEPARATOR || ignorable(c)) {
+      out += "�";
+      marks = 0;
+    } else if (type == G_UNICODE_NON_SPACING_MARK ||
+               type == G_UNICODE_ENCLOSING_MARK) {
+      if (++marks <= 3)
+        out.append(p, g_utf8_next_char(p) - p);
+    } else {
+      out.append(p, g_utf8_next_char(p) - p);
+      marks = 0;
+    }
+  }
+  return out;
+}
+
+bool lower_hex(const std::string &value, size_t size) {
+  return value.size() == size &&
+         value.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+bool address(const std::string &value) {
+  return !value.empty() && value.find_first_not_of(
+                               "0123456789abcdefghijklmnopqrstuvwxyz") ==
+                               std::string::npos;
+}
+
 int roster(const char *summary) {
   return on_ui([summary] {
     auto data = decode(summary);
@@ -599,7 +649,7 @@ int roster(const char *summary) {
     label(
         d,
         "Compare the entire code with every member through a trusted channel.");
-    label(d, "Vault: " + text(data.get(), "vault_name") +
+    label(d, "Vault: " + untrusted(text(data.get(), "vault_name")) +
                  "\nTestnet • Member " +
                  std::to_string(number(data.get(), "member")) + " • " +
                  std::to_string(number(data.get(), "threshold")) + " of " +
@@ -633,10 +683,18 @@ int approve(const char *summary, const void *context, Cancelled cancelled) {
     const auto pay = amount(data.get(), "amount_zat");
     const auto fee = amount(data.get(), "fee_zat");
     const auto change = amount(data.get(), "change_zat");
+    const auto orchard = text(data.get(), "orchard_receiver");
     if (!ready || cancelled(context) ||
         text(data.get(), "network") != "testnet" ||
-        !flag(data.get(), "fee_verified") || recipient.empty() || pay.empty() ||
-        fee.empty() || change.empty())
+        !flag(data.get(), "fee_verified") || !address(recipient) ||
+        (get(data.get(), "orchard_receiver") && !address(orchard)) ||
+        pay.empty() || fee.empty() || change.empty() ||
+        number(data.get(), "member") <= 0 ||
+        !lower_hex(text(data.get(), "branch_id"), 8) ||
+        !lower_hex(text(data.get(), "vault"), 64) ||
+        !lower_hex(text(data.get(), "payment"), 64) ||
+        !lower_hex(text(data.get(), "attempt"), 64) ||
+        !lower_hex(text(data.get(), "sighash"), 64))
       return 0;
     if (Clock::now() >= deadline)
       return 2;
@@ -647,16 +705,19 @@ int approve(const char *summary, const void *context, Cancelled cancelled) {
     label(d, "Only approve if these signer-verified details match your "
              "intended payment. No reply in 2 minutes refuses it.");
     label(d, "Recipient (shielded, Testnet)\n" + recipient, true);
+    if (!orchard.empty())
+      label(d, "✓ Pays its Orchard receiver, checked on this device\n" + orchard,
+            true);
     label(d, "Amount: " + pay + "\nVerified fee: " + fee +
                  "\nChange back to vault: " + change);
-    label(d, "Vault: " + text(data.get(), "vault_name") + "\nMember " +
+    label(d, "Vault: " + untrusted(text(data.get(), "vault_name")) + "\nMember " +
                  std::to_string(number(data.get(), "member")) + " • Branch " +
                  text(data.get(), "branch_id") + " • Expires at height " +
                  std::to_string(number(data.get(), "expiry_height")));
     const auto memo = text(data.get(), "memo");
     if (!memo.empty()) {
       label(d, "Memo (sender’s text)");
-      label(d, memo, false, 72);
+      label(d, untrusted(memo, true), true, 72);
     }
     auto *ids = gtk_expander_new("Signing identifiers");
     auto *values =
