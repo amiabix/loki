@@ -978,7 +978,12 @@ void start(const std::string &input, bool restore) {
           "\nLightwalletd: " + text(config, "lightwalletd_url") +
           "\nNonce witnesses:\n" + text(fl_value_get_list_value(witnesses, 0)) +
           "\n" + text(fl_value_get_list_value(witnesses, 1));
-      Secret pass;
+      // A new profile's passphrase is all that protects its share at rest.
+      const bool fresh =
+          restore ||
+          text(reply(loki_member_app_profile(base_launch.c_str(), 0)).get(),
+               "profile") == "fresh";
+      Secret pass, repeat;
       std::string profile_name;
       if (!on_ui([&] {
             auto *d = prompt(restore        ? "Review restore configuration"
@@ -992,14 +997,20 @@ void start(const std::string &input, bool restore) {
             label(d, endpoints);
             label(d, "Your passphrase protects the local software signer. "
                      "Unlocking does not approve any payment.");
+            if (fresh)
+              label(d, "Choose a passphrase of at least 12 characters.");
             auto *name = !link.empty() ? field(d, "Profile name (optional)", 80)
                                        : nullptr;
             auto *entry = field(d, "Local profile passphrase", 1024, true);
+            auto *again =
+                fresh ? field(d, "Repeat passphrase", 1024, true) : nullptr;
             const bool accepted = show(d) == GTK_RESPONSE_ACCEPT;
             if (accepted) {
               if (name)
                 profile_name = gtk_entry_get_text(name);
               pass.read(entry);
+              if (again)
+                repeat.read(again);
             }
             dismiss(d);
             return accepted;
@@ -1007,6 +1018,10 @@ void start(const std::string &input, bool restore) {
         return kCancelled;
       if (pass.empty())
         return "Enter a non-empty local profile passphrase.";
+      if (fresh && pass.bytes != repeat.bytes)
+        return "The passphrases don’t match.";
+      if (fresh && g_utf8_strlen(pass.bytes.data(), -1) < 12)
+        return "Choose a passphrase of at least 12 characters.";
       if (!profile_name.empty())
         set(launch.get(), "profile_name", profile_name);
       fl_value_set_string(launch.get(), "config", config);

@@ -1,6 +1,6 @@
 # Run LokiSigner on Linux
 
-LokiSigner is **Zcash testnet only**. The Linux desktop app uses the shared Flutter wallet and the Rust software signer. Its local passphrase protects the profile and signing keys at rest; it does not use a TPM or biometrics. Lock or quit the app when leaving the device unattended.
+LokiSigner is **Zcash testnet only**. The Linux desktop app uses the shared Flutter wallet and the Rust software signer. Its local passphrase protects the profile and signing keys at rest; it does not use a TPM or biometrics. Lock or quit the app when leaving the device unattended. Approving a payment takes one click on the in-window signer page and does not ask for the passphrase again, so on X11 any other program in your session could press it for you; prefer a Wayland session and lock the signer when you are not using it.
 
 Use Flutter 3.50.1, Rust 1.100 or newer, and the Flutter Linux build dependencies. On Debian or Ubuntu:
 
