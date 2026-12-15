@@ -11,6 +11,11 @@ final class WalletChannel {
     private let channel: FlutterMethodChannel
     private let signer: NativeSigner
     private let validLaunch: Bool
+    /// Why this launch can't open a profile, shown instead of pairing or unlocking.
+    private let launchProblem: String?
+    private weak var window: NSWindow?
+    private static let maxWalletRequests = 16
+    private var walletRequests = 0
     // At most one invite claim from an associated-domain link, held in memory only and never
     // logged. It is bound to the pinned coordinator and slot and never invokes a wallet method.
     private var claim: (code: String, coordinator: String, slot: Int)?
@@ -25,13 +30,26 @@ final class WalletChannel {
         #else
         let args = Self.launchArguments(CommandLine.arguments.dropFirst())
         #endif
-        validLaunch = args != nil
-        signer = NativeSigner(args: nativeSignerArguments(args ?? []), link: nil, walletWindow: window)
+        var signerArgs = nativeSignerArguments(args ?? [])
+        if args == nil {
+            launchProblem = "Invalid Loki launch arguments."
+        } else {
+            let locked = lockSignerProfile(signerArgs)
+            signerArgs = locked.args
+            launchProblem = locked.problem
+        }
+        validLaunch = launchProblem == nil
+        self.window = window
+        #if !LOKI_VISUAL_ONLY
+        if let index = signerArgs.firstIndex(of: "--data"), index + 1 < signerArgs.count {
+            VerboseLog.start(dataFolder: signerArgs[index + 1])
+        }
+        SignerLog.start()
+        #endif
+        signer = NativeSigner(args: signerArgs, link: nil, walletWindow: window)
         signer.promptChanged = { [weak channel] active in
             channel?.invokeMethod("nativePromptChanged", arguments: active)
         }
-        // Any end of an unlocked session drops a claim held for it. A link that arrives later,
-        // while locked, stays for the next explicit unlock.
         signer.sessionEnded = { [weak self] in self?.claim = nil }
         channel.setMethodCallHandler { [weak self] call, result in
             DispatchQueue.main.async {
@@ -103,7 +121,7 @@ final class WalletChannel {
         let args = call.arguments as? [String: Any]
         let noArgs = call.arguments == nil || call.arguments is NSNull
         let invalid = failure(400, "Invalid wallet method arguments.")
-        let busy = failure(409, "Finish the current LokiSigner review or operation first.")
+        let busy = failure(409, "Finish the current Loki review or step first.")
         switch call.method {
         case "nativePromptActive":
             guard noArgs else { result(invalid); return }
@@ -117,24 +135,24 @@ final class WalletChannel {
             result(signer.walletNotice)
         case "profile":
             guard noArgs else { result(invalid); return }
-            guard validLaunch else { result(failure(400, "Invalid LokiSigner launch arguments.")); return }
+            guard validLaunch else { result(failure(400, launchProblem ?? "Invalid Loki launch arguments.")); return }
             var profile = signer.walletProfile()
             profile["can_recover_wallet_key"] = signer.canRecoverWalletKey
             profile["reduce_motion"] = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             if #available(macOS 26, *) { profile["liquid_glass"] = true }
+            window?.title = (profile["slot"] as? NSNumber).map { "Loki — Member \($0)" } ?? "Loki"
             if profile["profile"] is String { result(profile) }
             else { result(failure(500, SignerStartFailure.dataFolderUnavailable.message)) }
         case "pendingInvite":
             guard noArgs else { result(invalid); return }
             result(takeInvite())
-        case "unlock", "pair", "restore", "recoverWalletKey":
+        case "unlock", "pair", "restore", "recoverWalletKey", "discardPendingProfile":
             let link = args?["link"] as? String
             guard call.method == "pair" ? (link != nil && args?.count == 1) : noArgs else { result(invalid); return }
-            guard validLaunch else { result(failure(400, "Invalid LokiSigner launch arguments.")); return }
+            guard validLaunch else { result(failure(400, launchProblem ?? "Invalid Loki launch arguments.")); return }
             #if LOKI_VISUAL_ONLY
-            result(failure(403, "This visual-only build cannot unlock, pair or restore a signer."))
+            result(failure(403, "This preview build can’t unlock, connect or restore."))
             #else
-            // A new or restored profile must not inherit a claim bound to the old one.
             if call.method != "unlock" { claim = nil }
             guard signer.beginWalletOperation({ error in
                 if error == .cancelled { self.claim = nil }
@@ -146,6 +164,7 @@ final class WalletChannel {
             if let link { signer.pairWallet(link: link.trimmingCharacters(in: .whitespacesAndNewlines)) }
             else if call.method == "restore" { signer.restoreWallet() }
             else if call.method == "recoverWalletKey" { signer.recoverWalletKey() }
+            else if call.method == "discardPendingProfile" { signer.discardPendingProfile() }
             else { signer.unlockWallet() }
             #endif
         case "lock":
@@ -156,7 +175,7 @@ final class WalletChannel {
             guard noArgs else { result(invalid); return }
             run(result, work: { nativeReply(loki_member_app_vault_addresses()) }) { reply in
                 guard loki_member_app_can_view_addresses() != 0 else {
-                    result(self.failure(401, "LokiSigner is locked.")); return
+                    result(self.failure(401, "Loki is locked.")); return
                 }
                 guard let rows = reply["vaults"] as? [[String: Any]] else {
                     result(self.failure(500, reply["error"] as? String ?? "Couldn’t check vault addresses.")); return
@@ -191,11 +210,11 @@ final class WalletChannel {
                       data.count <= 256 * 1024 else { result(self.failure(500, "Invalid encrypted backup.")); return }
                 guard !self.signer.walletDialogOpen else { result(busy); return }
                 let panel = NSSavePanel()
-                panel.title = "Save encrypted LokiSigner backup"
+                panel.title = "Save your encrypted Loki backup"
                 panel.allowedContentTypes = [.json]
                 panel.nameFieldStringValue = "loki-recovery-\(id).json"
                 guard panel.runModal() == .OK, let file = panel.url else { result(self.failure(499, "Backup save cancelled.")); return }
-                guard self.signer.walletReady else { result(self.failure(401, "LokiSigner is locked.")); return }
+                guard self.signer.walletReady else { result(self.failure(401, "Loki is locked.")); return }
                 do {
                     try data.write(to: file, options: .atomic)
                     result(nil)
@@ -231,23 +250,111 @@ final class WalletChannel {
             let status = reply["status"] as? Int ?? 500
             let data = reply["data"] as? [String: Any] ?? [:]
             if (200..<300).contains(status) { complete(data) }
-            else { result(self.failure(status, data["error"] as? String ?? "LokiSigner request failed.")) }
+            else { result(self.failure(status, untrustedText(data["error"] as? String ?? "Loki request failed."),
+                                       code: data["code"] as? String)) }
         }
     }
 
     private func run(_ result: @escaping FlutterResult, work: @escaping () -> [String: Any],
                      complete: @escaping ([String: Any]) -> Void) {
+        guard signer.walletReady else { result(failure(401, "Loki is locked.")); return }
+        guard walletRequests < Self.maxWalletRequests else {
+            result(failure(429, "Loki is busy. Try again.")); return
+        }
+        walletRequests += 1
         if !signer.performWalletWork(work, complete: { reply in
+            defer { self.walletRequests -= 1 }
             if let reply { complete(reply) }
-            else { result(self.failure(401, "LokiSigner is locked.")) }
-        }) { result(failure(401, "LokiSigner is locked.")) }
+            else { result(self.failure(401, "Loki is locked.")) }
+        }) {
+            walletRequests -= 1
+            result(failure(401, "Loki is locked."))
+        }
     }
 
-    private func failure(_ status: Int, _ message: String) -> FlutterError {
-        FlutterError(code: String(status), message: message, details: nil)
+    /// `code` is the host's stable error code; the wallet maps it to its own wording.
+    private func failure(_ status: Int, _ message: String, code: String? = nil) -> FlutterError {
+        FlutterError(code: String(status), message: message, details: code)
     }
 
     private func isHexID(_ value: String) -> Bool {
         value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
+    }
+}
+
+
+/// TEMPORARY verbose diagnostics. Everything this process writes to stdout and stderr goes to
+/// ~/Library/Logs/LokiSigner/<profile>.verbose.log, which rotates once it passes 50 MB.
+enum VerboseLog {
+    private final class Lines: @unchecked Sendable {
+        var pending = Data()
+        var discarding = false
+        var file: FileHandle?
+        let formatter: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions.insert(.withFractionalSeconds)
+            return formatter
+        }()
+    }
+
+    private static var pipe: Pipe?
+    private static let limit: UInt64 = 50 * 1024 * 1024
+    private static let maxLineBytes = 64 * 1024
+
+    static func start(dataFolder: String) {
+        guard pipe == nil else { return }
+        let profile = URL(fileURLWithPath: dataFolder).lastPathComponent
+        let directory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/LokiSigner", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        let url = directory.appendingPathComponent("\(profile).verbose.log")
+        let older = directory.appendingPathComponent("\(profile).verbose.previous.log")
+        let lines = Lines()
+        lines.file = openLog(url, older: older)
+        guard lines.file != nil else { return }
+        let pipe = Pipe()
+        setvbuf(stdout, nil, _IOLBF, 0)
+        dup2(pipe.fileHandleForWriting.fileDescriptor, STDOUT_FILENO)
+        dup2(pipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO)
+        self.pipe = pipe
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else { return }
+            var start = chunk.startIndex
+            while start < chunk.endIndex {
+                let newline = chunk[start...].firstIndex(of: 0x0A)
+                let end = newline ?? chunk.endIndex
+                if !lines.discarding {
+                    if end - start <= maxLineBytes - lines.pending.count {
+                        lines.pending.append(contentsOf: chunk[start..<end])
+                    } else {
+                        lines.pending.removeAll(keepingCapacity: true)
+                        lines.discarding = true
+                    }
+                }
+                guard let newline else { break }
+                var stamped = Data("\(lines.formatter.string(from: Date())) ".utf8)
+                stamped.append(lines.discarding ? Data("[diagnostic line omitted: byte limit]".utf8) : lines.pending)
+                stamped.append(0x0A)
+                try? lines.file?.write(contentsOf: stamped)
+                lines.pending.removeAll(keepingCapacity: true)
+                lines.discarding = false
+                start = newline + 1
+            }
+            if let size = try? lines.file?.offset(), size > limit {
+                lines.file = openLog(url, older: older)
+            }
+        }
+        FileHandle.standardError.write(Data("[verbose] LokiSigner \(ProcessInfo.processInfo.processIdentifier) started for profile \(profile)\n".utf8))
+    }
+
+    private static func openLog(_ url: URL, older: URL) -> FileHandle? {
+        if let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? UInt64, size > limit {
+            try? FileManager.default.removeItem(at: older)
+            try? FileManager.default.moveItem(at: url, to: older)
+        }
+        let fd = open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        return fd >= 0 ? FileHandle(fileDescriptor: fd, closeOnDealloc: true) : nil
     }
 }

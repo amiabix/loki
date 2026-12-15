@@ -1,12 +1,18 @@
 //! Structs related to bundles of Orchard actions.
 
+#[allow(unused_imports)]
+use crate::backend::prelude::*;
 use alloc::vec::Vec;
 
 pub mod commitments;
+mod signature_digests;
 
-#[cfg(feature = "circuit")]
+pub(crate) use signature_digests::DigestMismatch;
+pub use signature_digests::SignatureDigests;
+
+#[cfg(feature = "verifier")]
 mod batch;
-#[cfg(feature = "circuit")]
+#[cfg(feature = "verifier")]
 pub use batch::{BatchError, BatchValidator};
 
 use core::fmt;
@@ -14,9 +20,6 @@ use core::fmt;
 use blake2b_simd::Hash as Blake2bHash;
 use nonempty::NonEmpty;
 use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
-
-#[cfg(feature = "std")]
-use memuse::DynamicUsage;
 
 use crate::{
     Proof, ProtocolVersion, ValuePool,
@@ -28,13 +31,15 @@ use crate::{
     note_encryption::BundleDomain,
     primitives::redpallas::{self, Binding, SpendAuth},
     tree::Anchor,
-    value::{ValueCommitTrapdoor, ValueCommitment, ValueSum},
+    value::{ValueCommitment, ValueSum},
 };
 
-#[cfg(feature = "circuit")]
-use crate::circuit::{Instance, OrchardCircuitVersion, VerifyingKey};
+#[cfg(feature = "verifier")]
+use crate::circuit::VerifyingKey;
+#[cfg(any(feature = "prover", feature = "verifier"))]
+use crate::circuit::{Instance, OrchardCircuitVersion};
 
-#[cfg(feature = "circuit")]
+#[cfg(any(feature = "prover", feature = "verifier"))]
 impl<T> Action<T> {
     /// Prepares the public instance for this action, for creating and verifying the
     /// bundle proof.
@@ -122,14 +127,15 @@ impl BundleVersion {
         self.protocol_version
     }
 
-    /// The circuit version whose proving and verifying keys prove and verify actions consistent
-    /// with this bundle version.
+    /// The circuit version for actions consistent with this bundle version.
     ///
     /// This is many-to-one: both the [`ValuePool::Orchard`] and [`ValuePool::Ironwood`] pools
     /// under [`ProtocolVersion::V3`] share the post-NU6.3 circuit, so build a key with
     /// `ProvingKey::build(bundle_version.circuit_version())` /
     /// `VerifyingKey::build(bundle_version.circuit_version())`.
-    #[cfg(feature = "circuit")]
+    /// Historical versions support verifying key construction only; proving key
+    /// construction returns an error.
+    #[cfg(any(feature = "prover", feature = "verifier"))]
     pub fn circuit_version(&self) -> OrchardCircuitVersion {
         match self.protocol_version {
             ProtocolVersion::InsecureV1 => OrchardCircuitVersion::InsecurePreNu6_2,
@@ -189,10 +195,11 @@ impl BundleVersion {
 
 /// The transaction version a bundle's commitments are computed for.
 ///
-/// An Orchard bundle at NU6.3 and later may be encoded in either a v5 or a v6 transaction.
-/// The two formats use different commitment personalization strings and include the bundle's
+/// An Orchard bundle at NU6.3 and later may be encoded in a v5, v6, or v7 transaction.
+/// The formats use different commitment personalization strings and include the bundle's
 /// anchor in different digests: v5 includes the anchor in the transaction-ID digest, while v6
-/// includes it in the authorizing digest. Ironwood bundles exist only in v6 transactions, so
+/// and v7 include it in the authorizing digest. v7 also leaves the value balance out of the
+/// transaction-ID digest. Ironwood bundles exist only in v6 and v7 transactions, so
 /// attempting to compute an Ironwood commitment for a v5 transaction returns an error.
 ///
 /// This is independent of the [`BundleVersion`] that governs construction: the same
@@ -206,6 +213,11 @@ pub enum TxVersion {
     V5,
     /// A v6 transaction.
     V6,
+    /// A v7 transaction ([ZIP 248]), in which the Orchard and Ironwood pools each have
+    /// their own bundle type.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    V7,
 }
 
 /// Flags denoting what operations may be performed by the Orchard actions
@@ -648,7 +660,7 @@ impl<T: Authorization, V> Bundle<T, V> {
         })
     }
 
-    #[cfg(feature = "circuit")]
+    #[cfg(any(feature = "prover", feature = "verifier"))]
     pub(crate) fn to_instances(&self) -> Vec<Instance> {
         self.actions
             .iter()
@@ -771,10 +783,7 @@ impl<T: Authorization, V: Copy + Into<i64>> Bundle<T, V> {
             .iter()
             .map(|a| a.cv_net())
             .sum::<ValueCommitment>()
-            - ValueCommitment::derive(
-                ValueSum::from_raw(self.value_balance.into()),
-                ValueCommitTrapdoor::zero(),
-            ))
+            - ValueCommitment::derive_public(ValueSum::from_raw(self.value_balance.into())))
         .into_bvk()
     }
 }
@@ -900,8 +909,9 @@ impl core::error::Error for BundleError {}
 pub enum CommitmentError {
     /// The requested transaction version is not valid for the bundle's [`BundleVersion`].
     ///
-    /// Ironwood bundles exist only in v6 transactions, so an Ironwood bundle
-    /// (`BundleVersion::ironwood_v3()`) cannot be committed with `TxVersion::V5`.
+    /// Ironwood bundles exist only in v6 and v7 transactions, so an Ironwood bundle
+    /// (`BundleVersion::ironwood_v3()`) cannot be committed with `TxVersion::V5`. A v7
+    /// transaction has no commitment to an absent bundle.
     InvalidTransactionVersion,
 }
 
@@ -983,44 +993,18 @@ impl<V> Bundle<Authorized, V> {
     ///
     /// # Errors
     ///
-    /// Returns `Err(`[`halo2_proofs::plonk::Error::InvalidInstances`]`)` if this
+    /// Returns `Err(`[`crate::circuit::ProofError::InvalidInput`]`)` if this
     /// bundle disables cross-address transfers and `vk` is not an
     /// [`OrchardCircuitVersion::PostNu6_3`] verifying key.
     ///
     /// Also returns an error if proof verification fails.
     ///
     /// [`OrchardCircuitVersion::PostNu6_3`]: crate::circuit::OrchardCircuitVersion::PostNu6_3
-    #[cfg(feature = "circuit")]
-    pub fn verify_proof(&self, vk: &VerifyingKey) -> Result<(), halo2_proofs::plonk::Error> {
+    #[cfg(feature = "verifier")]
+    pub fn verify_proof(&self, vk: &VerifyingKey) -> Result<(), crate::circuit::ProofError> {
         self.authorization()
             .proof()
             .verify(vk, &self.to_instances())
-    }
-}
-
-#[cfg(feature = "std")]
-impl<V: DynamicUsage> DynamicUsage for Bundle<Authorized, V> {
-    fn dynamic_usage(&self) -> usize {
-        self.actions.tail.dynamic_usage()
-            + self.value_balance.dynamic_usage()
-            + self.authorization.proof.dynamic_usage()
-    }
-
-    fn dynamic_usage_bounds(&self) -> (usize, Option<usize>) {
-        let bounds = (
-            self.actions.tail.dynamic_usage_bounds(),
-            self.value_balance.dynamic_usage_bounds(),
-            self.authorization.proof.dynamic_usage_bounds(),
-        );
-        (
-            bounds.0.0 + bounds.1.0 + bounds.2.0,
-            bounds
-                .0
-                .1
-                .zip(bounds.1.1)
-                .zip(bounds.2.1)
-                .map(|((a, b), c)| a + b + c),
-        )
     }
 }
 
@@ -1046,13 +1030,14 @@ pub struct BundleAuthorizingCommitment(pub Blake2bHash);
 #[cfg(any(test, feature = "test-dependencies"))]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-dependencies")))]
 pub mod testing {
+    #[allow(unused_imports)]
+    use crate::backend::prelude::*;
     use alloc::vec::Vec;
 
-    use group::ff::FromUniformBytes;
+    use crate::backend::pallas;
+    use crate::primitives::redpallas::SpendAuth;
     use nonempty::NonEmpty;
-    use pasta_curves::pallas;
     use rand::{SeedableRng, rngs::StdRng};
-    use reddsa::orchard::SpendAuth;
 
     use proptest::collection::vec;
     use proptest::prelude::*;
@@ -1192,7 +1177,7 @@ pub mod testing {
         )
         (
             acts in vec(arb_unauthorized_action_n(bundle_version.note_version(), n_actions, flags), n_actions),
-            anchor in arb_base().prop_map(Anchor::from),
+            anchor in arb_base().prop_map(Anchor::from_field),
             flags in Just(flags),
             bundle_version in Just(bundle_version),
         ) -> Bundle<Unauthorized, ValueSum> {
@@ -1222,7 +1207,7 @@ pub mod testing {
         )
         (
             acts in vec(arb_action_n(bundle_version.note_version(), n_actions, flags), n_actions),
-            anchor in arb_base().prop_map(Anchor::from),
+            anchor in arb_base().prop_map(Anchor::from_field),
             sk in arb_binding_signing_key(),
             rng_seed in prop::array::uniform32(prop::num::u8::ANY),
             // A fake proof of the canonical length, so the bundle passes `try_from_parts`.
@@ -1253,6 +1238,8 @@ pub mod testing {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[allow(unused_imports)]
+    use crate::backend::prelude::*;
     use alloc::vec;
 
     use proptest::prelude::*;
@@ -1263,7 +1250,7 @@ pub(crate) mod tests {
     };
     use crate::Proof;
 
-    #[cfg(feature = "circuit")]
+    #[cfg(any(feature = "prover", feature = "verifier"))]
     pub(crate) fn with_cross_address_disabled(
         bundle: Bundle<Authorized, crate::value::ValueSum>,
     ) -> Bundle<Authorized, crate::value::ValueSum> {
@@ -1280,7 +1267,7 @@ pub(crate) mod tests {
         )
     }
 
-    #[cfg(feature = "circuit")]
+    #[cfg(any(feature = "prover", feature = "verifier"))]
     pub(crate) fn sample_authorized_bundle(
         n_actions: usize,
     ) -> Bundle<Authorized, crate::value::ValueSum> {
@@ -1428,13 +1415,24 @@ pub(crate) mod tests {
         use crate::ValuePool;
         use crate::bundle::commitments::{hash_bundle_auth_empty, hash_bundle_txid_empty};
 
-        // The three commitment formats — Orchard v5, Orchard v6, Ironwood v6 — use distinct
-        // personalizations, so the absent-bundle digests are all different from one another.
+        // The three formats with absent-bundle digests — Orchard v5, Orchard v6, Ironwood
+        // v6 — use distinct personalizations, so those digests all differ. A v7
+        // transaction omits an absent bundle instead.
         let formats = [
             (ValuePool::Orchard, TxVersion::V5),
             (ValuePool::Orchard, TxVersion::V6),
             (ValuePool::Ironwood, TxVersion::V6),
         ];
+        for pool in [ValuePool::Orchard, ValuePool::Ironwood] {
+            assert!(matches!(
+                hash_bundle_txid_empty(pool, TxVersion::V7),
+                Err(CommitmentError::InvalidTransactionVersion)
+            ));
+            assert!(matches!(
+                hash_bundle_auth_empty(pool, TxVersion::V7),
+                Err(CommitmentError::InvalidTransactionVersion)
+            ));
+        }
         for i in 0..formats.len() {
             for j in (i + 1)..formats.len() {
                 let (pi, ti) = formats[i];
@@ -1737,7 +1735,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(feature = "circuit")]
+    #[cfg(any(feature = "prover", feature = "verifier"))]
     #[test]
     fn from_parts_rejects_unrepresentable_flags() {
         // A cross-address-disabled flag set has no pre-NU6.3 Orchard encoding, so a bundle
@@ -1763,7 +1761,7 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg(feature = "circuit")]
+    #[cfg(feature = "verifier")]
     #[test]
     fn verify_proof_rejects_cross_address_disabled_for_unsupported_keys() {
         let bundle = with_cross_address_disabled(sample_authorized_bundle(1));
@@ -1776,7 +1774,7 @@ pub(crate) mod tests {
 
             assert!(matches!(
                 bundle.verify_proof(vk),
-                Err(halo2_proofs::plonk::Error::InvalidInstances)
+                Err(crate::circuit::ProofError::InvalidInput)
             ));
         }
     }

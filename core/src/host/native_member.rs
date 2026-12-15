@@ -1,5 +1,3 @@
-//! In-process queries from LokiSigner, never from the loopback router.
-
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -30,7 +28,6 @@ struct NativeMember {
 static RUNNING: Mutex<Option<Arc<NativeMember>>> = Mutex::new(None);
 #[cfg(test)]
 pub(super) static TEST_MEMBER: Mutex<()> = Mutex::new(());
-// The UI may request recovery, but only a local key failure for this launch grants it.
 static KEY_RECOVERY: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
 struct NativeScope;
@@ -93,7 +90,7 @@ pub(crate) fn run_native(
         let answer = roster_confirmation(summary);
         if *roster_stop.borrow() { super::RosterAnswer::NoAnswer } else { answer }
     });
-    super::run_local_with(config, Some(pass), Some(notice.clone()), Some(approval), Some(roster_confirmation),
+    super::run_local_with(config, Some(pass), Some(notice.clone()), Some(approval), Some(roster_confirmation), None,
         fetched, false, Some(stop), connect, |state| NativeScope::install(state, Some(notice)))
 }
 
@@ -103,6 +100,22 @@ pub(crate) fn request_stop() -> bool {
         if let Some(tabs) = &member.state.wallet_tabs { tabs.close(); }
         true
     }))
+}
+
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(super) fn running_state(data: &Path) -> Option<Shared> {
+    RUNNING.lock().ok()?.as_ref()
+        .filter(|member| member.state.config.data == data && !member.state.is_stopping())
+        .map(|member| member.state.clone())
+}
+
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(super) fn while_running<T>(state: &Shared, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let running = RUNNING.lock().map_err(|_| "LokiSigner could not check that it is running")?;
+    if !running.as_ref().is_some_and(|member| Arc::ptr_eq(&member.state, state)) || state.is_stopping() {
+        return Err("LokiSigner was locked, so it saved nothing".into());
+    }
+    work()
 }
 
 pub(super) fn clear_addresses_on_lock(state: &Shared) {
@@ -115,7 +128,6 @@ pub(super) fn clear_addresses_on_lock(state: &Shared) {
     }
 }
 
-/// A main-thread check before displaying or copying a result. Never wait for a session writer.
 #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) fn can_view_addresses() -> bool {
     RUNNING.lock().is_ok_and(|running| running.as_ref().is_some_and(|member| {
@@ -135,7 +147,6 @@ pub(super) fn check_signing(state: &Shared, poll_control: impl FnOnce() -> Resul
     };
     check_unlocked()?;
     poll_control()?;
-    // The final call before the share is sent must catch a lock during the relay poll.
     check_unlocked()
 }
 
@@ -178,50 +189,35 @@ pub(crate) fn disconnect_wallet_tabs() {
     }
 }
 
-// The file sink accepts only these messages, never a coordinator response, request or secret.
-pub(super) enum Event {
-    Registered,
-    RegistrationFailed,
-    CoordinatorUnavailable,
-    RegistrationRefused,
-    RegistrationKeyUnavailable,
-    PaymentApproved,
-    PaymentRefused,
-    PaymentFailed,
-    PaymentSigned,
-}
+use super::diagnostics::{Event, Kind};
 
 #[derive(Default)]
 struct Diagnostics {
     sink: Option<extern "C" fn(*const std::ffi::c_char)>,
     last_error: Option<&'static str>,
+    failing: [bool; 3],
 }
 
 impl Diagnostics {
     fn record(&mut self, event: Event) {
-        let (message, error) = match event {
-            Event::Registered => ("Registered with the coordinator.", false),
-            Event::RegistrationFailed => ("LokiSigner couldn’t register with the coordinator.", true),
-            Event::CoordinatorUnavailable => ("LokiSigner couldn’t reach the coordinator. Check your connection.", true),
-            Event::RegistrationRefused => ("The coordinator refused to register this device.", true),
-            Event::RegistrationKeyUnavailable => ("LokiSigner couldn’t use its device key to register.", true),
-            Event::PaymentApproved => ("Payment approved on this device.", false),
-            Event::PaymentRefused => ("Payment approval was refused or not completed on this device.", true),
-            Event::PaymentFailed => ("LokiSigner couldn’t complete the payment. Check the wallet for details.", true),
-            Event::PaymentSigned => ("LokiSigner signed a payment.", false),
-        };
-        if error { self.last_error = Some(message); }
+        let (message, kind) = event.describe();
+        if let Some(condition) = event.condition() {
+            let failing = kind == Kind::Failing;
+            if self.failing[condition] == failing { return; }
+            self.failing[condition] = failing;
+        }
+        if kind == Kind::Error { self.last_error = Some(message); }
         if let Some(sink) = self.sink { sink(std::ffi::CString::new(message).unwrap().as_ptr()); }
     }
 }
 
-static DIAGNOSTICS: Mutex<Diagnostics> = Mutex::new(Diagnostics { sink: None, last_error: None });
+static DIAGNOSTICS: Mutex<Diagnostics> = Mutex::new(Diagnostics { sink: None, last_error: None, failing: [false; 3] });
 
 pub(crate) fn set_log_sink(sink: extern "C" fn(*const std::ffi::c_char)) {
     DIAGNOSTICS.lock().unwrap().sink = Some(sink);
 }
 
-fn emit(event: Event) {
+pub(super) fn emit(event: Event) {
     DIAGNOSTICS.lock().unwrap().record(event);
 }
 
@@ -241,10 +237,12 @@ pub(crate) fn status(data: &Path, development_http: bool) -> Value {
         let state = &member.state;
         let has_session = state.session.blocking_read().is_some();
         let registered_slot = state.registration.blocking_read().as_ref().map(|r| r.slot);
+        let registration = state.config.registration.as_ref();
+        let connect_code = state.registration.blocking_read().as_ref()
+            .zip(registration).and_then(|(member, r)| super::registration::connect_code(&r.coordinator, member));
         let active = !state.is_stopping();
         let unlocked = has_session && active;
         let count = if unlocked { state.wallet_tabs.as_ref().map_or(0, |tabs| tabs.count()) } else { 0 };
-        // Count on-disk vaults without opening shares or prompting for Touch ID.
         let vaults = unlocked.then(|| {
             match std::fs::read_dir(state.config.data.join("vaults")) {
                 Ok(entries) => Some(entries.flatten().filter(|entry| {
@@ -255,9 +253,9 @@ pub(crate) fn status(data: &Path, development_http: bool) -> Value {
                 Err(_) => None,
             }
         }).flatten();
-        let registration = state.config.registration.as_ref();
         Ok(json!({
             "unlocked": unlocked, "registered": active && registered_slot.is_some(), "wallet_tabs": count, "vaults": vaults,
+            "connect_code": if unlocked { connect_code } else { None },
             "coordinator": registration.map(|r| &r.coordinator),
             "slot": registered_slot.or_else(|| registration.and_then(|r| r.slot)),
         }))
@@ -273,7 +271,6 @@ pub(crate) fn restore_running(words: Zeroizing<Vec<u8>>, file: &Path, fingerprin
     super::native_recovery::restore_running(&member.state, words, file, fingerprint)
 }
 
-/// Authenticates only a request constructed here, not a header or an HTTP caller.
 #[derive(Clone)]
 pub(super) struct InProcess(());
 
@@ -284,7 +281,8 @@ fn request_route(path: &str, write: bool, export: bool) -> Result<&str, RequestE
     let (route, query) = path.split_once('?').map_or((path, None), |(route, query)| (route, Some(query)));
     let allowed = if export { !write && route == "recovery-backup" } else if write {
         matches!(route, "create" | "join" | "agree" | "balance" | "payment-draft" | "payment-publish"
-            | "payment-review" | "payment-approve" | "payment-discard" | "payment-send" | "payment-replace" | "payment-verify")
+            | "payment-review" | "payment-approve" | "payment-discard" | "payment-send" | "payment-replace" | "payment-verify"
+            | "device-revoke")
     } else {
         matches!(route, "status" | "registration" | "payments" | "pending" | "payment-status" | "recovery-status")
     };
@@ -306,8 +304,6 @@ fn request_route(path: &str, write: bool, export: bool) -> Result<&str, RequestE
     Ok(path)
 }
 
-/// Execute the same Axum handlers and validation on the member's own runtime, with no HTTP hop.
-/// Dropping the runtime at lock drains any blocking library workers before the UI reopens it.
 pub(crate) fn wallet_request(path: &str, body: Option<Value>, export: bool) -> Value {
     fn dispatch(path: &str, body: Option<Value>, export: bool) -> Result<(StatusCode, Value), RequestError> {
         let path = request_route(path, body.is_some(), export)?;
@@ -352,12 +348,18 @@ pub(crate) fn wallet_request(path: &str, body: Option<Value>, export: bool) -> V
         }
         result
     }
+    let started = std::time::Instant::now();
+    let route = path.split('?').next().unwrap_or(path).to_owned();
     let (status, data) = dispatch(path, body, export).unwrap_or_else(|(status, message)| (status, json!({ "error": message })));
+    if status.is_success() {
+        eprintln!("[verbose] wallet {route} -> {} in {} ms", status.as_u16(), started.elapsed().as_millis());
+    } else {
+        eprintln!("[verbose] wallet {route} -> {} in {} ms: {} (code {})", status.as_u16(), started.elapsed().as_millis(),
+            data["error"].as_str().unwrap_or("?"), data["code"].as_str().unwrap_or("-"));
+    }
     json!({ "status": status.as_u16(), "data": data })
 }
 
-/// Snapshot the running member without keeping the process handle locked over a query. Discard
-/// the result if its member stopped or was replaced while the worker was doing I/O.
 fn with_running_member<T>(query: impl FnOnce(&NativeMember) -> Result<T, &'static str>) -> Result<T, &'static str> {
     let member = RUNNING.lock().map_err(|_| LIST_ERROR)?.clone().ok_or(LOCKED)?;
     if member.state.is_stopping() { return Err(LOCKED); }
@@ -369,21 +371,22 @@ fn with_running_member<T>(query: impl FnOnce(&NativeMember) -> Result<T, &'stati
     result
 }
 
-/// Called from a native worker thread, not a Tokio task or the app's main thread.
 pub(crate) fn vault_addresses() -> Result<Vec<Value>, &'static str> {
     vault_addresses_with(|| {})
 }
 
 fn vault_addresses_with(after_list: impl FnOnce()) -> Result<Vec<Value>, &'static str> {
     with_running_member(|member| {
-        let rows = {
+        let (data, passphrase, generation) = {
             let session = member.state.session.blocking_read();
             let session = session.as_ref().ok_or(LOCKED)?;
             if member.state.is_stopping() { return Err(LOCKED); }
-            member.list(&session.data, &session.passphrase)
+            (session.data.clone(), session.passphrase.clone(), member.state.session_generation())
         };
+        let rows = member.list(&data, &passphrase, generation);
         after_list();
-        if member.state.is_stopping() || member.state.session.blocking_read().is_none() {
+        let session = member.state.session.blocking_read();
+        if member.state.is_stopping() || session.is_none() || member.state.session_generation() != generation {
             return Err(LOCKED);
         }
         rows
@@ -391,7 +394,7 @@ fn vault_addresses_with(after_list: impl FnOnce()) -> Result<Vec<Value>, &'stati
 }
 
 impl NativeMember {
-    fn list(&self, data: &Path, pass: &str) -> Result<Vec<Value>, &'static str> {
+    fn list(&self, data: &Path, pass: &str, generation: u64) -> Result<Vec<Value>, &'static str> {
         let entries = match std::fs::read_dir(data.join("vaults")) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -401,6 +404,7 @@ impl NativeMember {
         entries.sort_by_key(|entry| entry.file_name());
         let mut rows = Vec::new();
         for entry in entries {
+            if self.state.session_generation() != generation || self.state.is_stopping() { return Err(LOCKED); }
             let name = entry.file_name();
             let Some(vault) = name.to_str() else { continue };
             let Ok(dir) = ceremony::dir(data, vault) else { continue };
@@ -413,7 +417,7 @@ impl NativeMember {
             };
             let slot = c.my_slot;
             let label = vault_label(&c.name);
-            let row = match self.address(data, pass, vault, slot, &c.name) {
+            let row = match self.address(data, pass, vault, slot, &c.name, generation) {
                 Ok((network, address)) => json!({ "vault": vault, "name": label, "slot": slot, "network": network, "address": address }),
                 Err(error) => json!({ "vault": vault, "name": label, "slot": slot, "error": error }),
             };
@@ -422,15 +426,13 @@ impl NativeMember {
         Ok(rows)
     }
 
-    fn address(&self, data: &Path, pass: &str, vault: &str, slot: u16, name: &str) -> Result<(&'static str, String), &'static str> {
-        // Don't migrate from vault.sealed or hold any host/cache lock over the Enclave prompt.
+    fn address(&self, data: &Path, pass: &str, vault: &str, slot: u16, name: &str, generation: u64) -> Result<(&'static str, String), &'static str> {
         let id = (vault.to_owned(), slot);
         let cached = self.viewing_keys.lock().map_err(|_| VAULT_ERROR)?.get(&id).cloned();
         let opened = cached.map_or_else(|| {
             let reason = super::custody::vault_touch_id_reason(&self.state, "verify the receive address for", vault, Some(name));
             SignerViewingKey::open(&self.state, data, pass, vault, slot, reason.as_deref())
         }, Ok);
-        // Read after any prompt, including when the store could not be opened for a legacy vault.
         let dir = ceremony::dir(data, vault).map_err(|_| VAULT_ERROR)?;
         let raw = Zeroizing::new(dir.read_sealed("vault.sealed", pass).map_err(|_| VAULT_ERROR)?);
         let sealed: Value = serde_json::from_slice(&raw).map_err(|_| VAULT_ERROR)?;
@@ -444,6 +446,10 @@ impl NativeMember {
             return Err(VAULT_ERROR);
         }
         let address = key.checked_address(&sealed, network).map_err(|_| VAULT_ERROR)?;
+        let session = self.state.session.blocking_read();
+        if session.is_none() || self.state.session_generation() != generation || self.state.is_stopping() {
+            return Err(LOCKED);
+        }
         self.viewing_keys.lock().map_err(|_| VAULT_ERROR)?.entry(id).or_insert((key, network));
         Ok((network.label(), address))
     }
@@ -451,13 +457,35 @@ impl NativeMember {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn repeating_failures_log_only_changes_and_never_set_the_last_error() {
+        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        extern "C" fn capture(line: *const std::ffi::c_char) {
+            LINES.lock().unwrap().push(unsafe { std::ffi::CStr::from_ptr(line) }.to_str().unwrap().to_owned());
+        }
+        let mut quiet = Diagnostics::default();
+        quiet.record(Event::RelayUnavailable);
+        let mut diagnostics = Diagnostics { sink: Some(capture), ..Diagnostics::default() };
+        diagnostics.record(Event::RelayReachable);
+        for _ in 0..3 { diagnostics.record(Event::RelayUnavailable); }
+        diagnostics.record(Event::WalletSyncFailed);
+        diagnostics.record(Event::RelayReachable);
+        diagnostics.record(Event::RelayReachable);
+        assert_eq!(*LINES.lock().unwrap(), [
+            Event::RelayUnavailable.describe().0, Event::WalletSyncFailed.describe().0, Event::RelayReachable.describe().0,
+        ]);
+        assert_eq!(diagnostics.last_error, None);
+        diagnostics.record(Event::RegistrationRefused(super::super::diagnostics::Refusal::ExpiredChallenge));
+        assert!(diagnostics.last_error.is_some_and(|error| error.contains("pairing link expired")));
+    }
+
     use super::*;
     use crate::{
         signer::{local::encode_share, store::{FileKind, SignerStore}, Network},
         state::MemberDir,
         vault, zip2005,
     };
-    use reddsa_frost::frost::redpallas as frost;
+    use reddsa_frost::redpallas as frost;
     use zcash_protocol::consensus::NetworkType;
 
     const PASS: &str = "local test unlock";
@@ -484,7 +512,6 @@ mod tests {
 
         assert_eq!(check_signing(&state, || {
             assert!(request_stop());
-            // Shutdown has been requested, but the async runtime has not cleared the session.
             assert!(state.session.blocking_read().is_some());
             Ok(())
         }), Err("LokiSigner is locked".into()));
@@ -579,7 +606,6 @@ mod tests {
         assert_eq!(wallet["data"]["paired_coordinator"], "https://127.0.0.1:1", "offline does not change the pinned origin");
         assert!(vault_addresses().unwrap().is_empty(), "local features work while offline");
 
-        // Fake only the coordinator's public registration reply. Use the real tab handshake.
         let state = RUNNING.lock().unwrap().as_ref().unwrap().state.clone();
         let endpoint = state.config.lokisigner_url().unwrap();
         let member = super::super::registration::PublicMember {
@@ -607,7 +633,6 @@ mod tests {
         disconnect_wallet_tabs();
         assert_eq!(status(&data, false)["wallet_tabs"], 0);
         assert_eq!(access(&first).unwrap().status(), 401);
-        // A subsequent attempt still fails, but the modal warning is once per launch.
         assert_eq!(ready_rx.recv_timeout(std::time::Duration::from_secs(6)).unwrap_err(), std::sync::mpsc::RecvTimeoutError::Timeout);
 
         let second = connect();
@@ -626,7 +651,7 @@ mod tests {
         assert!(state.session.blocking_read().is_none(), "stop clears the retained session");
         let refused = "Payment approval was refused or not completed on this device.";
         assert_eq!(status(&data, false)["last_error"], refused);
-        #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+        #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
         {
             let args = std::ffi::CString::new(json!({"args": ["--data", data, "--port", "0"]}).to_string()).unwrap();
             let ptr = unsafe { crate::enclave_ffi::loki_member_app_status(args.as_ptr()) };
@@ -759,7 +784,7 @@ mod tests {
         store.write(&se, FileKind::Share, 0, &raw).unwrap();
         let correct = json!({ "vault": id_hex, "name": "Shared reserve", "slot": SLOT, "network": "testnet", "address": expected });
         assert_eq!(vault_addresses().unwrap(), vec![correct.clone()]);
-        #[cfg(all(target_os = "macos", feature = "apple-enclave", feature = "relay-communication"))]
+        #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
         {
             let reply = crate::enclave_ffi::loki_member_app_vault_addresses();
             assert!(!reply.is_null());
@@ -786,7 +811,6 @@ mod tests {
             write(&dir, "vault.sealed", &invalid);
             assert_eq!(vault_addresses().unwrap(), vec![error_row.clone()], "changed {field}");
         }
-        // A consistent-looking address and network aren't evidence of the store's network.
         let mut wrong_network = sealed.clone();
         wrong_network["network"] = json!("regtest");
         wrong_network["group_address"] = json!(vault::regtest_unified_address(&fvk));
@@ -843,12 +867,11 @@ mod tests {
             let notice: LocalNotice = Arc::new(move |kind, _| {
                 assert_eq!(kind, "ready");
                 assert_eq!(RUNNING.lock().unwrap().is_some(), native);
-                // Only LokiSigner's entry attaches its roster dialog, and it is the one given.
                 let roster = RUNNING.lock().unwrap().as_ref()
                     .and_then(|member| member.state.roster_confirmation.as_ref().map(|confirm| confirm("{}")));
                 assert_eq!(roster, native.then_some(crate::host::RosterAnswer::Differ));
                 assert_eq!(std::thread::spawn(vault_addresses).join().unwrap(), Err("Unlock LokiSigner to view vault addresses."));
-                std::panic::panic_any(Ready); // Stop once startup reached ready, without leaving a listener running.
+                std::panic::panic_any(Ready);
             });
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if native {

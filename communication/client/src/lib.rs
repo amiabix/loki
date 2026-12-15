@@ -36,8 +36,8 @@ pub enum ClientError {
     Transport,
     Receipt,
     Conflict,
-    /// Entries cursor is ahead of retained history. The caller keeps its cursor.
     Cursor,
+    NotEnrolled,
 }
 
 impl ClientError {
@@ -55,6 +55,7 @@ impl ClientError {
             Self::Receipt => "receipt",
             Self::Conflict => "conflict",
             Self::Cursor => "cursor",
+            Self::NotEnrolled => "not_enrolled",
         }
     }
 }

@@ -1,12 +1,11 @@
-//! Member-owned startup and public self-registration. No local credential leaves this process.
 use std::path::PathBuf;
 
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::diagnostics::PairingRefusal;
 use super::state::{write_native_key_scope, Config, Session, Shared};
-use crate::member_state::MAX_MEMBERS;
 use crate::signer::device_auth::{verify_device_signature, DeviceRegistry};
 use crate::state::MemberDir;
 use crate::transport::read_bounded;
@@ -19,6 +18,7 @@ pub struct RegistrationConfig {
     pub passphrase_file: Option<PathBuf>,
     pub name: String,
     pub pairing_challenge: Option<String>,
+    pub renew_pairing: bool,
 }
 
 impl RegistrationConfig {
@@ -42,14 +42,14 @@ impl RegistrationConfig {
         if challenge.len() != 64 || !challenge.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
             return Err("invalid pairing challenge".into());
         }
-        Ok(Self { coordinator, slot: Some(slot), passphrase_file: None, name: "Member".into(), pairing_challenge: Some(challenge) })
+        Ok(Self { coordinator, slot: Some(slot), passphrase_file: None, name: "Member".into(), pairing_challenge: Some(challenge), renew_pairing: false })
     }
 
     pub fn resume(data: &std::path::Path, development_http: bool) -> Result<Self, String> {
         let saved: PairedCoordinator = serde_json::from_slice(&std::fs::read(data.join("paired-coordinator.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         if !valid_slot(saved.slot) { return Err("invalid saved slot".into()); }
         Ok(Self { coordinator: plain_origin(&saved.origin, development_http)?, slot: Some(saved.slot),
-            passphrase_file: None, name: "Member".into(), pairing_challenge: None })
+            passphrase_file: None, name: "Member".into(), pairing_challenge: None, renew_pairing: false })
     }
 
     pub(super) fn from_args(args: &[String], development_http: bool) -> Result<Option<Self>, String> {
@@ -72,11 +72,14 @@ impl RegistrationConfig {
             _ => return Err("invalid coordinator pairing reservation".into()),
         };
         let passphrase_file = value("--local-passphrase-file").ok_or("--local-passphrase-file is required for local unlock")?.into();
-        Ok(Some(Self { coordinator, slot, passphrase_file: Some(passphrase_file), name: value("--profile-name").unwrap_or_else(|| "Member".into()), pairing_challenge }))
+        Ok(Some(Self { coordinator, slot, passphrase_file: Some(passphrase_file), name: value("--profile-name").unwrap_or_else(|| "Member".into()), pairing_challenge, renew_pairing: false }))
     }
 }
 
-pub(super) fn valid_slot(slot: u32) -> bool { (1..=u32::from(MAX_MEMBERS)).contains(&slot) }
+/// A coordinator slot is the member's number in the coordinator's directory, which has no
+/// member cap. It is never a vault member id: each vault numbers its own members 1..=N at
+/// setup (see `ceremony::create` and `ceremony::join`).
+pub(super) fn valid_slot(slot: u32) -> bool { slot >= 1 }
 
 fn lowercase_key(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -105,6 +108,15 @@ pub(super) struct PublicMember {
     pub advertise_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lokisigner_url: Option<String>,
+}
+
+/// The public row a browser tab pastes to reach this LokiSigner; holds no secrets.
+pub(super) fn connect_code(coordinator: &str, member: &PublicMember) -> Option<String> {
+    use base64::Engine;
+    let lokisigner_url = member.lokisigner_url.as_ref()?;
+    let code = serde_json::json!({ "v": 1, "coordinator": coordinator, "slot": member.slot, "signing_pubkey": member.signing_pubkey,
+        "relay_pubkey": member.relay_pubkey, "lokisigner_url": lokisigner_url });
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(code.to_string()))
 }
 
 const COORDINATOR_UNREACHABLE: &str = "LokiSigner couldn’t reach the coordinator. Check your connection, then try again.";
@@ -166,8 +178,32 @@ enum RegistrationFailure {
     Other(String),
     Connection(String),
     Device(DeviceKeyError),
-    Refused(String),
+    Refused(String, Refusal),
     WrongSlot,
+}
+
+const SIGNUP_LIMIT: &str = "This coordinator has reached its sign-up limit for this hour. Try again later.";
+const IP_LIMIT: &str = "Too many pairing requests from this network. Try again later.";
+const ATTEMPT_LIMIT: &str = "Too many registration attempts. Try again in a minute.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    ExpiredClaim,
+    ExpiredChallenge,
+    RateLimited, SlotTaken, WrongSlot, Other,
+}
+
+impl Refusal {
+    fn from_coordinator(error: Option<&str>) -> Self {
+        match error {
+            Some("unknown, expired or changed pairing challenge" | "unknown, expired or changed registration challenge"
+                | "registration generation changed; request a new challenge") => Self::ExpiredChallenge,
+            Some(SIGNUP_LIMIT | IP_LIMIT | ATTEMPT_LIMIT) => Self::RateLimited,
+            Some("slot already registered or reserved") => Self::SlotTaken,
+            Some("registered identity cannot change slot" | "registered identity cannot change slot or relay key") => Self::WrongSlot,
+            _ => Self::Other,
+        }
+    }
 }
 
 impl From<String> for RegistrationFailure {
@@ -179,6 +215,13 @@ impl From<&str> for RegistrationFailure {
 }
 
 impl RegistrationFailure {
+    fn at_stage(self, expired: Refusal) -> Self {
+        match self {
+            Self::Refused(error, Refusal::ExpiredClaim | Refusal::ExpiredChallenge) => Self::Refused(error, expired),
+            other => other,
+        }
+    }
+
     fn native_code(&self) -> &'static str {
         match self {
             #[cfg(all(target_os = "macos", feature = "apple-enclave"))]
@@ -186,7 +229,8 @@ impl RegistrationFailure {
             #[cfg(all(target_os = "macos", feature = "apple-enclave"))]
             Self::Device(DeviceKeyError::CoordinatorUnavailable(_)) => "coordinator-roster-unreachable",
             Self::Device(_) => "device-key",
-            Self::WrongSlot | Self::Refused(_) => "registration-refused",
+            Self::Refused(_, Refusal::ExpiredClaim | Refusal::ExpiredChallenge) => "registration-expired",
+            Self::WrongSlot | Self::Refused(..) => "registration-refused",
             Self::Connection(_) => "registration-failed",
             Self::Other(_) => "native registration stopped",
         }
@@ -196,31 +240,30 @@ impl RegistrationFailure {
 impl std::fmt::Display for RegistrationFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Other(e) | Self::Connection(e) | Self::Refused(e) => f.write_str(e),
+            Self::Other(e) | Self::Connection(e) | Self::Refused(e, _) => f.write_str(e),
             Self::Device(e) => std::fmt::Display::fmt(e, f),
             Self::WrongSlot => f.write_str("registered identity cannot change slot"),
         }
     }
 }
 
-// Only the coordinator's exact, bounded 400 refusal is a hint to reread its public roster.
-// No arbitrary response text is passed to the UI or treated as a slot number.
 async fn registration_response<T: serde::de::DeserializeOwned>(
     mut response: reqwest::Response, step: &str, native: bool, cap: usize,
 ) -> Result<T, RegistrationFailure> {
     let status = response.status();
     if !status.is_success() {
         let error = format!("{step}: {status}");
-        if native && status == reqwest::StatusCode::BAD_REQUEST {
-            let body = read_bounded(&mut response, 1024).await.map_err(|_| RegistrationFailure::Refused(error.clone()))?;
-            if serde_json::from_slice::<serde_json::Value>(&body).ok().as_ref().is_some_and(|json|
-                matches!(json["error"].as_str(), Some("registered identity cannot change slot" | "registered identity cannot change slot or relay key"))) {
+        if native && status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT {
+            let body = read_bounded(&mut response, 1024).await.ok();
+            let json = body.and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok());
+            let reason = Refusal::from_coordinator(json.as_ref().and_then(|json| json["error"].as_str()));
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS && reason != Refusal::RateLimited {
+                return Err(RegistrationFailure::Connection(error));
+            }
+            if status == reqwest::StatusCode::BAD_REQUEST && reason == Refusal::WrongSlot {
                 return Err(RegistrationFailure::WrongSlot);
             }
-        }
-        if native && status.is_client_error()
-            && !matches!(status, reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS) {
-            return Err(RegistrationFailure::Refused(error));
+            return Err(RegistrationFailure::Refused(error, reason));
         }
         return Err(RegistrationFailure::Connection(error));
     }
@@ -299,7 +342,6 @@ impl DeviceKey {
             return Self::apple(config, &config.data, _create, None);
         }
         if config.secure_element != "software" { return Err(DeviceKeyError::Other("device key backend unavailable".into())); }
-        // Development stand-in only, selected by the existing software backend flag.
         let dir = MemberDir::create(&config.data, "device-auth").map_err(|e| DeviceKeyError::Other(e.to_string()))?;
         let key = match dir.read_sealed("login.sealed", pass) {
             Ok(raw) => SigningKey::from_slice(&Zeroizing::new(raw)).map_err(|e| DeviceKeyError::Other(e.to_string()))?,
@@ -350,16 +392,13 @@ async fn registration_device(config: &Config, pass: &str, _client: &reqwest::Cli
             return Err(unreachable);
         }
         if roster.iter().any(|member| member.signing_pubkey.eq_ignore_ascii_case(_signing_key)) { return opened; }
-        // A coordinator hiding this identity can only cause creation where no key exists.
         return DeviceKey::create(config, pass);
     }
     opened
 }
 
-/// `pairing_claim`: the one-use claim from a pairing link, sent on the first attempt only.
 async fn register(config: &Config, pass: &str, pairing_claim: Option<&str>, slot: Option<u32>, notice: Option<&super::LocalNotice>) -> Result<PublicMember, RegistrationFailure> {
     let launch = config.registration.as_ref().ok_or("self-registration not configured")?;
-    // Loopback is the device-local browser endpoint, even with an HTTPS coordinator.
     let advertise_url = plain_origin(&config.base_url(), true)?;
     let identity = super::ceremony::identity(&config.data, pass, 1)?;
     let signing_pubkey = hex::encode(identity.public().signing);
@@ -368,7 +407,6 @@ async fn register(config: &Config, pass: &str, pairing_claim: Option<&str>, slot
     let device = registration_device(config, pass, &client, &launch.coordinator, &signing_pubkey).await.map_err(RegistrationFailure::Device)?;
     let device_pub = device.public().map_err(RegistrationFailure::Device)?;
     let authorization = identity.authorize_device(&device_pub);
-    // Reuse the device enrollment verifier; this profile's identity authorizes the device.
     DeviceRegistry::new(identity.public().signing).enroll(&device_pub, &authorization)?;
     let enrollment = Enrollment {
         slot, signing_pubkey,
@@ -378,19 +416,13 @@ async fn register(config: &Config, pass: &str, pairing_claim: Option<&str>, slot
     };
     let mut claim = serde_json::to_value(&enrollment).map_err(|e| e.to_string())?;
     if let Some(challenge) = pairing_claim { claim["pairing_challenge"] = challenge.into(); }
-    else if !config.native {
-        if let Ok(grant) = std::env::var("LOKI_ONBOARDING_GRANT") {
-            if !lowercase_key(&grant) { return Err("invalid onboarding grant".into()); }
-            claim["onboarding_grant"] = grant.into();
-        }
-    }
     let request = client.post(format!("{}/api/members/challenge", launch.coordinator))
         .json(&claim).build().map_err(|e| e.to_string())?;
-    // After handing the request to the client even a lost response may mean the claim was used.
     if let (Some(notice), Some(claim)) = (notice, pairing_claim) { notice("pairing-claim-attempted", claim); }
     let response = client.execute(request).await.map_err(|e| RegistrationFailure::Connection(format!("registration challenge: {e}")))?;
     let RegistrationChallenge { challenge, replacement_generation, relay_challenge_pubkey } =
-        registration_response(response, "registration challenge", config.native, 1024).await?;
+        registration_response(response, "registration challenge", config.native, 1024).await
+            .map_err(|e| e.at_stage(Refusal::ExpiredClaim))?;
     if !lowercase_key(&challenge) || !lowercase_key(&relay_challenge_pubkey) {
         return Err("invalid coordinator challenge".into());
     }
@@ -411,7 +443,8 @@ async fn register(config: &Config, pass: &str, pairing_claim: Option<&str>, slot
     body["challenge"] = challenge.into();
     let response = client.post(format!("{}/api/members", launch.coordinator))
         .json(&body).send().await.map_err(|e| RegistrationFailure::Connection(format!("self-registration: {e}")))?;
-    let RegistrationReply { member } = registration_response(response, "self-registration", config.native, 8 * 1024).await?;
+    let RegistrationReply { member } = registration_response(response, "self-registration", config.native, 8 * 1024).await
+        .map_err(|e| e.at_stage(Refusal::ExpiredChallenge))?;
     if !valid_slot(member.slot) || slot.is_some_and(|s| s != member.slot) || member.signing_pubkey != enrollment.signing_pubkey
         || member.relay_pubkey != enrollment.relay_pubkey || member.advertise_url != enrollment.advertise_url
         || member.lokisigner_url != enrollment.lokisigner_url {
@@ -420,16 +453,12 @@ async fn register(config: &Config, pass: &str, pairing_claim: Option<&str>, slot
     Ok(member)
 }
 
-/// Unlock the profile. Native pairing (including Try again) registers before showing recovery
-/// words. A pending restore tries once and runs even on failure. Regular
-/// unlocks and headless launches serve immediately and retry registration in the background.
 pub(super) async fn start(st: &Shared, pass: Option<Zeroizing<String>>, notice: Option<&super::LocalNotice>) -> Result<&'static str, String> {
     use std::io::IsTerminal;
     let interactive = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
     start_with(st, pass, notice, interactive).await
 }
 
-/// `interactive`: both streams are terminals, so the member can see and acknowledge the words.
 async fn start_with(st: &Shared, pass: Option<Zeroizing<String>>, notice: Option<&super::LocalNotice>, interactive: bool) -> Result<&'static str, String> {
     let Some(launch) = &st.config.registration else { return Ok("ready"); };
     let generation = st.session_generation();
@@ -480,26 +509,60 @@ async fn start_with(st: &Shared, pass: Option<Zeroizing<String>>, notice: Option
     }).await.map_err(|e| e.to_string())??;
     let pending = st.config.data.join(PAIRING_PENDING);
     let pairing = native && !restored && (launch.pairing_challenge.is_some() || pending.try_exists().map_err(|e| e.to_string())?);
-    let save_destination = || -> Result<(), String> {
-        // Keep the resume destination before sending the one-use claim.
-        if let Some(slot) = launch.slot { save_coordinator(&st.config.data, &launch.coordinator, slot)?; }
-        if let Some(fetched) = st.fetched_config.as_ref().filter(|_| !restored) {
-            if let Err(e) = fetched.save_unlocked(&st.config.data) {
-                eprintln!("could not save signer configuration for future launches: {e}");
+    let save_destination = |first_pairing: bool| -> Result<(), String> {
+        if let Some(fetched) = st.fetched_config.as_ref().filter(|fetched| !fetched.staged()) {
+            if first_pairing {
+                fetched.save_first_use(&st.config.data).map_err(|e| {
+                    eprintln!("could not save the signer configuration for this first pairing: {e}");
+                    if e == super::native_config::SAVED_UNSYNCED { "signer-config-unsynced" } else { "signer-config-not-saved" }.to_string()
+                })?;
+            } else {
+                match fetched.save_unlocked(&st.config.data) {
+                    Err(e) if e == super::native_config::SAVED_UNSYNCED && fetched.approved_change() => {
+                        eprintln!("signer configuration: {e}");
+                        return Err("signer-config-unsynced".into());
+                    }
+                    Err(e) if e == super::native_config::PIN_CONFLICT || fetched.approved_change() => {
+                        eprintln!("signer configuration not saved: {e}");
+                        return Err("signer-config-not-saved".into());
+                    }
+                    Err(e) => eprintln!("could not save signer configuration for future launches: {e}"),
+                    Ok(()) => {},
+                }
             }
         }
+        if let Some(slot) = launch.slot { save_coordinator(&st.config.data, &launch.coordinator, slot)?; }
         Ok(())
     };
     if pairing {
-        // Mark first registration before saving the pin, so no crash can leave a resumable pin
-        // that skips registration. An already-paired profile refreshing its settings stays usable offline.
-        if !st.config.data.join("paired-coordinator.json").try_exists().map_err(|e| e.to_string())? {
+        let first_pairing = !st.config.data.join("paired-coordinator.json").try_exists().map_err(|e| e.to_string())?;
+        if first_pairing {
             std::fs::write(&pending, []).map_err(|e| e.to_string())?;
         }
-        save_destination()?;
-        // Complete enrollment before minting words: the slot then belongs to this identity,
-        // not to an expiring claim.
-        register_once(st, pass.clone(), launch.pairing_challenge.clone(), notice.cloned()).await.map_err(|e| {
+        save_destination(first_pairing)?;
+        let mut registered = register_once(st, pass.clone(), launch.pairing_challenge.clone(), notice.cloned()).await;
+        let expired = match &registered {
+            Err(RegistrationFailure::Refused(_, reason @ (Refusal::ExpiredClaim | Refusal::ExpiredChallenge))) => Some(*reason),
+            _ => None,
+        };
+        if let (true, Some(slot), Some(expired)) = (launch.renew_pairing, launch.slot, expired) {
+            if expired == Refusal::ExpiredChallenge && notice.is_some_and(|notice| !notice("pairing-renew", RENEW_NOTICE)) {
+                return Err("renewal-cancelled".into());
+            }
+            let link = match request_pairing_link(&launch.coordinator, Some(slot), st.config.development_http).await {
+                Ok(link) => link,
+                Err(reason) => {
+                    let reason = if reason == PairingRefusal::SlotHeld { slot_conflict(st, &pass, &launch.coordinator, slot).await } else { reason };
+                    native_event!(st, Event::PairingRefused(reason));
+                    eprintln!("native pairing renewal refused: {reason:?}");
+                    return Err(reason.native_code().into());
+                }
+            };
+            native_event!(st, Event::ChallengeRenewed);
+            let renewed = RegistrationConfig::pairing(&link, st.config.development_http)?;
+            registered = register_once(st, pass.clone(), renewed.pairing_challenge, notice.cloned()).await;
+        }
+        registered.map_err(|e| {
             eprintln!("native coordinator registration failed: {e}");
             e.native_code()
         })?;
@@ -509,51 +572,50 @@ async fn start_with(st: &Shared, pass: Option<Zeroizing<String>>, notice: Option
         }
     }
     if restored {
-        // A published restore already adopted its words. Never mint different words for it,
-        // even if someone deleted one of its files after publication.
         if !super::recovery::exists(&st.config.data) { return Err("The restored recovery identity is missing.".into()); }
     } else if let Some(notice) = notice.filter(|_| native) {
         super::recovery::confirm_recovery(&st.config.data, &pass, notice)?;
     } else if interactive {
         super::recovery::confirm_recovery(&st.config.data, &pass, &super::recovery::terminal_notice())?;
     } else if !super::recovery::exists(&st.config.data) {
-        // Diagnostics stay off the startup pipe.
         eprintln!("{} ({}) — recovery words not set up: stop the app and run loki_member_app recovery-setup in a private terminal", launch.name, st.config.data.display());
     }
     let data = st.config.data.clone();
     let secret = pass.clone();
     tokio::task::spawn_blocking(move || super::recovery::seal_missing_backups_logged(&data, &secret))
         .await.map_err(|e| e.to_string())?;
-    if !pairing { save_destination()?; }
+    if !pairing { save_destination(false)?; }
     if !st.activate_session(generation, session).await { return Err("signer was locked; unlock again".into()); }
     if pairing { return Ok("ready"); }
     if restored {
-        // The profile is already committed; registration can fail without losing the restore.
         if register_once(st, pass.clone(), None, None).await.is_ok() { return Ok("restore-ready"); }
         *st.registration_error.write().await = Some(RESTORE_RETRY.into());
     }
+    st.set_first_registration(true);
     tokio::spawn(keep_registering(st.clone(), pass, restored, notice.filter(|_| native).cloned()));
     Ok(if restored { "restore-pending" } else { "ready" })
 }
 
 const PAIRING_PENDING: &str = "pairing-registration-pending";
+const RENEW_NOTICE: &str = "Your coordinator held a spot for this Mac, but the hold ran out before setup finished. Loki can ask for the same spot again. Touch ID will then ask once more, because the new hold needs its own approval.";
+
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(crate) fn pairing_pending(data: &std::path::Path) -> bool {
+    data.join(PAIRING_PENDING).exists()
+}
 pub(super) const RESTORE_PENDING: &str = "restore-registration-pending";
 const RESTORE_RETRY: &str = "Vault restored. LokiSigner could not reconnect to the coordinator yet; it will retry without your recovery words.";
 
-/// One registration attempt; on success the public roster entry is saved and served.
 async fn register_once(st: &Shared, pass: Zeroizing<String>, pairing_claim: Option<String>, notice: Option<super::LocalNotice>) -> Result<PublicMember, RegistrationFailure> {
     let result = register_member(st, pass, pairing_claim, notice).await;
-    #[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
-    if st.config.native {
-        use super::native_member::{emit_for, Event};
-        emit_for(st, match &result {
-            Ok(_) => Event::Registered,
-            Err(RegistrationFailure::Connection(_)) => Event::CoordinatorUnavailable,
-            Err(RegistrationFailure::WrongSlot | RegistrationFailure::Refused(_)) => Event::RegistrationRefused,
-            Err(RegistrationFailure::Device(_)) => Event::RegistrationKeyUnavailable,
-            Err(RegistrationFailure::Other(_)) => Event::RegistrationFailed,
-        });
-    }
+    native_event!(st, match &result {
+        Ok(_) => Event::Registered,
+        Err(RegistrationFailure::Connection(_)) => Event::CoordinatorUnavailable,
+        Err(RegistrationFailure::WrongSlot) => Event::RegistrationRefused(Refusal::WrongSlot),
+        Err(RegistrationFailure::Refused(_, reason)) => Event::RegistrationRefused(*reason),
+        Err(RegistrationFailure::Device(_)) => Event::RegistrationKeyUnavailable,
+        Err(RegistrationFailure::Other(_)) => Event::RegistrationFailed,
+    });
     result
 }
 
@@ -610,21 +672,21 @@ async fn register_member(st: &Shared, pass: Zeroizing<String>, pairing_claim: Op
     Ok(member)
 }
 
-/// Retry registration with backoff (5 s doubling to 5 min) until the coordinator accepts it.
 async fn keep_registering(st: Shared, pass: Zeroizing<String>, restored: bool, notice: Option<super::LocalNotice>) {
     let mut wait = std::time::Duration::from_secs(5);
     let mut warning = notice.clone();
     #[cfg(all(target_os = "macos", feature = "apple-enclave"))]
     let mut shown_key_errors = std::collections::HashSet::new();
-    // The coordinator consumes a pairing claim even when its reply is lost, so only the first
-    // attempt carries it. Later attempts can resume pending enrollment or refresh an enrolled
-    // identity. If the uncompleted reservation expires, request a fresh link.
     let mut pairing_claim = st.config.registration.as_ref().and_then(|launch| launch.pairing_challenge.clone());
     if restored { tokio::time::sleep(wait).await; }
+    let mut warned = false;
     loop {
-        match register_once(&st, pass.clone(), pairing_claim.take(), None).await {
+        let result = register_once(&st, pass.clone(), pairing_claim.take(), None).await;
+        st.set_first_registration(false);
+        match result {
             Ok(member) => {
                 eprintln!("Public roster slot: {}", member.slot);
+                if warned { if let Some(notice) = &notice { notice("registration-ok", ""); } }
                 return;
             }
             Err(e) => {
@@ -632,6 +694,7 @@ async fn keep_registering(st: Shared, pass: Zeroizing<String>, restored: bool, n
                 let (key_message, roster_unreachable) = match &e {
                     RegistrationFailure::Device(DeviceKeyError::Enclave(key)) => {
                         if shown_key_errors.insert(*key) {
+                            warned = true;
                             if let Some(notice) = &notice {
                                 notice(if key.is_gone() { "registration-key-gone" } else { "registration-key" }, key.message());
                             }
@@ -652,7 +715,7 @@ async fn keep_registering(st: Shared, pass: Zeroizing<String>, restored: bool, n
                     RESTORE_RETRY.to_owned()
                 } else if st.config.native {
                     let reason = match e.native_code() {
-                        "registration-refused" => "The coordinator refused to register this device.",
+                        "registration-refused" | "registration-expired" => "The coordinator refused to register this device.",
                         "registration-failed" => "LokiSigner couldn’t reach the coordinator.",
                         "device-key" => "LokiSigner couldn’t use the device key it needs to connect.",
                         _ => "LokiSigner couldn’t finish connecting to the coordinator.",
@@ -664,13 +727,120 @@ async fn keep_registering(st: Shared, pass: Zeroizing<String>, restored: bool, n
                 eprintln!("coordinator registration failed, retrying in {}s (the local signer keeps running): {}", wait.as_secs(), key_message.unwrap_or(&logged));
                 *st.registration_error.write().await = Some(reported.clone());
                 if key_message.is_none() && (!restored || roster_unreachable) {
-                    if let Some(notice) = warning.take() { notice("registration-warning", &reported); }
+                    if let Some(notice) = warning.take() { warned = true; notice("registration-warning", &reported); }
                 }
             }
         }
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(std::time::Duration::from_secs(300));
     }
+}
+
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+const ADDRESS_INVALID: &str = "Enter the coordinator address, for example loki.megabyte.sh.";
+
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(super) fn coordinator_address(typed: &str, development_http: bool) -> Result<String, String> {
+    let typed = typed.trim();
+    if typed.is_empty() || typed.len() > 253 + 16 || typed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ADDRESS_INVALID.into());
+    }
+    let (scheme, rest) = match typed.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") => (scheme, rest),
+        Some(_) => return Err(ADDRESS_INVALID.into()),
+        None => ("https", typed),
+    };
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.contains(['/', '\\', '?', '#', '@', '%']) {
+        return Err(ADDRESS_INVALID.into());
+    }
+    let url = reqwest::Url::parse(&format!("{}://{authority}", scheme.to_ascii_lowercase())).map_err(|_| ADDRESS_INVALID)?;
+    if url.path() != "/" || url.query().is_some() || url.fragment().is_some()
+        || !url.username().is_empty() || url.password().is_some() || url.host_str().is_none_or(str::is_empty) {
+        return Err(ADDRESS_INVALID.into());
+    }
+    plain_origin(&url.origin().ascii_serialization(), development_http).map_err(|_| ADDRESS_INVALID.into())
+}
+
+pub(super) async fn request_pairing_link(origin: &str, slot: Option<u32>, development_http: bool) -> Result<String, PairingRefusal> {
+    #[derive(Deserialize)]
+    struct Reply { slot: u32, url: String }
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15)).build().map_err(|_| PairingRefusal::Unreachable)?;
+    let body = slot.map_or_else(|| serde_json::json!({}), |slot| serde_json::json!({ "slot": slot }));
+    let mut response = client.post(format!("{origin}/api/members/pairing")).json(&body).send().await
+        .map_err(|_| PairingRefusal::Unreachable)?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = read_bounded(&mut response, 2048).await.ok();
+        let json = body.and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok());
+        return Err(match json.as_ref().and_then(|json| json["error"].as_str()) {
+            Some(SIGNUP_LIMIT | IP_LIMIT) => PairingRefusal::RateLimited,
+            Some("no free slot" | "too many pending registrations") => PairingRefusal::SlotsFull,
+            Some("slot already registered or reserved") => PairingRefusal::SlotHeld,
+            _ if status == reqwest::StatusCode::TOO_MANY_REQUESTS => PairingRefusal::RateLimited,
+            _ if status.is_server_error() => PairingRefusal::Unreachable,
+            _ => PairingRefusal::Other,
+        });
+    }
+    let body = read_bounded(&mut response, 2048).await.map_err(|_| PairingRefusal::Unreachable)?;
+    let reply: Reply = serde_json::from_slice(&body).map_err(|_| PairingRefusal::Other)?;
+    let link = RegistrationConfig::pairing(&reply.url, development_http).map_err(|_| PairingRefusal::Other)?;
+    if link.coordinator != origin || link.slot != Some(reply.slot) || slot.is_some_and(|slot| slot != reply.slot) {
+        return Err(PairingRefusal::Other);
+    }
+    Ok(reply.url)
+}
+
+async fn slot_conflict(st: &Shared, pass: &Zeroizing<String>, origin: &str, slot: u32) -> PairingRefusal {
+    #[derive(Deserialize)]
+    struct Row { slot: u32, signing_pubkey: Option<String> }
+    #[derive(Deserialize)]
+    struct Rows { slots: Vec<Row> }
+    let (data, secret) = (st.config.data.clone(), pass.clone());
+    let own = tokio::task::spawn_blocking(move || super::ceremony::identity(&data, &secret, 1).map(|identity| hex::encode(identity.public().signing))).await;
+    let Ok(Ok(own)) = own else { return PairingRefusal::SlotHeld };
+    let Ok(client) = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15)).build() else { return PairingRefusal::SlotHeld };
+    let rows = |query: (&'static str, String)| {
+        let client = client.clone();
+        async move {
+            let url = reqwest::Url::parse_with_params(&format!("{origin}/api/members"), [query]).ok()?;
+            let mut response = client.get(url).send().await.ok()?;
+            if !response.status().is_success() { return None; }
+            serde_json::from_slice::<Rows>(&read_bounded(&mut response, 32 * 1024).await.ok()?).ok().map(|rows| rows.slots)
+        }
+    };
+    let (Some(mine), Some(taken)) = (rows(("signing_pubkey", own.clone())).await, rows(("slot", slot.to_string())).await) else {
+        return PairingRefusal::SlotHeld;
+    };
+    let mine = mine.iter().any(|m| m.signing_pubkey.as_deref().is_some_and(|key| key.eq_ignore_ascii_case(&own)));
+    if !mine && taken.iter().any(|m| m.slot == slot) { PairingRefusal::SlotRegistered } else { PairingRefusal::SlotHeld }
+}
+
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(crate) enum AddressPairing {
+    Link(String),
+    Resume,
+}
+
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(crate) fn request_pairing(args: &[String], typed: &str) -> Result<AddressPairing, String> {
+    use super::{diagnostics::Event, native_member::emit};
+    let config = super::native_config_from_args(args)?;
+    let development_http = config.development_http;
+    let origin = coordinator_address(typed, development_http)?;
+    if config.data.join("paired-coordinator.json").try_exists().map_err(|_| "LokiSigner could not access its profile.")? {
+        let saved = RegistrationConfig::resume(&config.data, development_http).map_err(|_| "LokiSigner could not open its existing profile.")?;
+        return if saved.coordinator == origin { Ok(AddressPairing::Resume) } else { Err("different-pairing".into()) };
+    }
+    emit(Event::PairingRequested);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    runtime.block_on(request_pairing_link(&origin, None, development_http)).map(AddressPairing::Link).map_err(|reason| {
+        emit(Event::PairingRefused(reason));
+        reason.message().to_owned()
+    })
 }
 
 pub(super) fn save_coordinator(data: &std::path::Path, origin: &str, slot: u32) -> Result<(), String> {
@@ -687,12 +857,34 @@ pub(super) fn save_coordinator(data: &std::path::Path, origin: &str, slot: u32) 
 fn write_coordinator(data: &std::path::Path, origin: &str, slot: u32) -> Result<(), String> {
     let saved = PairedCoordinator { origin: origin.into(), slot };
     let dir = MemberDir::create(data, "").map_err(|e| e.to_string())?;
-    dir.write_text("paired-coordinator.json.tmp", &serde_json::to_string(&saved).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    std::fs::rename(dir.path().join("paired-coordinator.json.tmp"), dir.path().join("paired-coordinator.json")).map_err(|e| e.to_string())
+    let raw = serde_json::to_vec(&saved).map_err(|e| e.to_string())?;
+    let tmp = dir.path().join("paired-coordinator.json.tmp");
+    std::fs::File::create(&tmp)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &raw).and_then(|_| file.sync_all()))
+        .and_then(|_| std::fs::rename(&tmp, dir.path().join("paired-coordinator.json")))
+        .and_then(|_| std::fs::File::open(dir.path())?.sync_all())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn coordinator_refusals_map_only_exact_text_to_fixed_reasons() {
+        for (text, reason) in [
+            ("unknown, expired or changed pairing challenge", Refusal::ExpiredChallenge),
+            ("unknown, expired or changed registration challenge", Refusal::ExpiredChallenge),
+            (SIGNUP_LIMIT, Refusal::RateLimited),
+            (IP_LIMIT, Refusal::RateLimited),
+            ("slot already registered or reserved", Refusal::SlotTaken),
+            ("registered identity cannot change slot", Refusal::WrongSlot),
+        ] {
+            assert_eq!(Refusal::from_coordinator(Some(text)), reason, "{text}");
+        }
+        for other in [None, Some(""), Some("slot already registered or reserved\u{202e}"), Some("SLOT ALREADY REGISTERED OR RESERVED")] {
+            assert_eq!(Refusal::from_coordinator(other), Refusal::Other, "{other:?}");
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -715,7 +907,6 @@ mod tests {
         assert!(RegistrationConfig::pairing(&local, true).is_ok());
     }
 
-    /// Wait for the first background registration attempt to fail and return its error.
     async fn failed_attempt(state: &Shared) -> String {
         for _ in 0..200 {
             if let Some(error) = state.registration_error.read().await.clone() { return error; }
@@ -728,7 +919,6 @@ mod tests {
         let mut config = super::super::config_from_args(&[
             "--data".into(), data.to_str().unwrap().into(), "--port".into(), "3601".into(),
         ]).unwrap();
-        // No local unlock file or plaintext-coordinator opt-in. The local endpoint is still valid.
         config.registration = Some(RegistrationConfig::pairing(&format!(
             "loki://pair?origin=https%3A%2F%2F127.0.0.1%3A1&slot=7&challenge={}", "ab".repeat(32)), false).unwrap());
         std::sync::Arc::new(super::super::state::AppState::new(config))
@@ -903,7 +1093,7 @@ mod tests {
             "--coordinator-url".into(), origin, "--registration-slot".into(), "7".into(),
             "--local-passphrase-file".into(), unlock.to_str().unwrap().into(), "--development-http".into(),
         ]).unwrap();
-        config.secure_element = "apple".into(); // same path as LokiSigner serve
+        config.secure_element = "apple".into();
         let state = Arc::new(super::super::state::AppState::new(config));
         assert_eq!(start_with(&state, None, None, false).await.unwrap(), "ready");
         assert!(state.session.read().await.is_some());
@@ -946,7 +1136,6 @@ mod tests {
             assert_eq!(words.split_whitespace().count(), 24);
             true
         });
-        // The coordinator is unreachable, yet the profile unlocks and startup succeeds.
         start(&state, Some(Zeroizing::new("native local unlock".into())), Some(&notice)).await.unwrap();
         assert!(state.session.read().await.is_some());
         let error = failed_attempt(&state).await;
@@ -1033,7 +1222,6 @@ mod tests {
                     false
                 });
                 if stop_first {
-                    // Model Lock dropping startup while the first registration request is still in flight.
                     tokio::select! {
                         result = start_with(&state, pass(), Some(&no_words), false) => panic!("startup returned before the stop: {result:?}"),
                         stopped = tokio::time::timeout(std::time::Duration::from_secs(10), exchange.0.notified()) => stopped.unwrap(),
@@ -1064,7 +1252,6 @@ mod tests {
                 assert_eq!(words.split_whitespace().count(), 24);
                 assert!(!observed.swap(true, Ordering::SeqCst), "words shown twice");
                 assert!(starting.session.try_read().unwrap().is_none(), "startup is not ready during the notice");
-                // Advance past the claim lifetime while the notice is still blocking startup.
                 claim_expired.store(true, Ordering::SeqCst);
                 let status = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(async {
                     reqwest::Client::new().post(format!("{endpoint}/api/members/challenge"))
@@ -1081,7 +1268,6 @@ mod tests {
             assert_eq!(*claims.lock().unwrap(), expected);
             drop(notice);
 
-            // A regular unlock reads the sealed name, not the default from resume().
             let mut config = Arc::try_unwrap(state).ok().unwrap().config;
             config.registration = Some(RegistrationConfig::resume(&data, true).unwrap());
             let state = Arc::new(super::super::state::AppState::new(config));
@@ -1161,8 +1347,6 @@ mod tests {
         }
     }
 
-    /// A pairing claim is consumed by the coordinator even when the reply is lost, so a retry
-    /// that resent it could never register. Only the first attempt carries the claim.
     #[tokio::test]
     async fn registration_retries_resume_without_the_consumed_pairing_claim() {
         use axum::{routing::post, Json, Router};
@@ -1176,7 +1360,6 @@ mod tests {
                 async { Json(json!({ "challenge": "cd".repeat(32), "relay_challenge_pubkey": TEST_RELAY_CHALLENGE_KEY })) }
             }))
             .route("/api/members", post(move |Json(body): Json<Value>| {
-                // The first registration reply is lost; the next one succeeds.
                 let first = p.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
                 async move {
                     if first { return Err(axum::http::StatusCode::BAD_GATEWAY); }
@@ -1206,8 +1389,6 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
-    /// A redirected launch must start without recovery keys or a terminal prompt. The member
-    /// uses the authenticated HTTP confirmation flow after startup instead.
     #[tokio::test]
     async fn recovery_words_are_not_minted_at_startup_when_output_is_not_a_terminal() {
         let data = std::env::temp_dir().join(format!("loki-pair-words-{}", uuid::Uuid::new_v4()));
@@ -1219,8 +1400,6 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
-    /// An unreachable coordinator does not stop the member app: the local API serves an
-    /// unlocked profile and reports the failed registration, which keeps retrying.
     #[tokio::test]
     async fn the_local_api_serves_while_coordinator_registration_fails() {
         let data = std::env::temp_dir().join(format!("loki-pair-serve-{}", uuid::Uuid::new_v4()));
@@ -1260,7 +1439,6 @@ mod tests {
         }
         let reported = reported.expect("the failed registration is reported locally");
         assert!(reported.contains("registration challenge:"), "{reported}");
-        // The app still serves after the failed attempt; its retry loop keeps it registering.
         assert_eq!(get("/api/status").await.unwrap().status(), reqwest::StatusCode::OK);
     }
 
@@ -1308,7 +1486,7 @@ mod tests {
 
         for (native, pending, entries, expected_reads) in [
             (true, false, vec![matched.clone()], 0),
-            (false, true, vec![matched.clone()], 0), // Headless refuses as before, without repinning.
+            (false, true, vec![matched.clone()], 0),
             (true, true, vec![wrong_relay], 1),
             (true, true, vec![matched.clone(), matched], 2),
         ] {
@@ -1326,6 +1504,19 @@ mod tests {
             assert_eq!(data.join(RESTORE_PENDING).exists(), pending);
         }
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn connect_code_is_the_public_row_and_needs_a_lokisigner_listener() {
+        use base64::Engine;
+        let mut member = PublicMember { slot: 3, signing_pubkey: "01".repeat(32), relay_pubkey: "02".repeat(32),
+            advertise_url: String::new(), lokisigner_url: None };
+        assert_eq!(connect_code("https://wallet.example", &member), None);
+        member.lokisigner_url = Some("http://127.0.0.1:41227".into());
+        let code = connect_code("https://wallet.example", &member).unwrap();
+        let decoded: serde_json::Value = serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(code).unwrap()).unwrap();
+        assert_eq!(decoded, serde_json::json!({ "v": 1, "coordinator": "https://wallet.example", "slot": 3, "signing_pubkey": "01".repeat(32),
+            "relay_pubkey": "02".repeat(32), "lokisigner_url": "http://127.0.0.1:41227" }));
     }
 
     #[test]
@@ -1373,7 +1564,7 @@ mod tests {
                     match reply {
                         0 => member["lokisigner_url"] = body["lokisigner_url"].clone(),
                         1 => member["lokisigner_url"] = "http://127.0.0.1:3602".into(),
-                        _ => {} // An absent field must not be silently accepted either.
+                        _ => {}
                     }
                     Json(json!({"member": member}))
                 }

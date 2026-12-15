@@ -30,6 +30,9 @@ use crate::signer::secure_element::{file_binding, OpenError, SealedShare, Secure
 use crate::signer::Network;
 
 const META: &str = "signer.meta";
+const MAX_META_BYTES: u32 = 1024;
+// A 16-member checkpoint contains several bounded maps of DKG packets (≤66 KiB each).
+const MAX_SEALED_BYTES: u32 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
@@ -68,13 +71,15 @@ fn network_label(network: Network) -> &'static str {
 }
 
 impl SignerStore {
-    /// Create the data directory (owner-only) and its public metadata, once.
     pub fn create(
         dir: &Path,
         network: Network,
         vault: [u8; 32],
         member: u16,
     ) -> Result<Self, String> {
+        if !(1..=crate::member_state::MAX_MEMBERS).contains(&member) {
+            return Err("signer metadata: member".into());
+        }
         create_dir_private(dir).map_err(|e| format!("signer directory: {e}"))?;
         if file_exists(dir, META) {
             return Err("signer directory already holds a signer".into());
@@ -95,10 +100,9 @@ impl SignerStore {
         })
     }
 
-    /// Reopen an existing data directory from its public metadata.
     pub fn open(dir: &Path) -> Result<Self, String> {
         let meta: serde_json::Value = serde_json::from_slice(
-            &read_file(dir, META).map_err(|e| format!("signer metadata: {e}"))?,
+            &read_file(dir, META, Some(MAX_META_BYTES)).map_err(|e| format!("signer metadata: {e}"))?,
         )
         .map_err(|_| "signer metadata is not JSON")?;
         let network = match meta["network"].as_str() {
@@ -113,6 +117,7 @@ impl SignerStore {
         let member = meta["member"]
             .as_u64()
             .and_then(|m| u16::try_from(m).ok())
+            .filter(|m| (1..=crate::member_state::MAX_MEMBERS).contains(m))
             .ok_or("signer metadata: member")?;
         if meta["version"] != 1 {
             return Err("signer metadata: version".into());
@@ -145,7 +150,6 @@ impl SignerStore {
         file_binding(kind.name(), &self.vault, self.member)
     }
 
-    /// Seal and atomically replace one file.
     pub fn write(
         &self,
         se: &impl SecureElement,
@@ -153,19 +157,23 @@ impl SignerStore {
         epoch: u64,
         plaintext: &[u8],
     ) -> Result<(), String> {
-        let sealed = SealedShare::seal_bound(se, epoch, plaintext, &self.binding(kind))?;
-        replace_durable(&self.dir, &kind.file(), &sealed.to_bytes())
+        if plaintext.len() > MAX_SEALED_BYTES as usize {
+            return Err("signer plaintext exceeds its byte limit".into());
+        }
+        let sealed = SealedShare::seal_bound(se, epoch, plaintext, &self.binding(kind))?.to_bytes();
+        if sealed.len() > MAX_SEALED_BYTES as usize {
+            return Err("sealed signer file exceeds its byte limit".into());
+        }
+        replace_durable(&self.dir, &kind.file(), &sealed)
             .map_err(|e| format!("signer {} file: {e}", kind.name()))
     }
 
-    /// Open one file, or `None` if it does not exist. A file sealed for another type,
-    /// vault or member, or under another element, is an error.
     pub fn read(
         &self,
         se: &impl SecureElement,
         kind: FileKind,
     ) -> Result<Option<(u64, Zeroizing<Vec<u8>>)>, String> {
-        let raw = match read_file(&self.dir, &kind.file()) {
+        let raw = match read_file(&self.dir, &kind.file(), Some(MAX_SEALED_BYTES)) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("signer {} file: {e}", kind.name())),

@@ -17,13 +17,13 @@ crate-type = ["lib", "staticlib"]
 [dependencies]
 # The extracted dependency-clean signer core. loki-poc re-exports its modules.
 loki-signer-core   = { path = "loki-signer-core" }
-orchard            = { package = "zakura-orchard", version = "=2.2.0" }
-zcash_primitives   = { package = "zakura-primitives", version = "=2.2.0" }
-pczt               = { package = "zakura-pczt", version = "=0.1.0-rc4", features = ["orchard", "signer", "io-finalizer", "prover", "spend-finalizer", "tx-extractor", "zcp-builder"] }
-reddsa_frost       = { package = "zakura-reddsa", version = "=2.2.0", features = ["frost"] }
-frost-core         = { version = "=3.0.0", features = ["serialization"] }
+orchard            = { package = "zakura-orchard", version = "=7.0.0-rc.1" }
+zcash_primitives   = { package = "zakura-primitives", version = "=7.0.0-rc.1" }
+pczt               = { package = "zakura-pczt", version = "=0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries", rev = "baf6b11fcaec46606827bd251d0d29fc4ee477a3", features = ["orchard", "signer", "io-finalizer", "prover", "spend-finalizer", "tx-extractor", "zcp-builder"] }
+reddsa_frost       = { package = "zakura-reddsa-frost", version = "=7.0.0-rc.1" }
+reddsa             = { package = "zakura-reddsa", version = "=7.0.0-rc.1" }
 frost-rerandomized = { version = "=3.0.0", features = ["serialization"] }
-pasta_curves       = { package = "zakura-pasta-curves", version = "=2.2.0" }
+pasta_curves       = { package = "zakura-pasta-curves", version = "=7.0.0-rc.1" }
 group              = "0.14"
 incrementalmerkletree = "0.8.2"
 ff                 = "0.14"
@@ -56,12 +56,12 @@ base64             = "0.22"
 ciborium           = "0.2"
 serde_json         = "1"
 icu_properties     = "2" # Unicode format characters in native vault labels (already used by URL handling).
-zcash_address = { package = "zakura-address", version = "=2.2.0" }
-zip321             = { package = "zakura-zip321", version = "=2.2.0" }
-zcash_protocol = { package = "zakura-protocol", version = "=2.2.0" }
-zcash_client_backend = { package = "zakura-client-backend", version = "=0.1.0-rc7", features = ["orchard", "sync", "lightwalletd-tonic-transport", "lightwalletd-tonic-tls-webpki-roots"] }
-zcash_client_sqlite = { package = "zakura-client-sqlite", version = "=0.1.0-rc7", features = ["orchard"] }
-zcash_keys = { package = "zakura-keys", version = "=2.2.0", features = ["orchard", "unstable-frost"] }
+zcash_address = { package = "zakura-address", version = "=7.0.0-rc.1" }
+zip321             = { package = "zakura-zip321", version = "=7.0.0-rc.1" }
+zcash_protocol = { package = "zakura-protocol", version = "=7.0.0-rc.1" }
+zcash_client_backend = { package = "zakura-client-backend", version = "=0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries", rev = "baf6b11fcaec46606827bd251d0d29fc4ee477a3", features = ["orchard", "sync", "lightwalletd-tonic-transport", "lightwalletd-tonic-tls-webpki-roots"] }
+zcash_client_sqlite = { package = "zakura-client-sqlite", version = "=0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries", rev = "baf6b11fcaec46606827bd251d0d29fc4ee477a3", features = ["orchard"] }
+zcash_keys = { package = "zakura-keys", version = "=7.0.0-rc.1", features = ["orchard", "unstable-frost"] }
 rusqlite = { version = "=0.37.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 async-trait = "0.1"
 prost = "0.14"
@@ -80,12 +80,12 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 uuid = { version = "1", features = ["v4", "serde"] }
 serde = { version = "1", features = ["derive"] }
 xeddsa = "1"
-zcash_note_encryption = "0.4.2"
+zcash_note_encryption = { package = "zakura-note-encryption", version = "=7.0.0-rc.1" }
 # Only for the forbidden-pool tamper fixtures: these build a transparent / Sapling
 # PCZT component directly through the public `pczt::parse` constructors, which is the
 # only way to produce one (DeferredPcztBuilder has no transparent or Sapling methods).
-zcash_transparent = { package = "zakura-transparent", version = "=2.2.0" }
-sapling-crypto = { package = "zakura-sapling-crypto", version = "=2.2.0" }
+zcash_transparent = { package = "zakura-transparent", version = "=7.0.0-rc.1" }
+sapling-crypto = { package = "zakura-sapling-crypto", version = "=7.0.0-rc.1" }
 ciborium-io        = "0.2"
 
 [target.'cfg(unix)'.dependencies]
@@ -106,9 +106,36 @@ kdf-stats = []
 
 # Caller-supplied alpha is threaded into the spend before rk is derived.
 [patch.crates-io]
-bip32 = { path = "vendor/bip32-0.6.0-pre.1" }
 zakura-orchard = { path = "vendor/zakura-orchard" }
 zakura-primitives = { path = "vendor/zakura-primitives" }
+
+# No published wallet library (PCZT, client backend/SQLite) pairs with Common 7.0.0-rc.1, so they
+# come from wallet-libraries rev baf6b11 with its Common Git pins redirected to the published
+# release. Switch to crates.io when a compatible release ships.
+[patch."https://github.com/zakura-core/common.git"]
+zakura-orchard = { path = "vendor/zakura-orchard" }
+zakura-primitives = { path = "vendor/zakura-primitives" }
+zakura-address = "=7.0.0-rc.1"
+zakura-bellman = "=7.0.0-rc.1"
+zakura-bls12-381 = "=7.0.0-rc.1"
+zakura-equihash = "=7.0.0-rc.1"
+zakura-halo2-gadgets = "=7.0.0-rc.1"
+zakura-halo2-poseidon = "=7.0.0-rc.1"
+zakura-halo2-proofs = "=7.0.0-rc.1"
+zakura-jubjub = "=7.0.0-rc.1"
+zakura-keys = "=7.0.0-rc.1"
+zakura-note-encryption = "=7.0.0-rc.1"
+zakura-orchard-legacy = "=7.0.0-rc.1"
+zakura-pairing = "=7.0.0-rc.1"
+zakura-pasta-curves = "=7.0.0-rc.1"
+zakura-protocol = "=7.0.0-rc.1"
+zakura-reddsa = "=7.0.0-rc.1"
+zakura-redjubjub = "=7.0.0-rc.1"
+zakura-sapling-crypto = "=7.0.0-rc.1"
+zakura-sinsemilla = "=7.0.0-rc.1"
+zakura-transparent = "=7.0.0-rc.1"
+zakura-zip321 = "=7.0.0-rc.1"
+zakura-zcash-script = "=0.0.4-rc.1"
 
 [dependencies.loki-relay-client]
 path = "../communication/client"
@@ -151,6 +178,8 @@ version = "=0.10.9"
 # DkgState fixtures) that used to be same-crate. A dev-dependency enables `test-support`
 # only for the test build; a normal `cargo build` never compiles those helpers.
 loki-signer-core = { path = "loki-signer-core", features = ["test-support"] }
+# A fake lightwalletd (GetLightdInfo only) for the wrong-chain join test.
+tonic-prost = "0.14.6"
 
 # Dependencies (Argon2id, Pallas, halo2, ed25519, HPKE, SQLite) are optimized in dev
 # builds too; Loki's own crate keeps opt-level 0, debug assertions and fault injection.

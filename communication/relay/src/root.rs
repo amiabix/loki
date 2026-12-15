@@ -45,6 +45,19 @@ impl Root {
         Ok(self.signing_key.sign(&signed).to_bytes())
     }
 
+    pub(crate) fn sign_enrollment(&self, body: &[u8]) -> RelayResult<[u8; 64]> {
+        let signed = loki_relay_protocol::nonce::EnrollmentReceipt::signature_input(body)?;
+        Ok(self.signing_key.sign(&signed).to_bytes())
+    }
+    /// A keyed tag for a caller's address, so the root never stores the address itself.
+    pub(crate) fn source_tag(&self, address: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"Loki_Relay_EnrollSource_v1\0");
+        hash.update(self.signing_key.as_bytes());
+        hash.update(address);
+        hash.finalize().into()
+    }
     pub(crate) fn sign_challenge(&self, body: &[u8]) -> RelayResult<[u8; 64]> {
         let signed = loki_relay_protocol::challenge::signature_input(body)?;
         Ok(self.signing_key.sign(&signed).to_bytes())
@@ -163,7 +176,6 @@ impl Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
-        // Release explicitly when a spawned child temporarily inherits the descriptor.
         let _ = self._lock.unlock();
     }
 }

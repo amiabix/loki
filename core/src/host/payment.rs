@@ -1,5 +1,3 @@
-//! Hosted one-note payments. All wallet, frostd, proving, and broadcast work is blocking.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -12,13 +10,15 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use loki_relay_protocol::nonce::VaultRoster;
 use orchard::keys::FullViewingKey;
 use rand_core::{OsRng, RngCore};
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 use zcash_client_backend::proto::service::{BlockId, Empty, RawTransaction};
+use zcash_primitives::transaction::TxVersion;
 use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkUpgrade, Parameters},
     memo::MemoBytes,
@@ -52,12 +52,9 @@ use crate::{
 
 type Reply = (StatusCode, Json<Value>);
 
-/// What a replacement request replaces. It spends the same note, so at most one of the two is
-/// ever mined (`replace`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Replaces {
     attempt: String,
-    /// Cancel pays the note back to the vault; otherwise the request retries the same payment.
     cancel: bool,
 }
 
@@ -74,20 +71,14 @@ struct Payment {
     note_selection: Vec<String>,
     target_height: u32,
     expiry_height: u32,
-    /// The signing group: empty while the request is open to every member, then fixed by
-    /// the proposer to itself plus the first `threshold - 1` other members who approved.
     #[serde(default)]
     signers: Vec<u16>,
-    /// The transaction's real expiry, fixed by the proposer when signing starts and never
-    /// changed after: about seven days above its scanned tip, at most `expiry_height`, the
-    /// bound members approve. Outside the intent hash, like `signers`; sent with `start`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signing_expiry: Option<u32>,
     phase: String,
     session_id: Option<Uuid>,
     #[serde(default)]
     control_session_id: Option<Uuid>,
-    /// Members who approved, in the order their approvals arrived.
     #[serde(default)]
     approvals: Vec<u16>,
     #[serde(default)]
@@ -102,41 +93,44 @@ struct Payment {
     approval_requested: bool,
     #[serde(default)]
     approval_started: bool,
-    /// This member explicitly chose to send the final copy, independently of approval.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     broadcast_requested: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     txid: Option<String>,
-    /// Legacy txids may have come from a notice or from input-only attribution.
     #[serde(default)]
     tx_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     broadcast_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     signed_pczt: Option<String>,
-    /// Kept after settlement too: a reorg can make these exact bytes sendable again.
     #[serde(skip_serializing_if = "Option::is_none")]
     raw_tx: Option<String>,
-    /// The proposer sent every member its sealed copy of `raw_tx`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<u64>,
     #[serde(default)]
     copies_sent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaces: Option<Replaces>,
-    /// The mined spend on the current chain, when it isn't attributed to this attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaced_by: Option<String>,
-    /// The block that spent the input, whether or not this attempt is verified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mined_height: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure_reason: Option<FailureReason>,
+    /// Proposer only: members that acknowledged reading a final notice, keyed by the
+    /// notice class (see `final_notice`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    control_seen: BTreeMap<String, BTreeSet<u16>>,
+    /// Proposer only: the control session was closed after every member read it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    control_closed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum FailureReason { ApprovalTimeout, Refused, ShareDeadline }
+enum FailureReason { ApprovalTimeout, Refused, ShareDeadline, WitnessNotEnrolled, WitnessUnreachable }
 
 impl FailureReason {
     fn peer_end(self) -> ApprovalEnd {
@@ -144,6 +138,7 @@ impl FailureReason {
             Self::ApprovalTimeout => ApprovalEnd::PeerTimeout,
             Self::Refused => ApprovalEnd::PeerRefused,
             Self::ShareDeadline => ApprovalEnd::ShareDeadline,
+            Self::WitnessNotEnrolled | Self::WitnessUnreachable => ApprovalEnd::Failed,
         }
     }
 
@@ -152,7 +147,16 @@ impl FailureReason {
             Self::ApprovalTimeout => "Another member did not answer the payment request in time.",
             Self::Refused => "Another member refused the payment.",
             Self::ShareDeadline => "The signing round timed out waiting for members.",
+            Self::WitnessNotEnrolled => "A nonce witness hasn’t enrolled this vault’s signers. Ask the witness operator.",
+            Self::WitnessUnreachable => "A member’s signer couldn’t reach a nonce witness.",
         }
+    }
+
+    fn from_error(error: &str) -> Option<Self> {
+        use super::nonce_witness::{NOT_ENROLLED, UNREACHABLE};
+        if error.contains(NOT_ENROLLED) { Some(Self::WitnessNotEnrolled) }
+        else if error.contains(UNREACHABLE) { Some(Self::WitnessUnreachable) }
+        else { None }
     }
 }
 
@@ -164,7 +168,7 @@ fn record_peer_failure(p: &mut Payment, peer: u16, native: bool, body: &Value) {
     } else {
         format!("Member {peer} refused or failed to complete this signing attempt.")
     };
-    p.error = Some(format!("{reason} Any member can replace it with a request that spends the same note."));
+    p.error = Some(format!("{reason} Any member can replace it with a request that spends the same notes."));
 }
 
 pub(super) struct Vault<Fvk = FullViewingKey> {
@@ -235,8 +239,6 @@ fn save_payment(data: &Path, pass: &str, p: &Payment) -> Result<(), String> {
     eprintln!("payment {}: phase={} started={} error={}", p.attempt, p.phase, p.approval_started, p.error.is_some());
     Ok(())
 }
-/// Open this member's vault for scanning and signing. `vault.sealed` supplies public
-/// metadata; the viewing key comes from the device-bound signer store (`super::custody`).
 pub(super) fn load_vault(st: &AppState, data: &Path, pass: &str, vault: &str) -> Result<Vault, String> {
     load_vault_for_view(st, data, pass, vault, super::custody::VaultOpen::Read)
 }
@@ -279,7 +281,6 @@ fn load_vault_with<Fvk>(
         .ok_or("missing threshold")?
         .try_into()
         .map_err(|_| "invalid threshold")?;
-    // Re-stamp the profile identity to this vault's FROST slot (registration seals it at slot 1).
     let identity = super::ceremony::identity(data, pass, slot)?;
     let ak = hex32(required(&v, "group_ak")?)?;
     let public = frost::keys::PublicKeyPackage::deserialize(
@@ -317,7 +318,6 @@ fn load_vault_with<Fvk>(
     if peers.get(&slot) != Some(&identity.public()) {
         return Err("member relay identity mismatch".into());
     }
-    // shortcut: older Testnet seals scan from NU7; upgrade when migrating those vaults to stored birth checkpoints.
     let birth_height = v["birth_height"]
         .as_u64()
         .and_then(|n| u32::try_from(n).ok())
@@ -349,13 +349,23 @@ fn wallet(
     v: &Vault,
 ) -> Result<(VaultWallet, Lightwalletd, tokio::runtime::Runtime), String> {
     let rt = runtime()?;
-    let (w, client) = rt.block_on(async {
+    let started = std::time::Instant::now();
+    let (mut w, client) = rt.block_on(async {
         tokio::select! {
             biased;
             _ = st.wait_for_stop() => Err("profile is locked".into()),
             result = scan_wallet(data, pass, vault, v, url(st)?) => result,
         }
+    }).inspect_err(|error| {
+        eprintln!("[verbose] vault {}: lightwalletd scan failed after {} ms: {error}", &vault[..8.min(vault.len())], started.elapsed().as_millis());
+        if !st.is_stopping() { native_event!(st, Event::WalletSyncFailed) }
     })?;
+    eprintln!("[verbose] vault {}: lightwalletd scan done in {} ms", &vault[..8.min(vault.len())], started.elapsed().as_millis());
+    match w.received() {
+        Ok(received) => { if let Ok(mut all) = st.received.lock() { all.insert(vault.to_owned(), received); } }
+        Err(error) => eprintln!("[verbose] vault {}: {error}", &vault[..8.min(vault.len())]),
+    }
+    native_event!(st, Event::WalletSynced);
     Ok((w, client, rt))
 }
 
@@ -391,22 +401,20 @@ async fn scan_wallet(data: &Path, pass: &str, vault: &str, v: &Vault, url: &str)
     }
     let birthday = zcash_client_backend::data_api::AccountBirthday::from_treestate(prior, None)
         .map_err(|e| format!("parse birth tree state: {e}"))?;
-    let mut w = VaultWallet::open(
-        &member_dir(data, vault)?.path().join("wallet.sqlite"),
+    let w = VaultWallet::open_and_sync(
+        member_dir(data, vault)?.path(),
         v.network,
         &v.fvk,
         &birthday,
         pass,
-    )?;
-    w.sync_from_provider(&mut client, &birthday, url).await?;
+        &mut client,
+        url,
+    ).await?;
     Ok((w, client))
 }
 fn relay_login(identity: &Identity) -> Result<FrostdLoginKey, String> {
     let raw = Zeroizing::new(identity.to_secret_bytes());
     let secret: [u8; 32] = raw[34..].try_into().map_err(|_| "identity secret length")?;
-    // Log in to the relay with the member's own X25519 key, so its relay address matches the
-    // encryption pubkey the roster already maps it to. (A dedicated login key is a later
-    // hardening; here reuse keeps the roster addressing unchanged.)
     Ok(FrostdLoginKey::from_secret_bytes(secret))
 }
 
@@ -415,8 +423,6 @@ pub(super) fn relay(identity: &Identity, url: &str) -> Result<FrostdTransport, S
 }
 
 pub(super) fn payment_relay(st: &AppState, identity: &Identity, failure_notice: bool) -> Result<FrostdTransport, String> {
-    // Only refusal cleanup may use the relay during shutdown. Bound the whole submission
-    // (including login and every recipient), never waiting for a peer to receive it.
     let (stop, deadline) = if st.config.native && failure_notice {
         (None, Some(tokio::time::Instant::now() + Duration::from_secs(3)))
     } else {
@@ -426,18 +432,71 @@ pub(super) fn payment_relay(st: &AppState, identity: &Identity, failure_notice: 
         .map_err(|e| e.to_string())
 }
 
-/// Checks a candidate or signed PCZT against the reviewed terms; returns its sighash.
+pub(super) struct CachedRelay {
+    transport: Option<FrostdTransport>,
+    logged_in: std::time::Instant,
+}
+
+impl Drop for CachedRelay {
+    fn drop(&mut self) {
+        if let Some(transport) = self.transport.take() { transport.close_in_background(); }
+    }
+}
+
+const RELAY_LOGIN_FOR: Duration = Duration::from_secs(45 * 60);
+
+struct RelayLease<'a> {
+    st: &'a AppState,
+    key: [u8; 32],
+    relay: CachedRelay,
+}
+
+impl<'a> RelayLease<'a> {
+    fn take(st: &'a AppState, identity: &Identity) -> Result<Self, String> {
+        let key = relay_login(identity)?.peer().0;
+        let cached = st.relays.lock().map_err(|e| e.to_string())?.remove(&key)
+            .filter(|relay| relay.logged_in.elapsed() < RELAY_LOGIN_FOR);
+        let relay = match cached {
+            Some(relay) => relay,
+            None => {
+                let transport = payment_relay(st, identity, false)?;
+                debug_assert_eq!(transport.login_peer(), key);
+                CachedRelay { transport: Some(transport), logged_in: std::time::Instant::now() }
+            }
+        };
+        Ok(Self { st, key, relay })
+    }
+
+    fn transport(&self) -> &FrostdTransport {
+        self.relay.transport.as_ref().expect("a leased relay holds its transport")
+    }
+
+    fn transport_mut(&mut self) -> &mut FrostdTransport {
+        self.relay.transport.as_mut().expect("a leased relay holds its transport")
+    }
+
+    fn keep(self) {
+        if self.st.is_stopping() { return; }
+        if let Ok(mut relays) = self.st.relays.lock() { relays.insert(self.key, self.relay); }
+    }
+}
+
+/// The consensus branch at the payment's target height, and the transaction version the
+/// deferred PCZT builder uses in it (V6 from NU6.3 through NU8; ZIP 248 keeps V7 for
+/// transactions that need it).
+fn tx_era(network: VaultNetwork, p: &Payment) -> (BranchId, TxVersion) {
+    let branch = BranchId::for_height(&network, BlockHeight::from_u32(p.target_height));
+    (branch, TxVersion::suggested_for_branch(branch))
+}
+
 fn review_candidate(bytes: &[u8], payment: &Payment, vault: &Vault) -> Result<[u8; 32], SignerError> {
     let parsed = pczt::Pczt::parse(bytes).map_err(|e| format!("candidate: {e:?}"))?;
-    if *parsed.global().tx_version() != zcash_protocol::constants::V6_TX_VERSION
+    let (branch, _) = tx_era(vault.network, payment);
+    if !crate::candidate::has_builder_tx_version(parsed.global())
         || !parsed.transparent().inputs().is_empty() || !parsed.transparent().outputs().is_empty()
         || !parsed.sapling().spends().is_empty() || !parsed.sapling().outputs().is_empty()
         || !parsed.orchard().actions().is_empty()
-        || *parsed.global().consensus_branch_id()
-        != u32::from(BranchId::for_height(
-            &vault.network,
-            BlockHeight::from_u32(payment.target_height),
-        ))
+        || *parsed.global().consensus_branch_id() != u32::from(branch)
         || *parsed.global().expiry_height() != tx_expiry(payment)
     {
         return Err(SignerError::Other("candidate network or expiry differs from reviewed intent".into()));
@@ -466,9 +525,6 @@ fn review_candidate(bytes: &[u8], payment: &Payment, vault: &Vault) -> Result<[u
     crate::signer::wysiwys::checked_sighash_of_pczt(bytes, &vault.fvk)
 }
 
-/// A member's check of the proposer's sealed copy: the signed PCZT passes the review a signer
-/// runs against this member's own copy of the terms, and the transaction carries exactly its
-/// effects (the same sighash), the reviewed expiry and the announced txid.
 fn check_signed_copy(
     p: &Payment,
     v: &Vault,
@@ -481,16 +537,14 @@ fn check_signed_copy(
     if pinned.is_some_and(|hash| hash != sighash) {
         return Err("signed transaction differs from the locally reviewed candidate".into());
     }
-    check_final_transaction(p, raw, txid, sighash)
+    check_final_transaction(v.network, p, raw, txid, sighash)
 }
 
-fn check_final_transaction(p: &Payment, mut raw: &[u8], txid: &str, sighash: [u8; 32]) -> Result<(), String> {
-    let tx = zcash_primitives::transaction::Transaction::read(
-        &mut raw,
-        BranchId::Nu7,
-    )
-    .map_err(|e| format!("signed transaction: {e}"))?;
-    if !raw.is_empty() || tx.version() != zcash_primitives::transaction::TxVersion::V6
+fn check_final_transaction(network: VaultNetwork, p: &Payment, mut raw: &[u8], txid: &str, sighash: [u8; 32]) -> Result<(), String> {
+    let (branch, version) = tx_era(network, p);
+    let tx = zcash_primitives::transaction::Transaction::read(&mut raw, branch)
+        .map_err(|e| format!("signed transaction: {e}"))?;
+    if !raw.is_empty() || tx.version() != version || tx.consensus_branch_id() != branch
         || tx.txid().to_string() != txid
         || u32::from(tx.expiry_height()) != tx_expiry(p)
         || finalized_sighash(&tx)? != sighash
@@ -500,7 +554,6 @@ fn check_final_transaction(p: &Payment, mut raw: &[u8], txid: &str, sighash: [u8
     verify_ironwood_authorization(&tx, sighash)
 }
 
-/// A proposer can send the valid copy before or after any of the status hints.
 fn accept_signed_copy(p: &mut Payment, v: &Vault, body: &Value, expiry: Option<u32>, pinned: Option<[u8; 32]>) -> Result<(), String> {
     let txid = body["txid"].as_str().ok_or("missing txid")?;
     let raw = body["raw_tx"].as_str().ok_or("missing transaction")?;
@@ -516,7 +569,6 @@ fn accept_signed_copy(p: &mut Payment, v: &Vault, body: &Value, expiry: Option<u
     check_signed_copy(&fixed, v, &pczt, &hex::decode(raw).map_err(|e| e.to_string())?, txid, pinned)?;
     p.signing_expiry = expiry;
     if !p.tx_verified && matches!(p.phase.as_str(), "confirmed" | "replaced") {
-        // The old chain attribution used unverified identity; re-scan it.
         p.phase = "awaiting_verification".into();
     } else if !settled(p) || p.phase == "cancelled" {
         p.phase = if p.broadcast_hint.as_deref() == Some(txid) { "broadcast" } else { "signed" }.into();
@@ -528,13 +580,12 @@ fn accept_signed_copy(p: &mut Payment, v: &Vault, body: &Value, expiry: Option<u
     Ok(())
 }
 
-/// The payment terms every member reviews. The signing group is not part of them: any member
-/// may approve, and the group is fixed later (`signing_group`, `check_signers`).
 fn check_intent(p: &Payment, v: &Vault) -> Result<(), String> {
     hex32(&p.vault)?;
     hex32(&p.attempt)?;
     if !v.peers.contains_key(&p.proposer)
-        || p.note_selection.len() != 1
+        || p.note_selection.is_empty()
+        || p.note_selection.len() > MAX_INPUTS
         || p.amount_zat == 0
         || p.expiry_height <= p.target_height
         || p.expiry_height > draft_expiry(p.target_height.saturating_add(2), v.network)?
@@ -546,7 +597,10 @@ fn check_intent(p: &Payment, v: &Vault) -> Result<(), String> {
     MemoBytes::from_bytes(p.memo.as_bytes()).map_err(|e| format!("memo: {e:?}"))?;
     Zatoshis::from_u64(p.amount_zat).map_err(|e| format!("amount: {e:?}"))?;
     Zatoshis::from_u64(p.change_zat).map_err(|e| format!("change: {e:?}"))?;
-    hex32(&p.note_selection[0])?;
+    let inputs = input_nullifiers(p)?;
+    if inputs.iter().enumerate().any(|(i, n)| inputs[..i].contains(n)) {
+        return Err("payment spends one note twice".into());
+    }
     if let Some(r) = &p.replaces {
         hex32(&r.attempt)?;
     }
@@ -558,9 +612,27 @@ fn check_intent(p: &Payment, v: &Vault) -> Result<(), String> {
     }
     Ok(())
 }
-/// A replacement spends the note of the payment it replaces, and a Retry keeps its terms. A
-/// member that holds the replaced payment checks that; one that never saw it relies on the
-/// candidate review alone.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn created_at(data: &Path, p: &Payment) -> Option<u64> {
+    p.created_at.or_else(|| {
+        let file = payment_dir(data, &p.vault).ok()?.path().join(format!("{}.json", p.attempt));
+        let created = std::fs::metadata(file).ok()?.created().ok()?;
+        created.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+    })
+}
+
+fn input_nullifiers(p: &Payment) -> Result<Vec<[u8; 32]>, String> {
+    p.note_selection.iter().map(|n| hex32(n)).collect()
+}
+
+fn spend_refs(p: &Payment) -> Result<Vec<CandidateRef>, String> {
+    let (vault_id, attempt) = (hex32(&p.vault)?, hex32(&p.attempt)?);
+    Ok((0..p.note_selection.len()).map(|spend| crate::signer::hosted_spend_ref(vault_id, attempt, spend)).collect())
+}
+
 fn check_replacement(data: &Path, pass: &str, v: &Vault, p: &Payment) -> Result<(), String> {
     let Some(r) = &p.replaces else { return Ok(()) };
     let Ok(old) = read_payment(data, pass, &p.vault, &r.attempt) else { return Ok(()) };
@@ -575,8 +647,6 @@ fn check_replacement(data: &Path, pass: &str, v: &Vault, p: &Payment) -> Result<
     }
     Ok(())
 }
-/// A fixed signing group: exactly `threshold` distinct vault members, led by the proposer
-/// (the coordinator sends the randomizer to the first signer, who builds the candidate).
 fn check_signers(p: &Payment, v: &Vault) -> Result<(), String> {
     let distinct: BTreeSet<_> = p.signers.iter().collect();
     if p.signers.len() != usize::from(v.threshold)
@@ -588,8 +658,6 @@ fn check_signers(p: &Payment, v: &Vault) -> Result<(), String> {
     }
     Ok(())
 }
-/// The proposer plus the first `threshold - 1` other members whose approvals arrived, once
-/// the proposer has approved too; `None` while fewer than `threshold` members approved.
 fn signing_group(p: &Payment, v: &Vault) -> Option<Vec<u16>> {
     if !p.approvals.contains(&p.proposer) {
         return None;
@@ -614,7 +682,6 @@ fn members(v: &Vault<impl Sized>) -> Vec<u16> {
 }
 fn public_intent(p: &Payment) -> Value {
     let mut intent = json!({"attempt":p.attempt,"vault":p.vault,"proposer":p.proposer,"recipient":p.recipient,"amount_zat":p.amount_zat,"memo":p.memo,"fee_zat":p.fee_zat,"change_zat":p.change_zat,"note_selection":p.note_selection,"target_height":p.target_height,"expiry_height":p.expiry_height,"signers":p.signers,"phase":p.phase,"session_id":p.session_id,"control_session_id":p.control_session_id});
-    // Only replacements carry the key, so every other intent (and its hash) is unchanged.
     if let Some(r) = &p.replaces {
         intent["replaces"] = json!(r);
     }
@@ -627,15 +694,13 @@ fn public_intent(p: &Payment) -> Value {
     intent
 }
 const UNAVAILABLE: &str = "payment session unavailable";
-const ENOUGH_APPROVED: &str = "enough members already approved this payment";
+pub(super) const ENOUGH_APPROVED: &str = "enough members already approved this payment";
+pub(super) const REPEATED_APPROVAL: &str = "invalid or repeated payment approval; replace a failed attempt instead";
 const APPROVAL_TIMED_OUT: &str = "Payment approval timed out: the member did not answer in time.";
 
-/// The transaction's expiry height: the one fixed when signing started, else the approved bound.
 fn tx_expiry(p: &Payment) -> u32 {
     p.signing_expiry.unwrap_or(p.expiry_height)
 }
-/// About seven days (8,064 blocks) above `tip`, rounded up to a multiple of 1,152 as drafts
-/// are, and never above the approved bound.
 fn signing_expiry(tip: u32, bound: u32) -> Result<u32, String> {
     Ok(tip
         .checked_add(8_064)
@@ -646,17 +711,11 @@ fn signing_expiry(tip: u32, bound: u32) -> Result<u32, String> {
         .min(bound))
 }
 
-/// Whether this member's app approves `p` by itself: `p` retries (not cancels) a payment this
-/// member approved on this device, with the same recipient, amount, memo, fee, change and note,
-/// and an expiry bound no later than the one approved. Both spend the same note, so at most one
-/// is ever mined, whoever proposed either. A member whose signer refused that payment
-/// approves the retry by hand again, so the retry is not sent back to a signer that said no.
 fn approved_before(data: &Path, pass: &str, v: &Vault, p: &Payment) -> bool {
     let Some(r) = p.replaces.as_ref().filter(|r| !r.cancel) else { return false };
     payment_dir(data, &p.vault).is_ok_and(|dir| !dir.exists(&refused_file(&r.attempt)))
         && read_payment(data, pass, &p.vault, &r.attempt).is_ok_and(|earlier| repeats(&earlier, p, v.slot))
 }
-/// Marks that this member's signer refused the attempt (`payment_approval`).
 fn refused_file(attempt: &str) -> String {
     format!("{attempt}.refused")
 }
@@ -672,11 +731,6 @@ fn repeats(earlier: &Payment, p: &Payment, slot: u16) -> bool {
         && earlier.note_selection == p.note_selection
         && p.expiry_height <= earlier.expiry_height
 }
-/// An approval carries over only from a payment whose signing went ahead as far as this member
-/// knows, and that is not settled. The proposer marks `approval_started` before its `start`
-/// notice and cannot cancel after it; a co-signer learns the group only from that notice. A
-/// request cancelled before signing never gets there, and one this member still holds as an
-/// open request may have a cancel notice it has not read yet.
 fn signing_went_ahead(earlier: &Payment, slot: u16) -> bool {
     let started = earlier.approval_started || earlier.proposer != slot && !earlier.signers.is_empty();
     started
@@ -686,12 +740,10 @@ fn signing_went_ahead(earlier: &Payment, slot: u16) -> bool {
         )
 }
 
-/// No longer being tracked as an in-flight payment on this device.
 fn settled(p: &Payment) -> bool {
     matches!(p.phase.as_str(), "confirmed" | "replaced" | "spent_unverified" | "cancelled" | "expired" | "dismissed")
 }
 
-/// This member holds the signed transaction and may send it, or send it again.
 fn can_send(p: &Payment) -> bool {
     matches!(p.phase.as_str(), "signed" | "broadcast") && p.tx_verified && p.raw_tx.is_some()
 }
@@ -704,13 +756,8 @@ fn reported_phase(p: &Payment) -> &str {
     }
 }
 
-/// How long a payment past its approvals may show no progress before members may replace it.
 const STUCK_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// A payment that cannot finish on its own as far as this member can tell, so any member may
-/// replace it by spending the same note: its round failed, or it has not changed for
-/// `STUCK_AFTER` (its proposer may have stopped, or its transaction was dropped). A proposer's
-/// request that it can still cancel for free, and one already being replaced, are not offered.
 fn stuck(data: &Path, v: &Vault, p: &Payment, all: &[Payment]) -> Result<bool, String> {
     if settled(p)
         || matches!(p.phase.as_str(), "draft" | "discarding")
@@ -736,7 +783,6 @@ fn control_context(vault: &str, session: Uuid, a: u16, b: u16) -> Result<Session
     Ok(SessionContext::control(hex32(vault)?, session, a, b))
 }
 
-/// Binds approvals to the payment terms, not to the signing group fixed after them.
 fn intent_hash(p: &Payment) -> String {
     let mut intent = public_intent(p);
     intent.as_object_mut().unwrap().remove("phase");
@@ -763,7 +809,18 @@ fn send_control_inner(st: &AppState, v: &Vault<impl Sized>, p: &Payment, kind: &
     let session = p
         .control_session_id
         .ok_or("missing payment control session; create a fresh payment")?;
-    let mut tx = payment_relay(st, &v.identity, kind == "failed")?;
+    if kind == "failed" {
+        return send_control_on(&mut payment_relay(st, &v.identity, true)?, v, p, kind, slots, session);
+    }
+    let mut lease = RelayLease::take(st, &v.identity)?;
+    send_control_on(lease.transport_mut(), v, p, kind, slots, session)?;
+    lease.keep();
+    Ok(())
+}
+
+fn send_control_on(tx: &mut FrostdTransport, v: &Vault<impl Sized>, p: &Payment, kind: &str, slots: &[u16],
+    session: Uuid,
+) -> Result<(), String> {
     let ch = tx.join(session).map_err(|e| e.to_string())?;
     for slot in slots.iter().copied().filter(|s| *s != v.slot) {
         let peer = v.peers.get(&slot).ok_or("unknown control recipient")?;
@@ -774,8 +831,6 @@ fn send_control_inner(st: &AppState, v: &Vault<impl Sized>, p: &Payment, kind: &
             if let Some(reason) = p.failure_reason { body["failure_reason"] = json!(reason); }
         }
         if kind == "signed" {
-            // The copy each member checks and keeps: the signed PCZT carries the openings of
-            // the terms, the transaction is what goes on chain.
             body["pczt"] = json!(p.signed_pczt.as_deref().ok_or("missing signed PCZT")?);
             body["raw_tx"] = json!(p.raw_tx.as_deref().ok_or("missing raw transaction")?);
         }
@@ -788,7 +843,93 @@ fn send_control_inner(st: &AppState, v: &Vault<impl Sized>, p: &Payment, kind: &
     Ok(())
 }
 
-// Only roster-owned control sessions are drained. Signing sessions have ephemeral owners.
+/// Groups the proposer's final notices by what they settle; `broadcast` and `confirmed`
+/// both report the sent transaction.
+fn final_notice(kind: &str) -> Option<&'static str> {
+    match kind {
+        "cancelled" => Some("cancelled"),
+        "failed" => Some("failed"),
+        "broadcast" | "confirmed" => Some("sent"),
+        _ => None,
+    }
+}
+
+/// The final notice class the proposer has sent for good, if it will send nothing else on
+/// the control session. A failed payment that can still be discarded may yet send
+/// `cancelled`, so it stays open.
+fn proposer_final(data: &Path, p: &Payment) -> Option<&'static str> {
+    match p.phase.as_str() {
+        "cancelled" => Some("cancelled"),
+        "failed" if discardable(data, p).is_err() => Some("failed"),
+        "broadcast" | "confirmed" | "replaced" | "expired" if p.tx_verified && p.copies_sent => Some("sent"),
+        _ => None,
+    }
+}
+
+/// Own control sessions every other member has acknowledged reading to the end.
+fn read_control_sessions(data: &Path, v: &Vault, payments: &[Payment]) -> Vec<(String, Uuid)> {
+    payments.iter()
+        .filter(|p| p.proposer == v.slot && !p.control_closed)
+        .filter_map(|p| {
+            let session = p.control_session_id?;
+            let seen = p.control_seen.get(proposer_final(data, p)?)?;
+            v.peers.keys().all(|id| *id == v.slot || seen.contains(id)).then(|| (p.attempt.clone(), session))
+        })
+        .collect()
+}
+
+fn close_read_sessions(st: &AppState, data: &Path, pass: &str, v: &Vault, vault: &str, due: Vec<(String, Uuid)>,
+) -> Result<(), String> {
+    if due.is_empty() { return Ok(()); }
+    let mut lease = RelayLease::take(st, &v.identity)?;
+    for (attempt, session) in due {
+        if st.is_stopping() { return Err("profile is locked".into()); }
+        // One session that keeps failing to close must not block the others in this round.
+        if let Err(e) = close_if_present(lease.transport_mut(), session) {
+            eprintln!("payment {attempt}: frostd close of control session {session} failed: {e}");
+            continue;
+        }
+        let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+        let mut p = read_payment(data, pass, vault, &attempt)?;
+        if p.control_session_id == Some(session) && !p.control_closed {
+            p.control_closed = true;
+            save_payment(data, pass, &p)?;
+        }
+        eprintln!("payment {attempt}: frostd closed control session {session} after every member read it");
+    }
+    lease.keep();
+    Ok(())
+}
+
+/// Tells the proposer this member has applied its final `notice`, so the proposer can close
+/// the control session once everyone has. Sealed like any other control notice.
+fn send_seen(st: &AppState, v: &Vault, p: &Payment, notice: &str) -> Result<(), String> {
+    let session = p.control_session_id.ok_or("missing payment control session")?;
+    let owner = v.peers.get(&p.proposer).ok_or("unknown control recipient")?;
+    let body = json!({"kind":"seen","notice":notice,"hash":intent_hash(p),"intent":public_intent(p)});
+    let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    let context = control_context(&p.vault, session, v.slot, p.proposer)?;
+    let sealed = SealedPeer::seal(&v.identity, owner, &context, MessageKind::PeerReply, &body)?;
+    let mut lease = RelayLease::take(st, &v.identity)?;
+    let tx = lease.transport_mut();
+    let ch = tx.join(session).map_err(|e| e.to_string())?;
+    tx.send(&ch, &[Peer(owner.encryption)], &Outbound::Peer(sealed)).map_err(|e| e.to_string())?;
+    lease.keep();
+    eprintln!("payment {}: frostd sent seen {notice} to member {} (control session {session})", p.attempt, p.proposer);
+    Ok(())
+}
+
+/// Matches a member's acknowledgement to the proposer's payment. Discarding clears the
+/// proposer's signing session id after its `cancelled` notice went out, possibly before the
+/// phase is saved as `cancelled` (e.g. the discard's wallet scan failed). Acks are kept per
+/// notice kind, so matching without the cleared id cannot count toward another outcome.
+fn seen_matches(p: &Payment, incoming: &Payment) -> bool {
+    if p.session_id.is_none() {
+        return intent_hash(&Payment { session_id: incoming.session_id, ..p.clone() }) == intent_hash(incoming);
+    }
+    intent_hash(p) == intent_hash(incoming)
+}
+
 fn sync_control(st: &AppState, data: &Path, pass: &str, vault: &str, v: &Vault) -> Result<(), String> {
     sync_control_inner(st, data, pass, vault, v, None).inspect_err(|_| {
         eprintln!("vault {vault}: frostd control receive error");
@@ -798,32 +939,174 @@ fn sync_control(st: &AppState, data: &Path, pass: &str, vault: &str, v: &Vault) 
 fn sync_control_inner(st: &AppState, data: &Path, pass: &str, vault: &str, v: &Vault,
     target: Option<(&FrostdTransport, &Payment)>,
 ) -> Result<(), String> {
-    let transport;
+    let lock = control_receiver(st, vault)?;
+    let Ok(_receiving) = lock.try_lock() else { return Ok(()) };
+    let (batches, fetch_error) = fetch_control(st, vault, v, target, &BTreeSet::new());
+    apply_received(st, data, pass, vault, v, batches)?;
+    fetch_error.map_or(Ok(()), Err)
+}
+
+/// Sessions this member no longer needs to read. The proposer keeps reading its own until it
+/// closes them, to collect the members' acknowledgements.
+fn final_control_sessions(payments: &[Payment], slot: u16) -> BTreeSet<Uuid> {
+    let live: BTreeSet<Uuid> = payments.iter()
+        .filter(|p| {
+            !(matches!(p.phase.as_str(), "confirmed" | "replaced") && p.tx_verified)
+                || p.proposer == slot && !p.control_closed
+        })
+        .filter_map(|p| p.control_session_id)
+        .collect();
+    payments.iter()
+        .filter_map(|p| p.control_session_id)
+        .filter(|session| !live.contains(session))
+        .collect()
+}
+
+fn control_owner(v: &Vault, participants: &[[u8; 32]], owner: [u8; 32]) -> Option<u16> {
+    let proposer = v.peers.values().find(|p| p.encryption == owner)?;
+    (participants.len() == v.peers.len()
+        && participants.contains(&v.identity.public().encryption)
+        && participants.contains(&owner)
+        && participants.iter().all(|k| v.peers.values().any(|p| &p.encryption == k)))
+        .then_some(proposer.id)
+}
+
+fn control_receiver(st: &AppState, vault: &str) -> Result<Arc<std::sync::Mutex<()>>, String> {
+    Ok(st.control_receivers.lock().map_err(|e| e.to_string())?.entry(vault.to_owned()).or_default().clone())
+}
+
+struct ControlBatch {
+    session: Uuid,
+    proposer: u16,
+    messages: Vec<Pending>,
+}
+
+pub(super) struct Pending {
+    message: crate::transport::Incoming,
+    tried: BTreeSet<String>,
+    at: std::time::Instant,
+}
+
+impl Pending {
+    fn new(message: crate::transport::Incoming) -> Self {
+        Self { message, tried: BTreeSet::new(), at: std::time::Instant::now() }
+    }
+}
+
+pub(super) struct Stashed {
+    session: Uuid,
+    pending: Pending,
+}
+
+const STASH_TTL: Duration = Duration::from_secs(600);
+const STASH_MAX: usize = 1024;
+
+fn stash(st: &AppState, vault: &str, session: Uuid, unopened: Vec<Pending>) {
+    let Ok(mut stash) = st.control_stash.lock() else { return };
+    for mut pending in unopened {
+        pending.tried.insert(vault.to_owned());
+        if stash.len() >= STASH_MAX { stash.remove(0); }
+        stash.push(Stashed { session, pending });
+    }
+}
+
+fn take_stashed(st: &AppState, vault: &str) -> Vec<ControlBatch> {
+    let Ok(mut stash) = st.control_stash.lock() else { return Vec::new() };
+    stash.retain(|s| s.pending.at.elapsed() < STASH_TTL);
+    let owners: Vec<Option<u16>> = {
+        let Ok(known) = st.control_sessions.lock() else { return Vec::new() };
+        stash.iter().map(|s| known.get(&(vault.to_owned(), s.session)).copied().flatten()).collect()
+    };
+    let mut batches: Vec<ControlBatch> = Vec::new();
+    let mut keep = Vec::new();
+    for (s, owner) in stash.drain(..).zip(owners) {
+        match owner {
+            Some(proposer) if !s.pending.tried.contains(vault) => {
+                match batches.iter_mut().find(|b| b.session == s.session) {
+                    Some(batch) => batch.messages.push(s.pending),
+                    None => batches.push(ControlBatch { session: s.session, proposer, messages: vec![s.pending] }),
+                }
+            }
+            _ => keep.push(s),
+        }
+    }
+    *stash = keep;
+    batches
+}
+
+fn apply_received(st: &AppState, data: &Path, pass: &str, vault: &str, v: &Vault, batches: Vec<ControlBatch>) -> Result<(), String> {
+    let mut all = take_stashed(st, vault);
+    all.extend(batches);
+    let mut unopened = Vec::new();
+    let result = apply_control(st, data, pass, vault, v, all, &mut unopened);
+    for (session, pending) in unopened { stash(st, vault, session, vec![pending]); }
+    result
+}
+
+fn fetch_control(st: &AppState, vault: &str, v: &Vault, target: Option<(&FrostdTransport, &Payment)>,
+    skip: &BTreeSet<Uuid>,
+) -> (Vec<ControlBatch>, Option<String>) {
+    let mut batches = Vec::new();
+    let mut lease = None;
     let (tx, sessions) = if let Some((tx, p)) = target {
-        // This mailbox and its roster owner were authenticated when the terms were stored.
-        (tx, vec![p.control_session_id.ok_or("missing payment control session")?])
+        let Some(session) = p.control_session_id else { return (batches, Some("missing payment control session".into())) };
+        (tx, vec![session])
     } else {
-        transport = payment_relay(st, &v.identity, false)?;
-        (&transport, transport.list_sessions().map_err(|e| e.to_string())?)
+        let tx = match RelayLease::take(st, &v.identity) {
+            Ok(relay) => lease.insert(relay).transport(),
+            Err(e) => return (batches, Some(e)),
+        };
+        match tx.list_sessions() {
+            Ok(sessions) => {
+                if let Ok(mut known) = st.control_sessions.lock() {
+                    known.retain(|(id, session), _| id != vault || sessions.contains(session));
+                }
+                (tx, sessions)
+            }
+            Err(e) => return (batches, Some(e.to_string())),
+        }
     };
     for session in sessions {
-        if st.is_stopping() { return Err("profile is locked".into()); }
+        if st.is_stopping() { return (batches, Some("profile is locked".into())); }
         let (proposer, timeout) = if let Some((_, p)) = target {
             (p.proposer, Duration::from_secs(2))
         } else {
-            let Ok((participants, Some(owner))) = tx.session_details(session) else { continue };
-            let Some(proposer) = v.peers.values().find(|p| p.encryption == owner) else { continue };
-            if participants.len() != v.peers.len()
-                || !participants.contains(&v.identity.public().encryption)
-                || !participants.contains(&owner)
-                || !participants.iter().all(|k| v.peers.values().any(|p| &p.encryption == k))
-            {
-                continue;
-            }
-            (proposer.id, Duration::from_secs(30))
+            if skip.contains(&session) { continue; }
+            let key = (vault.to_owned(), session);
+            let known = st.control_sessions.lock().ok().and_then(|known| known.get(&key).copied());
+            let owner = match known {
+                Some(owner) => owner,
+                None => {
+                    let Ok((participants, owner)) = tx.session_details(session) else { continue };
+                    let owner = owner.and_then(|owner| control_owner(v, &participants, owner));
+                    if let Ok(mut known) = st.control_sessions.lock() { known.insert(key, owner); }
+                    owner
+                }
+            };
+            let Some(proposer) = owner else { continue };
+            (proposer, Duration::from_secs(30))
         };
-        let batch = tx.recv_control_bounded(session, timeout).map_err(|e| e.to_string())?;
-        for msg in batch {
+        match tx.recv_control_bounded(session, timeout) {
+            Ok(messages) => batches.push(ControlBatch { session, proposer, messages: messages.into_iter().map(Pending::new).collect() }),
+            Err(e) => return (batches, Some(e.to_string())),
+        }
+    }
+    if let Some(lease) = lease { lease.keep(); }
+    (batches, None)
+}
+
+fn apply_control(st: &AppState, data: &Path, pass: &str, vault: &str, v: &Vault, batches: Vec<ControlBatch>,
+    unopened: &mut Vec<(Uuid, Pending)>,
+) -> Result<(), String> {
+    // Acknowledged only after every notice in this pass is durably applied.
+    let mut acks = BTreeMap::new();
+    // A proposer re-sends its notice while it waits, so a member back from a lock can drain
+    // hundreds of copies at once; log each (attempt, kind, member) once per pass.
+    let mut logged = std::collections::HashSet::new();
+    for ControlBatch { session, proposer, messages } in batches {
+        if st.is_stopping() { return Err("profile is locked".into()); }
+        for pending in messages {
+            let msg = &pending.message;
             let Some(peer) = v
                 .peers
                 .values()
@@ -833,6 +1116,7 @@ fn sync_control_inner(st: &AppState, data: &Path, pass: &str, vault: &str, v: &V
             };
             let context = control_context(vault, session, v.slot, peer.id)?;
             let Ok(opened) = v.identity.open_session(peer, &context, &msg.message) else {
+                unopened.push((session, pending));
                 continue;
             };
             if opened.kind() != MessageKind::PeerReply {
@@ -855,16 +1139,31 @@ fn sync_control_inner(st: &AppState, data: &Path, pass: &str, vault: &str, v: &V
             {
                 continue;
             }
-            if let Some(kind @ ("intent" | "approval" | "start" | "failed" | "cancelled" | "signed" | "broadcast" | "confirmed")) = body["kind"].as_str() {
-                eprintln!("payment {}: frostd received {kind} from member {}", incoming.attempt, peer.id);
+            if let Some(kind @ ("intent" | "approval" | "start" | "failed" | "cancelled" | "signed" | "broadcast" | "confirmed" | "seen")) = body["kind"].as_str() {
+                if logged.insert((incoming.attempt.clone(), kind.to_owned(), peer.id)) {
+                    eprintln!("payment {}: frostd received {kind} from member {}", incoming.attempt, peer.id);
+                }
+            }
+            if let Some(notice) = body["kind"].as_str().filter(|kind| final_notice(kind).is_some()) {
+                if peer.id == proposer && v.slot != proposer {
+                    acks.entry((incoming.attempt.clone(), final_notice(notice)))
+                        .or_insert_with(|| (incoming.clone(), notice.to_owned()));
+                }
             }
             match read_payment(data, pass, vault, &incoming.attempt) {
                 Ok(mut p) => {
+                    if body["kind"] == "seen" {
+                        let notice = body["notice"].as_str().and_then(final_notice);
+                        if let Some(notice) = notice.filter(|_| v.slot == p.proposer && seen_matches(&p, &incoming)) {
+                            if p.control_seen.entry(notice.to_owned()).or_default().insert(peer.id) {
+                                save_payment(data, pass, &p)?;
+                            }
+                        }
+                        continue;
+                    }
                     if intent_hash(&p) != intent_hash(&incoming) {
                         continue;
                     }
-                    // The proposer's sealed copy of the final transaction, sent before it
-                    // broadcasts. Hints and legacy bytes cannot prevent a verified copy arriving.
                     if peer.id == p.proposer
                         && body["kind"] == "signed"
                         && (!p.tx_verified || p.raw_tx.is_none())
@@ -880,8 +1179,6 @@ fn sync_control_inner(st: &AppState, data: &Path, pass: &str, vault: &str, v: &V
                     if settled(&p) {
                         continue;
                     }
-                    // A cancellation notice doesn't prove a round this member joined cannot
-                    // finish elsewhere. Keep that round's reservation until scan or expiry.
                     if peer.id == p.proposer && body["kind"] == "cancelled"
                         && p.phase == "failed" && !p.approval_started
                     {
@@ -892,8 +1189,6 @@ fn sync_control_inner(st: &AppState, data: &Path, pass: &str, vault: &str, v: &V
                     if p.error.is_some() {
                         continue;
                     }
-                    // A failure is only a stop signal from the proposer or an already selected
-                    // member. Never take a signing group, approval or share from this notice.
                     if body["kind"] == "failed"
                         && (peer.id == p.proposer || p.signers.contains(&peer.id))
                         && matches!(p.phase.as_str(), "signing" | "approved" | "not_selected")
@@ -901,14 +1196,11 @@ fn sync_control_inner(st: &AppState, data: &Path, pass: &str, vault: &str, v: &V
                         record_peer_failure(&mut p, peer.id, v.native, &body);
                         save_payment(data, pass, &p)?;
                         eprintln!("payment {}: member {} persisted failure from member {} (control session {session})", p.attempt, v.slot, peer.id);
-                        // Members that haven't seen the group yet only trust the proposer.
                         if v.slot == p.proposer {
                             let _ = send_control(st, v, &p, "failed", &members(v));
                         }
                         continue;
                     }
-                    // The proposer cancels only before signing starts; a copy that already
-                    // committed a nonce is kept as it is.
                     if peer.id == p.proposer
                         && body["kind"] == "cancelled"
                         && matches!(p.phase.as_str(), "signing" | "not_selected")
@@ -938,8 +1230,6 @@ fn sync_control_inner(st: &AppState, data: &Path, pass: &str, vault: &str, v: &V
                         Some("approval") if v.slot == p.proposer => {
                             record_approval(&mut p, peer.id);
                         }
-                        // The proposer fixed the group from the first approvals, and the real
-                        // expiry with it (bounded in `check_intent`); neither ever changes.
                         Some("start")
                             if peer.id == p.proposer
                                 && !incoming.signers.is_empty()
@@ -949,7 +1239,6 @@ fn sync_control_inner(st: &AppState, data: &Path, pass: &str, vault: &str, v: &V
                         {
                             p.signers = incoming.signers;
                             p.signing_expiry = incoming.signing_expiry;
-                            // The proposer forms the group from approvals only (`signing_group`).
                             for id in p.signers.clone() {
                                 record_approval(&mut p, id);
                             }
@@ -974,8 +1263,7 @@ fn sync_control_inner(st: &AppState, data: &Path, pass: &str, vault: &str, v: &V
                 {
                     let expiry = incoming.signing_expiry;
                     incoming.phase = "signing".into();
-                    // Clear the unsigned proposal's claimed local state. A checked signed
-                    // copy can also establish the expiry before the original notice arrives.
+                    incoming.created_at = Some(unix_now());
                     incoming.signers.clear();
                     incoming.signing_expiry = None;
                     incoming.coordinator_secret = None;
@@ -995,6 +1283,8 @@ fn sync_control_inner(st: &AppState, data: &Path, pass: &str, vault: &str, v: &V
                     incoming.mined_height = None;
                     incoming.error = None;
                     incoming.failure_reason = None;
+                    incoming.control_seen.clear();
+                    incoming.control_closed = false;
                     if check_replacement(data, pass, v, &incoming).is_err() {
                         eprintln!("payment {}: error checking replacement request", incoming.attempt);
                         continue;
@@ -1006,8 +1296,6 @@ fn sync_control_inner(st: &AppState, data: &Path, pass: &str, vault: &str, v: &V
                             continue;
                         }
                     } else if approved_before(data, pass, v, &incoming) {
-                        // A retry of a payment this member already approved needs no new approval;
-                        // the next `restore_workers` starts its signing.
                         record_consent(data, pass, &incoming)?;
                         incoming.approval_requested = true;
                         record_approval(&mut incoming, v.slot);
@@ -1016,6 +1304,12 @@ fn sync_control_inner(st: &AppState, data: &Path, pass: &str, vault: &str, v: &V
                 }
                 _ => {}
             }
+        }
+    }
+    for (p, notice) in acks.into_values() {
+        if st.is_stopping() { break; }
+        if send_seen(st, v, &p, &notice).is_err() {
+            eprintln!("payment {}: frostd send seen error", p.attempt);
         }
     }
     Ok(())
@@ -1058,6 +1352,18 @@ async fn with_body(
     })
     .await
 }
+
+async fn with_body_unlocked(
+    st: Shared,
+    body: Value,
+    f: impl FnOnce(Shared, PathBuf, Zeroizing<String>, Value) -> Result<Value, String> + Send + 'static,
+) -> Reply {
+    let (data, pass) = match unlocked(&st).await {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    blocking(move || f(st, data, pass, body)).await
+}
 fn url(st: &Shared) -> Result<&str, String> {
     st.config
         .lightwalletd
@@ -1065,14 +1371,8 @@ fn url(st: &Shared) -> Result<&str, String> {
         .ok_or("lightwalletd URL is required".into())
 }
 
-/// A new candidate's anchor (target) height and expiry height.
 fn heights(w: &VaultWallet, v: &Vault) -> Result<(u32, u32), String> {
     let tip = w.scanned_height()?.ok_or("wallet has no scanned blocks")?;
-    // The candidate's target and anchor height, which signing and finish reread from
-    // lightwalletd. Not the scanned tip: public endpoints such as zec.rocks balance each
-    // request across backends whose tips differ by a block, so a later request can land on
-    // one that has not reached it. The wallet funds only from notes with at least 3
-    // confirmations (`ConfirmationsPolicy::default`), so the selected note is in the tree here.
     let anchor = tip.checked_sub(2).ok_or("wallet has too few scanned blocks")?;
     Ok((anchor, draft_expiry(tip, v.network)?))
 }
@@ -1088,31 +1388,29 @@ fn draft_expiry(tip: u32, network: VaultNetwork) -> Result<u32, String> {
     .ok_or_else(|| "expiry overflow".into())
 }
 
-/// Settles this member's payments against its scanned chain and reconciles input reservations.
-/// A mined spend is a confirmation only when it matches verified effects. Unknown attribution
-/// stays separate from a known replacement; the mempool never counts. Runs under `st.payment`.
 fn reconcile(data: &Path, pass: &str, vault: &str, slot: u16, w: &mut VaultWallet) -> Result<(), String> {
     let tip = w.scanned_height()?.ok_or("wallet has no scanned blocks")?;
     let mut live = BTreeMap::new();
     for attempt in local_attempts(data, vault)? {
         let Ok(before) = read_payment(data, pass, vault, &attempt) else { continue };
         if matches!(before.phase.as_str(), "cancelled" | "dismissed") { continue; }
-        let note = hex32(before.note_selection.first().ok_or("payment has no input note")?)?;
+        let notes = input_nullifiers(&before)?;
+        if notes.is_empty() { return Err("payment has no input note".into()); }
         let mut p = before.clone();
-        let spend_id = w.mined_spend(&note)?;
+        let mut spend_id = None;
+        for note in &notes {
+            if let Some(txid) = w.mined_spend(note)? { spend_id = Some(txid); break; }
+        }
         let mined = spend_id.map(|txid| txid.to_string());
         if !p.tx_verified && (p.raw_tx.is_some() || mined.is_some()) {
             if let Some(hash) = pinned_sighash(data, pass, &p)? {
-                // For a v6 Ironwood-only transaction the shielded sighash is the effects txid.
-                // The same input by itself, or the proposer's txid, proves no such match.
                 let expected = zcash_primitives::transaction::TxId::from_bytes(hash).to_string();
                 let checked_raw = p.raw_tx.as_ref().and_then(|raw| hex::decode(raw).ok())
-                    .is_some_and(|raw| check_final_transaction(&p, &raw, &expected, hash).is_ok());
+                    .is_some_and(|raw| check_final_transaction(w.network(), &p, &raw, &expected, hash).is_ok());
                 if checked_raw || mined.as_ref() == Some(&expected) {
                     p.txid = Some(expected);
                     p.tx_verified = true;
                     if !checked_raw {
-                        // Same mined effects need not mean these legacy bytes were authorized.
                         p.raw_tx = None;
                     }
                 }
@@ -1136,68 +1434,142 @@ fn reconcile(data: &Path, pass: &str, vault: &str, slot: u16, w: &mut VaultWalle
         if p != before {
             save_payment(data, pass, &p)?;
         }
-        // Control notices cannot authorize locking this member's wallet. A started local
-        // round retains its reservation even if a reorg temporarily puts the anchor ahead.
         let expiry = tx_expiry(&p);
         if !settled(&p)
             && (p.proposer == slot || p.approval_requested || p.broadcast_requested)
             && (p.target_height <= tip || p.approval_started || p.broadcast_requested)
             && expiry > tip
-            && live.get(&note).is_none_or(|&(_, held_expiry)| expiry > held_expiry)
         {
-            live.insert(note, (zcash_client_backend::wallet::LockOwner::new(hex32(&p.attempt)?), expiry));
+            for note in notes {
+                if live.get(&note).is_none_or(|&(_, held_expiry)| expiry > held_expiry) {
+                    live.insert(note, (zcash_client_backend::wallet::LockOwner::new(hex32(&p.attempt)?), expiry));
+                }
+            }
         }
     }
     w.set_reservations(&live)
 }
 
 pub(super) async fn balance(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
-    with_body(st, body, |st, data, pass, body| {
+    with_body_unlocked(st, body, |st, data, pass, body| {
         use super::custody::VaultOpen;
         let vault = required(&body, "vault")?;
         let mode = if body["retry_touch_id"].as_bool() == Some(true) { VaultOpen::Retry } else { VaultOpen::Read };
         let v = load_vault_for_view(&st, &data, &pass, vault, mode)?;
+        watch_enrollment(&st, &data, &pass, vault)?;
         let (w, _, _) = wallet(&st, &data, &pass, vault, &v)?;
-        Ok(json!({"balance_zat": w.ironwood_balance_zat()?, "chain_trust": PROVIDER_REPORTED}))
+        let s = w.spendability()?;
+        let largest = s.spendable_notes.first().copied();
+        let top = &s.spendable_notes[..s.spendable_notes.len().min(MAX_INPUTS)];
+        let fee = (!top.is_empty()).then(|| payment_fee(&v, &w, top)).transpose()?;
+        let max_payment = fee.map_or(0, |fee| notes_value(top).saturating_sub(fee));
+        Ok(json!({
+            "balance_zat": s.total_zat, "spendable_zat": s.spendable_zat,
+            "pending_zat": s.pending_zat, "reserved_zat": s.reserved_zat,
+            "largest_note_zat": largest.map_or(0, |note| note.value().inner()),
+            "max_inputs": MAX_INPUTS, "max_payment_zat": max_payment, "max_payment_fee_zat": fee,
+            "confirmations_required": s.confirmations_required, "scanned_height": s.scanned_height,
+            "chain_trust": PROVIDER_REPORTED,
+            "witness_error": enrollment_error(&st, vault),
+        }))
     })
     .await
 }
 
 pub(super) async fn draft(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
-    with_body(st, body, |st, data, pass, body| {
-        let vault = required(&body, "vault")?;
-        let v = load_vault(&st, &data, &pass, vault)?;
-        let recipient = required(&body, "recipient")?;
-        let address = vault::orchard_receiver_from_ua(recipient, v.network.network_type())?;
-        let amount_zat: u64 = required(&body, "amount_zat")?.parse().map_err(|_| "invalid amount_zat")?;
-        if amount_zat == 0 { return Err("amount must exceed zero".into()); }
-        let amount = Zatoshis::from_u64(amount_zat).map_err(|e| format!("amount: {e:?}"))?;
-        let memo = body["memo"].as_str().unwrap_or("");
-        let memo_bytes = MemoBytes::from_bytes(memo.as_bytes()).map_err(|e| format!("memo: {e:?}"))?;
-        let (mut w, _, _) = wallet(&st, &data, &pass, vault, &v)?;
-        // Refresh locally authorized reservations before selecting a note.
-        let _ = sync_control(&st, &data, &pass, vault, &v);
-        reconcile(&data, &pass, vault, v.slot, &mut w)?;
-        let (anchor, expiry) = heights(&w, &v)?;
-        let funding = w.propose_with_confirmation_wait(address, Some(amount), memo_bytes.clone(), st.config.native)?;
-        let first = *funding.notes.first().ok_or("wallet proposed no Ironwood notes")?;
-        let inputs = CandidateInputs { vault_fvk: &v.fvk, notes: vec![first], recipient: address, amount, memo: memo_bytes, change: Zatoshis::ZERO, target_height: anchor, expiry_height: expiry };
-        let fee_zat: u64 = quote_fee(&v.network, &inputs)?.into();
-        let note = funding.notes.iter().find(|note| note.value().inner() >= amount_zat.saturating_add(fee_zat))
-            .ok_or("payment needs one Ironwood note large enough for amount and fee")?;
-        let change_zat = note.value().inner().checked_sub(amount_zat).and_then(|n| n.checked_sub(fee_zat)).ok_or("note cannot cover amount and fee")?;
-        if funding.notes.len() == 1 && (funding.fee_zat != fee_zat || funding.change_zat != change_zat) { return Err("wallet funding differs from candidate fee or change".into()); }
-        let mut random = [0u8; 32]; OsRng.fill_bytes(&mut random);
-        let attempt = hex::encode(random);
-        let note_selection = vec![hex::encode(note.nullifier(&v.fvk).to_bytes())];
-        // No signing group yet: the request is open to every member (`signing_group`).
-        let p = Payment { attempt: attempt.clone(), vault: vault.to_owned(), proposer: v.slot, recipient: recipient.to_owned(), amount_zat, memo: memo.to_owned(), fee_zat, change_zat, note_selection, target_height: anchor, expiry_height: expiry, phase: "draft".into(), ..Default::default() };
-        check_intent(&p, &v)?;
-        let nullifier = [hex32(&p.note_selection[0])?];
-        w.reserve_inputs(zcash_client_backend::wallet::LockOwner::new(random), &nullifier, expiry)?;
-        if let Err(e) = save_payment(&data, &pass, &p) { let _ = w.release_inputs(zcash_client_backend::wallet::LockOwner::new(random), &nullifier); return Err(e); }
-        Ok(json!({"attempt":attempt,"fee_zat":fee_zat.to_string(),"change_zat":change_zat.to_string()}))
+    with_body_unlocked(st, body, |st, data, pass, body| {
+        let result = draft_scanned(&st, &data, &pass, &body);
+        if let Err(error) = &result { native_event!(&st, Event::DraftRefused(draft_refusal(error))); }
+        result
     }).await
+}
+
+fn draft_refusal(error: &str) -> super::diagnostics::DraftRefusal {
+    use super::diagnostics::DraftRefusal;
+    match super::routes::error_code(error) {
+        Some("funds_pending_confirmation") => DraftRefusal::WaitingForConfirmations,
+        Some("too_many_notes") => DraftRefusal::NoSingleNote,
+        Some("insufficient_funds") => DraftRefusal::InsufficientFunds,
+        _ => DraftRefusal::Other,
+    }
+}
+
+pub(super) const MAX_INPUTS: usize = crate::signing_session::MAX_SPENDS;
+
+fn payment_fee(v: &Vault, w: &VaultWallet, notes: &[orchard::note::Note]) -> Result<u64, String> {
+    let (anchor, expiry) = heights(w, v)?;
+    let own = v.fvk.address_at(0u64, orchard::keys::Scope::External);
+    let inputs = CandidateInputs { vault_fvk: &v.fvk, notes: notes.to_vec(), recipient: own, amount: Zatoshis::ZERO,
+        memo: MemoBytes::empty(), change: Zatoshis::ZERO, target_height: anchor, expiry_height: expiry };
+    Ok(quote_fee(&v.network, &inputs)?.into())
+}
+
+fn notes_value(notes: &[orchard::note::Note]) -> u64 {
+    notes.iter().map(|note| note.value().inner()).fold(0u64, u64::saturating_add)
+}
+
+fn select_notes(
+    spendable: &[orchard::note::Note],
+    amount_zat: u64,
+    fee_of: impl Fn(&[orchard::note::Note]) -> Result<u64, String>,
+) -> Result<Option<(Vec<orchard::note::Note>, u64)>, String> {
+    let Some(first) = spendable.first() else { return Ok(None) };
+    let single_fee = fee_of(&[*first])?;
+    if let Some(note) = spendable.iter().rev().find(|n| n.value().inner() >= amount_zat.saturating_add(single_fee)) {
+        return Ok(Some((vec![*note], single_fee)));
+    }
+    for count in 2..=spendable.len().min(MAX_INPUTS) {
+        let notes = &spendable[..count];
+        let fee = fee_of(notes)?;
+        if notes_value(notes) >= amount_zat.saturating_add(fee) {
+            return Ok(Some((notes.to_vec(), fee)));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) const TOO_MANY_NOTES: &str = "payment needs more Ironwood notes than one payment can spend";
+
+fn draft_scanned(st: &Shared, data: &Path, pass: &str, body: &Value) -> Result<Value, String> {
+    let vault = required(body, "vault")?;
+    let v = load_vault(st, data, pass, vault)?;
+    require_enrolled(st, data, pass, vault, &v)?;
+    let (w, _, _) = wallet(st, data, pass, vault, &v)?;
+    let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+    draft_locked(st, data, pass, body, v, w)
+}
+
+fn draft_locked(st: &Shared, data: &Path, pass: &str, body: &Value, v: Vault, mut w: VaultWallet) -> Result<Value, String> {
+    let vault = required(body, "vault")?;
+    let recipient = required(body, "recipient")?;
+    let address = vault::orchard_receiver_from_ua(recipient, v.network.network_type())?;
+    let amount_zat: u64 = required(body, "amount_zat")?.parse().map_err(|_| "invalid amount_zat")?;
+    if amount_zat == 0 { return Err("amount must exceed zero".into()); }
+    let amount = Zatoshis::from_u64(amount_zat).map_err(|e| format!("amount: {e:?}"))?;
+    let memo = body["memo"].as_str().unwrap_or("");
+    let memo_bytes = MemoBytes::from_bytes(memo.as_bytes()).map_err(|e| format!("memo: {e:?}"))?;
+    let _ = sync_control(st, data, pass, vault, &v);
+    reconcile(data, pass, vault, v.slot, &mut w)?;
+    let (anchor, expiry) = heights(&w, &v)?;
+    let spendable = w.spendability()?.spendable_notes;
+    let fee_of = |notes: &[orchard::note::Note]| -> Result<u64, String> {
+        let inputs = CandidateInputs { vault_fvk: &v.fvk, notes: notes.to_vec(), recipient: address, amount, memo: memo_bytes.clone(), change: Zatoshis::ZERO, target_height: anchor, expiry_height: expiry };
+        Ok(quote_fee(&v.network, &inputs)?.into())
+    };
+    let Some((notes, fee_zat)) = select_notes(&spendable, amount_zat, fee_of)? else {
+        w.propose_with_confirmation_wait(address, Some(amount), memo_bytes, st.config.native)?;
+        return Err(TOO_MANY_NOTES.into());
+    };
+    let change_zat = notes_value(&notes).checked_sub(amount_zat).and_then(|n| n.checked_sub(fee_zat)).ok_or("notes cannot cover amount and fee")?;
+    let mut random = [0u8; 32]; OsRng.fill_bytes(&mut random);
+    let attempt = hex::encode(random);
+    let note_selection = notes.iter().map(|note| hex::encode(note.nullifier(&v.fvk).to_bytes())).collect();
+    let p = Payment { attempt: attempt.clone(), vault: vault.to_owned(), proposer: v.slot, recipient: recipient.to_owned(), amount_zat, memo: memo.to_owned(), fee_zat, change_zat, note_selection, target_height: anchor, expiry_height: expiry, phase: "draft".into(), created_at: Some(unix_now()), ..Default::default() };
+    check_intent(&p, &v)?;
+    let nullifiers = input_nullifiers(&p)?;
+    w.reserve_inputs(zcash_client_backend::wallet::LockOwner::new(random), &nullifiers, expiry)?;
+    if let Err(e) = save_payment(data, pass, &p) { let _ = w.release_inputs(zcash_client_backend::wallet::LockOwner::new(random), &nullifiers); return Err(e); }
+    Ok(json!({"attempt":attempt,"fee_zat":fee_zat.to_string(),"change_zat":change_zat.to_string()}))
 }
 
 pub(super) async fn publish(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
@@ -1206,9 +1578,10 @@ pub(super) async fn publish(State(st): State<Shared>, Json(body): Json<Value>) -
         Err(e) => return e,
     };
     blocking(move || {
-        let guard = st.payment.lock().map_err(|e| e.to_string())?;
         let (vault, attempt) = pair(&body)?;
         let v = load_vault(&st, &data, &pass, &vault)?;
+        require_enrolled(&st, &data, &pass, &vault, &v)?;
+        let guard = st.payment.lock().map_err(|e| e.to_string())?;
         let mut p = read_payment(&data, &pass, &vault, &attempt)?;
         if p.proposer != v.slot || p.phase != "draft" {
             return Err("only the proposer can publish a draft".into());
@@ -1216,7 +1589,6 @@ pub(super) async fn publish(State(st): State<Shared>, Json(body): Json<Value>) -
         check_intent(&p, &v)?;
         let coord = Identity::new(0);
         let mut tx = payment_relay(&st, &coord, false)?;
-        // Every member joins both sessions: whoever approves first may end up signing.
         let peers = v
             .peers
             .values()
@@ -1250,25 +1622,28 @@ pub(super) async fn publish(State(st): State<Shared>, Json(body): Json<Value>) -
 pub(super) async fn review(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     with_body(st, body, |st, data, pass, body| {
         let (vault, attempt) = pair(&body)?;
-        let v = load_vault(&st, &data, &pass, &vault)?;
-        let mut p = discover(&st, &data, &pass, &vault, &attempt, &v)?;
-        if p.phase != "signing" || p.session_id.is_none() || p.control_session_id.is_none() || p.error.is_some() { return Err("payment is not signing".into()); }
-        check_intent(&p, &v)?;
-        if p.approval_requested { return Err("payment approval already requested".into()); }
-        if !p.signers.is_empty() && !p.signers.contains(&v.slot) { return Err(ENOUGH_APPROVED.into()); }
-        if p.review_token.is_none() {
-            let mut token = [0u8; 32]; OsRng.fill_bytes(&mut token);
-            p.review_token = Some(hex::encode(token));
-            save_payment(&data, &pass, &p)?;
-        }
-        // A replacement names the payment it replaces, with that payment's terms when this
-        // member holds it.
-        let replaces = p.replaces.as_ref().map(|r| {
-            let old = read_payment(&data, &pass, &vault, &r.attempt).ok();
-            json!({"attempt":r.attempt,"cancel":r.cancel,"phase":old.as_ref().map(|o| o.phase.clone()),"recipient":old.as_ref().map(|o| o.recipient.clone()),"amount_zat":old.as_ref().map(|o| o.amount_zat.to_string())})
-        });
-        Ok(json!({"review_token":p.review_token,"intent_hash":intent_hash(&p),"recipient":p.recipient,"amount_zat":p.amount_zat.to_string(),"fee_zat":p.fee_zat.to_string(),"change_zat":p.change_zat.to_string(),"memo":p.memo,"replaces":replaces}))
+        review_payment(&st, &data, &pass, &vault, &attempt)
     }).await
+}
+
+/// Called with `st.payment` held.
+fn review_payment(st: &Shared, data: &Path, pass: &str, vault: &str, attempt: &str) -> Result<Value, String> {
+    let v = load_vault(st, data, pass, vault)?;
+    let mut p = discover(st, data, pass, vault, attempt, &v)?;
+    if p.phase != "signing" || p.session_id.is_none() || p.control_session_id.is_none() || p.error.is_some() { return Err("payment is not signing".into()); }
+    check_intent(&p, &v)?;
+    if p.approval_requested { return Err("payment approval already requested".into()); }
+    if !p.signers.is_empty() && !p.signers.contains(&v.slot) { return Err(ENOUGH_APPROVED.into()); }
+    if p.review_token.is_none() {
+        let mut token = [0u8; 32]; OsRng.fill_bytes(&mut token);
+        p.review_token = Some(hex::encode(token));
+        save_payment(data, pass, &p)?;
+    }
+    let replaces = p.replaces.as_ref().map(|r| {
+        let old = read_payment(data, pass, vault, &r.attempt).ok();
+        json!({"attempt":r.attempt,"cancel":r.cancel,"phase":old.as_ref().map(|o| o.phase.clone()),"recipient":old.as_ref().map(|o| o.recipient.clone()),"amount_zat":old.as_ref().map(|o| o.amount_zat.to_string())})
+    });
+    Ok(json!({"review_token":p.review_token,"intent_hash":intent_hash(&p),"recipient":p.recipient,"amount_zat":p.amount_zat.to_string(),"fee_zat":p.fee_zat.to_string(),"change_zat":p.change_zat.to_string(),"memo":p.memo,"replaces":replaces}))
 }
 
 pub(super) async fn approve(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
@@ -1276,36 +1651,35 @@ pub(super) async fn approve(State(st): State<Shared>, Json(body): Json<Value>) -
         Ok(x) => x,
         Err(e) => return e,
     };
-    blocking(move || {
-        let guard = st.payment.lock().map_err(|e| e.to_string())?;
-        let (vault, attempt) = pair(&body)?;
-        let mut p = read_payment(&data, &pass, &vault, &attempt)?;
-        if p.phase != "signing"
-            || p.error.is_some()
-            || p.control_session_id.is_none()
-            || p.approval_requested
-            || p.review_token.is_none()
-            || p.review_token.as_deref() != body["review_token"].as_str()
-            || body["intent_hash"].as_str() != Some(intent_hash(&p).as_str())
-        {
-            return Err(
-                "invalid or repeated payment approval; replace a failed attempt instead".into(),
-            );
-        }
-        let (v, opened) = load_vault_for_approval(&st, &data, &pass, &p)?;
-        check_intent(&p, &v)?;
-        if !p.signers.is_empty() && !p.signers.contains(&v.slot) {
-            return Err(ENOUGH_APPROVED.into());
-        }
-        record_consent(&data, &pass, &p)?;
-        p.approval_requested = true;
-        record_approval(&mut p, v.slot);
-        p.review_token = None;
-        save_payment(&data, &pass, &p)?;
-        ensure_worker_with_signer(&st, &data, &pass, &vault, &attempt, v.slot, opened, guard)?;
-        Ok(json!({"phase":"signing"}))
-    })
-    .await
+    blocking(move || approve_payment(&st, &data, &pass, &body)).await
+}
+
+fn approve_payment(st: &Shared, data: &Path, pass: &str, body: &Value) -> Result<Value, String> {
+    let guard = st.payment.lock().map_err(|e| e.to_string())?;
+    let (vault, attempt) = pair(body)?;
+    let mut p = read_payment(data, pass, &vault, &attempt)?;
+    if p.phase != "signing"
+        || p.error.is_some()
+        || p.control_session_id.is_none()
+        || p.approval_requested
+        || p.review_token.is_none()
+        || p.review_token.as_deref() != body["review_token"].as_str()
+        || body["intent_hash"].as_str() != Some(intent_hash(&p).as_str())
+    {
+        return Err(REPEATED_APPROVAL.into());
+    }
+    let (v, opened) = load_vault_for_approval(st, data, pass, &p)?;
+    check_intent(&p, &v)?;
+    if !p.signers.is_empty() && !p.signers.contains(&v.slot) {
+        return Err(ENOUGH_APPROVED.into());
+    }
+    record_consent(data, pass, &p)?;
+    p.approval_requested = true;
+    record_approval(&mut p, v.slot);
+    p.review_token = None;
+    save_payment(data, pass, &p)?;
+    ensure_worker_with_signer(st, data, pass, &vault, &attempt, v.slot, opened, guard)?;
+    Ok(json!({"phase":"signing"}))
 }
 
 fn load_vault_for_approval(
@@ -1315,8 +1689,6 @@ fn load_vault_for_approval(
     if !st.config.native || st.config.secure_element != "apple" {
         return load_vault(st, data, pass, vault).map(|v| (v, None));
     }
-    // A review token normally implies a warm cache, but both the token and intent
-    // survive a restart. If the cache is cold, keep that scoped signer for the worker.
     let mut opened = None;
     let mut authenticating = false;
     let v = load_vault_with(st, data, pass, vault, |slot, network, sealed, _| {
@@ -1339,9 +1711,6 @@ fn load_vault_for_approval(
     Ok((v, opened))
 }
 
-/// Runs this member's background work on a payment, unless it already runs: the signing round
-/// once the member approved, and for the proposer the finish (`deliver`) once the signatures
-/// combine. A round interrupted after a nonce may exist fails instead of starting again.
 fn ensure_worker(
     st: &Shared,
     data: &Path,
@@ -1370,7 +1739,6 @@ fn ensure_worker_with_signer(
         p.phase = "failed".into();
         save_payment(data, pass, &p)?;
     }
-    // A failed finish waits for someone to press Send instead of retrying on every poll.
     let finish =
         p.proposer == slot && matches!(p.phase.as_str(), "ready" | "signed") && p.error.is_none();
     if !finish && (p.phase != "signing" || !p.approval_requested) {
@@ -1383,7 +1751,7 @@ fn ensure_worker_with_signer(
     }
     if !finish && p.approval_started {
         p.phase = "failed".into();
-        p.error = Some("Signing was interrupted. Discard it if no share was released; otherwise replace it with a request that spends the same note.".into());
+        p.error = Some("Signing was interrupted. Discard it if no share was released; otherwise replace it with a request that spends the same notes.".into());
         save_payment(data, pass, &p)?;
         if let Ok(v) = load_vault(&st, data, pass, vault) {
             let _ = send_control(st, &v, &p, "failed", &members(&v));
@@ -1412,17 +1780,24 @@ fn ensure_worker_with_signer(
     Ok(())
 }
 
-/// A signing round that fails ends the attempt (the failed signer tells the roster); a finish
-/// that fails keeps the signed payment and shows the error until someone sends it again.
-/// Runs under `st.payment`.
 fn record_failure(st: &Shared, data: &Path, pass: &str, vault: &str, attempt: &str, error: String,
     reason: Option<FailureReason>,
 ) {
+    let (error, reason) = match FailureReason::from_error(&error) {
+        Some(witness) if reason.is_none() => (witness.peer_message().to_owned(), Some(witness)),
+        _ => (error, reason),
+    };
     let Ok(mut p) = read_payment(data, pass, vault, attempt) else { return };
-    #[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
-    if st.config.native && matches!(p.phase.as_str(), "signing" | "ready" | "signed")
+    if matches!(p.phase.as_str(), "signing" | "ready" | "signed")
         && !payment_dir(data, vault).is_ok_and(|dir| dir.exists(&refused_file(attempt))) {
-        super::native_member::emit_for(st, super::native_member::Event::PaymentFailed);
+        native_event!(st, Event::PaymentFailed(match reason {
+            Some(FailureReason::ApprovalTimeout) => PaymentFailure::ApprovalTimeout,
+            Some(FailureReason::Refused) => PaymentFailure::Refused,
+            Some(FailureReason::ShareDeadline) => PaymentFailure::ShareDeadline,
+            Some(FailureReason::WitnessNotEnrolled) => PaymentFailure::WitnessNotEnrolled,
+            Some(FailureReason::WitnessUnreachable) => PaymentFailure::WitnessUnreachable,
+            None => PaymentFailure::Other,
+        }));
     }
     match p.phase.as_str() {
         "signing" => {
@@ -1433,8 +1808,6 @@ fn record_failure(st: &Shared, data: &Path, pass: &str, vault: &str, attempt: &s
             if save_payment(data, pass, &p).is_err() {
                 eprintln!("payment {attempt}: error saving signing failure");
             }
-            // Reporting an error (including cancelling the very first payment prompt)
-            // only needs the roster and relay identity. Never prompt again to send it.
             let sent = load_vault_with(st, data, pass, vault, |_, _, _, _| Ok(()))
                 .map(|v| send_control(st, &v, &p, "failed", &members(&v)));
             if sent.is_err() {
@@ -1473,8 +1846,6 @@ fn approval_still_running(st: &Shared, data: &Path, pass: &str, p: &Payment,
 fn refresh_approval(st: &Shared, data: &Path, pass: &str, p: &Payment, v: &Vault,
     tx: &FrostdTransport, approval: &ApprovalAttempt,
 ) -> Result<(), String> {
-    // Receive drains the mailbox: serialize it with the ordinary poll and apply the whole
-    // authenticated batch, not just terminal notices. Reuse the signer's logged-in relay.
     let _guard = st.payment.lock().map_err(|e| e.to_string())?;
     approval_still_running(st, data, pass, p, approval)?;
     if sync_control_inner(st, data, pass, &p.vault, v, Some((tx, p))).is_err() {
@@ -1507,7 +1878,6 @@ fn payment_worker(
             return Ok(());
         }
         let guard = st.payment.lock().map_err(|e| e.to_string())?;
-        // A relay outage while waiting for people is retried before any nonce exists.
         let _ = sync_control(st, data, pass, vault, &v);
         if st.is_stopping() { return Ok(()); }
         let mut p = read_payment(data, pass, vault, attempt)?;
@@ -1516,7 +1886,6 @@ fn payment_worker(
         }
         if p.proposer == v.slot && p.signers.is_empty() {
             if let Some(group) = signing_group(&p, &v) {
-                // Saved before any nonce exists, so a restart signs with the same group.
                 p.signers = group;
                 save_payment(data, pass, &p)?;
             }
@@ -1535,7 +1904,6 @@ fn payment_worker(
         }
         std::thread::sleep(Duration::from_millis(300));
     };
-    // Wallet synchronization and candidate inputs precede the bounded protocol round.
     let owned = {
         let _guard = st.payment.lock().map_err(|e| e.to_string())?;
         if st.is_stopping() { return Ok(()); }
@@ -1551,12 +1919,9 @@ fn payment_worker(
             return Err("payment cannot start again".into());
         }
         local.approval_started = true;
-        // Saved with `approval_started`, before any nonce; the `start` notice carries it.
         local.signing_expiry = p.signing_expiry;
         save_payment(data, pass, &local)?;
     }
-    // Signing mailboxes carry only protocol data. Check the separate, authenticated control
-    // mailbox while waiting, with one throttled poll shared by the proposer and its coordinator.
     let approval = st.config.native.then(|| Arc::new(ApprovalAttempt::named(v.name.clone())));
     let poll = std::sync::Mutex::new((std::time::Instant::now() - Duration::from_millis(500), Ok(())));
     let poll_control = || {
@@ -1596,8 +1961,7 @@ fn payment_worker(
     let sign_member = || -> Result<(), RoundError> {
         if st.config.native { check_running()?; }
         sign_with_opened(st, data, pass, &p, &v, owned, &check_running, opened, approval.clone())?;
-        #[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
-        if st.config.native { super::native_member::emit_for(st, super::native_member::Event::PaymentSigned); }
+        native_event!(st, Event::PaymentSigned);
         Ok(())
     };
     let report = |error: &RoundError| {
@@ -1622,7 +1986,6 @@ fn payment_worker(
         record_failure(st, data, pass, vault, attempt, message, reason);
     };
     if p.proposer == v.slot {
-        // Every member hears the group: those outside it stop waiting to sign.
         send_control(st, &v, &p, "start", &members(&v))?;
         let signed = std::thread::scope(|scope| {
             let coordinator = scope.spawn(|| aggregate(st, data, pass, &p, &v, &check_running).inspect_err(&report));
@@ -1642,12 +2005,9 @@ fn payment_worker(
             }
             save_payment(data, pass, &local)?;
         }
-        // Sending is automatic once the transaction is signed.
         deliver(st, data, pass, vault, attempt)?;
     } else {
         if let Some(approval) = &approval {
-            // Unlike the proposer, a co-signer has no coordinator polling control while
-            // its signer is blocked in the native dialog.
             std::thread::scope(|scope| {
                 let signer = scope.spawn(sign_member);
                 while !signer.is_finished() {
@@ -1687,11 +2047,9 @@ fn prepare_sign<'a>(
             p.signing_expiry = Some(signing_expiry(tip, p.expiry_height)?);
             check_intent(p, v).map_err(|_| "the approved expiry bound has passed; replace the payment")?;
         }
-        // Select the candidate's input notes at its fixed draft height (target_height), so the
-        // proposer rebuilds the same candidate the quorum reviewed; the witness here is unused.
         let height = p.target_height;
         let (frontier, _) = frontier(&w, &mut client, &rt, height)?;
-        let selected = [hex32(&p.note_selection[0])?];
+        let selected = input_nullifiers(p)?;
         let notes = w
             .ironwood_inputs_at(BlockHeight::from_u32(height), frontier, &selected)?
             .into_iter()
@@ -1745,11 +2103,8 @@ fn sign_with_opened(
     opened: Option<super::custody::HostedSigner>,
     attempt: Option<Arc<ApprovalAttempt>>,
 ) -> Result<(), RoundError> {
-    // Both external nonce witnesses must be configured; without them this member refuses to
-    // sign, before it joins the session or unwraps the share.
     let witness = super::nonce_witness::RelayWitness::for_member(st, &p.attempt)?
-        .authorize(hex32(&p.vault)?, &v.identity)?;
-    // The proposer authenticated this key with the payment terms, not via frostd metadata.
+        .authorize(witness_roster(&p.vault, v)?.id(), &v.identity)?;
     let coordinator = p.coordinator.as_ref().ok_or("missing sealed signing coordinator; create a fresh payment")?.public(0)?;
     let mut tx = payment_relay(st, &v.identity, false)?;
     let ch = tx
@@ -1770,12 +2125,9 @@ fn sign_with_opened(
         VaultNetwork::Regtest => Network::Regtest,
         VaultNetwork::Testnet => Network::Testnet,
     };
-    // The share stays in the device-bound store under the configured element. The member's
-    // own native decision approves, and only for the reviewed intent and pinned candidate;
-    // headless members refuse.
     eprintln!("payment {}: opening signer for member {}", p.attempt, v.slot);
     let approval = payment_approval(data, pass, p, &v.network,
-        super::approval_policy(st.approval.clone(), signer_network, v.slot, attempt.clone()),
+        super::approval_policy(st.approval.clone(), signer_network, v.slot, attempt.clone(), Some(p.recipient.clone())),
         attempt.as_ref().map(|_| st),
         fresh_approval.clone().map(|refresh| Box::new(move || refresh().is_ok()) as _))?;
     let mut signer = payment_signer_for_round(st, data, pass, p, v, approval, opened)?;
@@ -1787,13 +2139,7 @@ fn sign_with_opened(
         .connect("hosted payment", signer_network, p.attempt.as_bytes())
         .map_err(|e| e.to_string())?
         .session;
-    let candidate = CandidateRef {
-        vault_id: hex32(&p.vault)?,
-        payment_id: hex32(&p.attempt)?,
-        attempt_id: hex32(&p.attempt)?,
-    };
-    // Every signer checks its candidate against the request it reviewed; the proposer also
-    // builds from it.
+    let candidates = spend_refs(p)?;
     let params = PublicPaymentParams {
         recipient: vault::orchard_receiver_from_ua(&p.recipient, v.network.network_type())?,
         amount: Zatoshis::from_u64(p.amount_zat).map_err(|e| format!("amount: {e:?}"))?,
@@ -1811,7 +2157,6 @@ fn sign_with_opened(
     let dir = member_dir(data, &p.vault)?;
     let proposer = p.proposer == v.slot;
     if proposer {
-        // A retry builds a new candidate under a new randomizer; never hand over a stale one.
         match std::fs::remove_file(dir.path().join(candidate_file(&p.attempt))) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(format!("clear stale candidate: {e}").into())
@@ -1825,7 +2170,7 @@ fn sign_with_opened(
         &ch,
         &mut signer,
         &session,
-        &candidate,
+        &candidates,
         &v.public,
         frost::Identifier::try_from(v.slot).map_err(|e| e.to_string())?,
         &params,
@@ -1840,14 +2185,11 @@ fn sign_with_opened(
             None => check_running(),
         },
         &mut |bytes| {
-            // Review checks value commitments before round two, so it can refuse first.
             let sighash = review_candidate(bytes, p, v)
                 .inspect_err(&on_refusal)
                 .map_err(|e| e.to_string())?;
             require_consent(data, pass, p)?;
             pin_sighash(data, pass, p, sighash)?;
-            // The background coordinator runs in this process; hand it the candidate through
-            // the encrypted member store instead of the relay.
             if proposer {
                 dir.write_sealed(&candidate_file(&p.attempt), bytes, pass)
                     .map_err(|e| format!("save candidate: {e}"))?;
@@ -1886,9 +2228,6 @@ fn open_payment_signer(
 }
 
 fn payment_touch_id_reason(p: &Payment, network: VaultNetwork) -> Result<String, String> {
-    // The candidate does not exist yet: the coordinator needs round-1 commitments to
-    // build it. Canonicalize the reviewed recipient to the same receiver sign_approve
-    // derives and checks, and do not put untrusted text, the memo, or the vault name here.
     let kind = network.network_type();
     let to = vault::orchard_receiver_from_ua(&p.recipient, kind)?;
     let address = vault::unified_receiver(to.to_raw_address_bytes(), kind);
@@ -1897,8 +2236,6 @@ fn payment_touch_id_reason(p: &Payment, network: VaultNetwork) -> Result<String,
         amount / 100_000_000, amount % 100_000_000, &address[..14], &address[address.len() - 10..]))
 }
 
-/// This member's sealed consent to an attempt: the intent hash of the terms it approved,
-/// written once.
 fn record_consent(data: &Path, pass: &str, p: &Payment) -> Result<(), String> {
     let dir = payment_dir(data, &p.vault)?;
     let file = format!("{}.consent", p.attempt);
@@ -1926,7 +2263,6 @@ fn pinned_sighash(data: &Path, pass: &str, p: &Payment) -> Result<Option<[u8; 32
         Err(e) => Err(e.to_string()),
     }
 }
-/// Pins the first reviewed candidate's sighash for the attempt; a different one is refused.
 fn pin_sighash(data: &Path, pass: &str, p: &Payment, sighash: [u8; 32]) -> Result<(), String> {
     let dir = payment_dir(data, &p.vault)?;
     let file = format!("{}.consent-sighash", p.attempt);
@@ -1938,9 +2274,6 @@ fn pin_sighash(data: &Path, pass: &str, p: &Payment, sighash: [u8; 32]) -> Resul
     }
     Ok(())
 }
-/// The signer's approval: the member consented to these terms, the request names this
-/// attempt's candidate, the pinned sighash and a view of exactly the approved effects, and
-/// only then does `native` (the member's own dialog) decide.
 fn payment_approval(
     data: &Path,
     pass: &str,
@@ -1958,13 +2291,15 @@ fn payment_approval(
     Ok(Box::new(move |request| {
         let approved = || -> Result<bool, String> {
             require_consent(&data, &pass, &p)?;
-            let attempt = hex32(&p.attempt)?;
-            let candidate = CandidateRef { vault_id: hex32(&p.vault)?, payment_id: attempt, attempt_id: attempt };
+            let candidates = spend_refs(&p)?;
             let pinned = payment_dir(&data, &p.vault)?
                 .read_sealed(&format!("{}.consent-sighash", p.attempt), &pass)
                 .map_err(|e| e.to_string())?;
             let view = request.view;
-            Ok(*request.candidate == candidate
+            if view.to != to {
+                eprintln!("payment {}: refused to sign: the transaction does not pay the Orchard receiver of the approved recipient {}", p.attempt, p.recipient);
+            }
+            Ok(candidates.contains(request.candidate)
                 && pinned == request.sighash
                 && view.to == to
                 && view.amount_zat == p.amount_zat
@@ -1974,7 +2309,6 @@ fn payment_approval(
                 && view.expiry_height == tx_expiry(&p))
         };
         let approves = approved().unwrap_or(false) && native(request) && fresh.as_ref().is_none_or(|refresh| refresh()) && live.as_ref().is_none_or(|st| {
-            // The dialog's poll may not have observed the last state change yet.
             st.session.blocking_read().is_some() && read_payment(&data, &pass, &p.vault, &p.attempt)
                 .is_ok_and(|local| local.phase == "signing" && local.error.is_none())
         });
@@ -1985,12 +2319,10 @@ fn payment_approval(
     }))
 }
 
-/// The proposer's encrypted local hand-off of its candidate to its own coordinator.
 fn candidate_file(attempt: &str) -> String {
     format!("candidate-{attempt}.sealed")
 }
 
-/// The sealed-envelope context of one hosted signing attempt.
 fn signing_context(p: &Payment) -> Result<SessionContext, String> {
     let mut signers = p.signers.clone();
     signers.sort_unstable();
@@ -2018,8 +2350,6 @@ fn frontier(
         .block_on(client.get_lightd_info(Empty {}))
         .map_err(|e| format!("lightwalletd info: {e}"))?
         .into_inner();
-    // `height` is the candidate anchor (may be below the tip once the chain advances); only
-    // fail if the node has not reached it yet. get_tree_state fetches the tree at that height.
     if info.block_height < u64::from(height) {
         return Err("lightwalletd is behind the payment anchor height".into());
     }
@@ -2039,8 +2369,6 @@ fn frontier(
     let tree = state
         .ironwood_tree()
         .map_err(|e| format!("Ironwood tree state: {e}"))?;
-    // Witnesses from `ironwood_inputs_at` root to the depth-padded commitment-tree root
-    // (`tree.root()`), NOT the natural-level `frontier.root(None)`; use it as the prove anchor.
     let anchor = tree.root().to_bytes();
     let frontier = tree
         .to_frontier()
@@ -2093,6 +2421,7 @@ fn aggregate(
         &ids,
         &peer_of,
         v.threshold,
+        p.note_selection.len(),
         OsRng,
         &coord,
         &signing_context(p)?,
@@ -2119,9 +2448,6 @@ impl Drop for ActivePayment<'_> {
     }
 }
 
-/// Proves the signed PCZT into the final transaction. The anchor and witness come from the tree
-/// at `target_height`, so the witness roots to the anchor; the signed sighash is
-/// anchor-independent, so the height need only hold the unspent note.
 fn build_transaction(
     p: &Payment,
     w: &VaultWallet,
@@ -2136,20 +2462,24 @@ fn build_transaction(
         .shielded_sighash();
     let height = p.target_height;
     let (tree, anchor) = frontier(w, client, rt, height)?;
-    let selected = [hex32(&p.note_selection[0])?];
-    let witness = w
-        .ironwood_inputs_at(BlockHeight::from_u32(height), tree, &selected)?
-        .into_iter()
-        .next()
-        .ok_or("missing payment note")?
-        .1;
-    let index = pczt
-        .ironwood()
-        .actions()
+    let selected = input_nullifiers(p)?;
+    let inputs = w.ironwood_inputs_at(BlockHeight::from_u32(height), tree, &selected)?;
+    if inputs.len() != selected.len() {
+        return Err("missing payment note".into());
+    }
+    let witnesses = selected
         .iter()
-        .position(|a| a.spend().nullifier() == &selected[0])
-        .ok_or("signed candidate spends a different note")?;
-    let (raw, txid) = prove(pczt, sighash, vec![(index, witness)], anchor)?;
+        .zip(inputs)
+        .map(|(nullifier, (_, witness))| {
+            pczt.ironwood()
+                .actions()
+                .iter()
+                .position(|a| a.spend().nullifier() == nullifier)
+                .map(|index| (index, witness))
+                .ok_or("signed candidate spends a different note")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (raw, txid) = prove(pczt, sighash, witnesses, anchor)?;
     Ok((raw, txid.to_string()))
 }
 
@@ -2160,7 +2490,6 @@ fn broadcast(
 ) -> Result<(), String> {
     let raw = hex::decode(p.raw_tx.as_deref().ok_or("missing raw transaction")?)
         .map_err(|e| e.to_string())?;
-    // shortcut: an ambiguous send error keeps the raw transaction for retry; add mempool reconciliation before reporting duplicate broadcasts as failures.
     let sent = rt
         .block_on(client.send_transaction(RawTransaction {
             data: raw,
@@ -2177,10 +2506,6 @@ fn broadcast(
     Ok(())
 }
 
-/// The proposer's finish, run on its own as soon as the signatures combine and again after a
-/// restart: builds the final transaction, seals a copy to every member, and only then
-/// broadcasts it. Each step is saved before the next, and the raw transaction remains available
-/// if a reorg reopens the payment.
 fn deliver(
     st: &Shared,
     data: &Path,
@@ -2196,8 +2521,6 @@ fn deliver(
         save_payment(data, pass, &p)?;
         Ok(p)
     };
-    // The wallet database is used only under `st.payment`: another connection syncing it at
-    // the same time, such as the chain watch, fails with "database is locked".
     let (mut p, mut client, rt) = {
         let _guard = st.payment.lock().map_err(|e| e.to_string())?;
         let (mut w, mut client, rt) = wallet(st, data, pass, vault, &v)?;
@@ -2238,8 +2561,6 @@ fn deliver(
     Ok(p)
 }
 
-/// Sends a signed payment, or sends it again. Any member holding the checked copy sends it
-/// through its own lightwalletd; the proposer also builds the transaction first if it could not.
 pub(super) async fn send(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     let (data, pass) = match unlocked(&st).await {
         Ok(x) => x,
@@ -2319,10 +2640,6 @@ pub(super) async fn verify(State(st): State<Shared>, Json(body): Json<Value>) ->
     .await
 }
 
-/// Starts a request that replaces a stuck payment by spending exactly its note: Retry pays the
-/// same recipient, amount and memo again; Cancel pays the note back to the vault, less one fee.
-/// Any member may start one, and it needs `threshold` approvals like any request. A note can
-/// be spent once, so whichever of the two transactions is mined first wins.
 pub(super) async fn replace(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     with_body(st, body, |st, data, pass, body| {
         let (vault, replaced) = pair(&body)?;
@@ -2339,7 +2656,10 @@ pub(super) async fn replace(State(st): State<Shared>, Json(body): Json<Value>) -
         if !stuck(&data, &v, &old, &all_payments(&data, &pass, &vault)?)? {
             return Err("only a stuck payment can be replaced".into());
         }
-        let note = w.unspent_note(&hex32(&old.note_selection[0])?)?;
+        let notes = input_nullifiers(&old)?
+            .iter()
+            .map(|nullifier| w.unspent_note(nullifier))
+            .collect::<Result<Vec<_>, _>>()?;
         let (recipient, memo) = if cancel {
             (vault::unified_address(&v.fvk, v.network.network_type()), String::new())
         } else {
@@ -2348,23 +2668,20 @@ pub(super) async fn replace(State(st): State<Shared>, Json(body): Json<Value>) -
         let address = vault::orchard_receiver_from_ua(&recipient, v.network.network_type())?;
         let memo_bytes = MemoBytes::from_bytes(memo.as_bytes()).map_err(|e| format!("memo: {e:?}"))?;
         let (anchor, fresh) = heights(&w, &v)?;
-        // A retry keeps the bound members approved for the payment it replaces, so a member
-        // that approved that payment approves this one by itself (`approved_before`).
         let expiry = if !cancel && old.expiry_height > anchor { old.expiry_height } else { fresh };
-        let inputs = CandidateInputs { vault_fvk: &v.fvk, notes: vec![note], recipient: address, amount: Zatoshis::from_u64(old.amount_zat).map_err(|e| format!("amount: {e:?}"))?, memo: memo_bytes, change: Zatoshis::ZERO, target_height: anchor, expiry_height: expiry };
+        let value = notes_value(&notes);
+        let inputs = CandidateInputs { vault_fvk: &v.fvk, notes, recipient: address, amount: Zatoshis::from_u64(old.amount_zat).map_err(|e| format!("amount: {e:?}"))?, memo: memo_bytes, change: Zatoshis::ZERO, target_height: anchor, expiry_height: expiry };
         let fee_zat: u64 = quote_fee(&v.network, &inputs)?.into();
-        let value = note.value().inner();
         let (amount_zat, change_zat) = if cancel {
-            (value.checked_sub(fee_zat).filter(|n| *n > 0).ok_or("note cannot cover the fee")?, 0)
+            (value.checked_sub(fee_zat).filter(|n| *n > 0).ok_or("notes cannot cover the fee")?, 0)
         } else {
-            (old.amount_zat, value.checked_sub(old.amount_zat).and_then(|n| n.checked_sub(fee_zat)).ok_or("note cannot cover amount and fee")?)
+            (old.amount_zat, value.checked_sub(old.amount_zat).and_then(|n| n.checked_sub(fee_zat)).ok_or("notes cannot cover amount and fee")?)
         };
         let mut random = [0u8; 32];
         OsRng.fill_bytes(&mut random);
-        let p = Payment { attempt: hex::encode(random), vault: vault.clone(), proposer: v.slot, recipient, amount_zat, memo, fee_zat, change_zat, note_selection: old.note_selection.clone(), target_height: anchor, expiry_height: expiry, phase: "draft".into(), replaces: Some(Replaces { attempt: old.attempt.clone(), cancel }), ..Default::default() };
+        let p = Payment { attempt: hex::encode(random), vault: vault.clone(), proposer: v.slot, recipient, amount_zat, memo, fee_zat, change_zat, note_selection: old.note_selection.clone(), target_height: anchor, expiry_height: expiry, phase: "draft".into(), replaces: Some(Replaces { attempt: old.attempt.clone(), cancel }), created_at: Some(unix_now()), ..Default::default() };
         check_intent(&p, &v)?;
         check_replacement(&data, &pass, &v, &p)?;
-        // The note stays reserved: `reconcile` keeps it so while either payment is in flight.
         save_payment(&data, &pass, &p)?;
         Ok(json!({"attempt":p.attempt,"recipient":p.recipient,"amount_zat":amount_zat.to_string(),"fee_zat":fee_zat.to_string(),"change_zat":change_zat.to_string()}))
     })
@@ -2378,8 +2695,6 @@ fn all_payments(data: &Path, pass: &str, vault: &str) -> Result<Vec<Payment>, St
         .collect()
 }
 
-/// Keep published payments reconciled while unlocked, including payments settled on a chain
-/// that can reorganize. Also read control sessions to pick up the proposer's signed copy.
 fn watch_chain(st: &Shared, data: &Path, pass: &str, vault: &str) -> Result<(), String> {
     let key = format!("chain/{vault}");
     if !st.active_payments.lock().map_err(|e| e.to_string())?.insert(key.clone()) {
@@ -2408,6 +2723,267 @@ fn watch_chain(st: &Shared, data: &Path, pass: &str, vault: &str) -> Result<(), 
     Ok(())
 }
 
+#[derive(Clone, Default)]
+pub(super) struct ControlStatus {
+    in_progress: bool,
+    last_ok_at: Option<u64>,
+    last_error: Option<&'static str>,
+}
+
+fn control_status(st: &AppState, vault: &str) -> Value {
+    let status = st.control_status.lock().ok().and_then(|all| all.get(vault).cloned()).unwrap_or_default();
+    json!({"in_progress": status.in_progress, "last_ok_at": status.last_ok_at, "last_error": status.last_error,
+        "witness_error": enrollment_error(st, vault)})
+}
+
+fn set_control_status(st: &AppState, vault: &str, change: impl FnOnce(&mut ControlStatus)) {
+    if let Ok(mut all) = st.control_status.lock() { change(all.entry(vault.to_owned()).or_default()); }
+}
+
+const CONTROL_EVERY: Duration = Duration::from_secs(3);
+
+fn witness_roster(vault: &str, v: &Vault<impl Sized>) -> Result<VaultRoster, String> {
+    Ok(VaultRoster {
+        vault: hex32(vault)?,
+        threshold: v.threshold,
+        keys: v.peers.values().map(|peer| peer.signing).collect(),
+    })
+}
+
+/// The record that a witness pair accepted this roster. Each pair keeps its own, so moving to a new
+/// pair and back still knows the first one accepted.
+fn enrolled_file(name: &[u8; 64]) -> String {
+    format!("witness-enrolled-{}.sealed", blake3::hash(name).to_hex())
+}
+
+/// Enrolls the vault's signers at both witnesses unless that already succeeded for this pair. It
+/// does not repeat a recorded success: a witness that has lost its record must refuse claims, not
+/// start over. The record's name says all it needs to, so one that can't be opened still counts.
+fn require_enrolled(st: &AppState, data: &Path, pass: &str, vault: &str, v: &Vault<impl Sized>) -> Result<(), String> {
+    let roster = witness_roster(vault, v)?;
+    let witness = super::nonce_witness::RelayWitness::for_member(st, &format!("vault {}", &vault[..8.min(vault.len())]))?;
+    let name = witness.enrolled_as(&roster);
+    let dir = member_dir(data, vault)?;
+    let file = enrolled_file(&name);
+    let known = dir.exists(&file)
+        || st.witness_enrollment.lock().is_ok_and(|all| all.get(vault) == Some(&Ok(name)));
+    let result = if known { Ok(name) } else {
+        witness.enroll(&roster, &v.identity).map(|()| name).map_err(|failure| failure.message())
+    };
+    if let Ok(mut all) = st.witness_enrollment.lock() { all.insert(vault.to_owned(), result); }
+    if result.is_ok() && !known {
+        // Both witnesses accepted, so the vault can pay whether or not this device can record it.
+        match dir.write_sealed(&file, &name, pass) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => eprintln!(
+                "vault {}: both witnesses enrolled this vault, but LokiSigner couldn't save that ({}); it will ask them again after a restart",
+                &vault[..8.min(vault.len())], e.kind()),
+            _ => {}
+        }
+    }
+    result.map(|_| ()).map_err(str::to_owned)
+}
+
+fn enrollment_error(st: &AppState, vault: &str) -> Option<&'static str> {
+    st.witness_enrollment.lock().ok()?.get(vault).copied()?.err()
+}
+
+const ENROLL_EVERY: Duration = Duration::from_secs(15);
+const ENROLL_EVERY_MAX: Duration = Duration::from_secs(300);
+
+/// Retries enrollment in the background until both witnesses accept it.
+pub(super) fn watch_enrollment(st: &Shared, data: &Path, pass: &str, vault: &str) -> Result<(), String> {
+    if st.witness_enrollment.lock().map_err(|e| e.to_string())?.get(vault).is_some_and(Result::is_ok) {
+        return Ok(());
+    }
+    let key = format!("enroll/{vault}");
+    if !st.active_payments.lock().map_err(|e| e.to_string())?.insert(key.clone()) {
+        return Ok(());
+    }
+    let st = st.clone();
+    let data = data.to_owned();
+    let pass = Zeroizing::new(pass.to_owned());
+    let vault = vault.to_owned();
+    tokio::spawn(async move {
+        let _active = ActivePayment { st: &st, key };
+        let mut wait = ENROLL_EVERY;
+        while !st.is_stopping() && st.session.read().await.is_some() {
+            let (state, data, pass, id) = (st.clone(), data.clone(), pass.clone(), vault.clone());
+            let round = tokio::task::spawn_blocking(move || {
+                let v = load_vault_with(&state, &data, &pass, &id, |_, _, _, _| Ok(()))?;
+                require_enrolled(&state, &data, &pass, &id, &v)
+            }).await;
+            match round {
+                Ok(Ok(())) => { native_event!(&st, Event::WitnessesEnrolled); break; }
+                Ok(Err(_)) => native_event!(&st, Event::WitnessEnrollmentFailed),
+                Err(_) => break,
+            }
+            tokio::select! {
+                _ = st.wait_for_stop() => break,
+                _ = tokio::time::sleep(wait) => {},
+            }
+            wait = (wait * 2).min(ENROLL_EVERY_MAX);
+        }
+    });
+    Ok(())
+}
+
+fn watch_control(st: &Shared, data: &Path, pass: &str, vault: &str) -> Result<(), String> {
+    watch_enrollment(st, data, pass, vault)?;
+    let key = format!("control/{vault}");
+    if !st.active_payments.lock().map_err(|e| e.to_string())?.insert(key.clone()) {
+        return Ok(());
+    }
+    let st = st.clone();
+    let data = data.to_owned();
+    let pass = Zeroizing::new(pass.to_owned());
+    let vault = vault.to_owned();
+    tokio::spawn(async move {
+        let _active = ActivePayment { st: &st, key };
+        while !st.is_stopping() && st.session.read().await.is_some() {
+            let (state, data, pass, id) = (st.clone(), data.clone(), pass.clone(), vault.clone());
+            if tokio::task::spawn_blocking(move || control_round(&state, &data, &pass, &id)).await.is_err() { break; }
+            tokio::select! {
+                _ = st.wait_for_stop() => break,
+                _ = tokio::time::sleep(CONTROL_EVERY) => {},
+            }
+        }
+    });
+    Ok(())
+}
+
+/// A headless member has no UI polling `/api/pending`, so while it is unlocked this starts
+/// [`watch_control`] for every active vault, including vaults joined after unlock.
+pub(super) fn spawn_control_watch(st: &Shared) {
+    if st.config.native || st.control_watch.swap(true, Ordering::SeqCst) { return; }
+    let weak = Arc::downgrade(st);
+    tokio::spawn(async move {
+        while let Some(st) = weak.upgrade() {
+            let session = st.session.read().await.as_ref().map(|s| (s.data.clone(), s.passphrase.clone()));
+            let Some((data, pass)) = session.filter(|_| !st.is_stopping()) else {
+                st.control_watch.store(false, Ordering::SeqCst);
+                // An unlock that raced this exit saw the flag still set and spawned nothing.
+                if st.is_stopping() || st.session.read().await.is_none() || st.control_watch.swap(true, Ordering::SeqCst) { return; }
+                continue;
+            };
+            let vaults: Vec<String> = std::fs::read_dir(data.join("vaults")).into_iter().flatten().flatten()
+                .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+                .filter(|vault| super::ceremony::dir(&data, vault).is_ok_and(|dir| dir.exists("vault.sealed")))
+                .collect();
+            for vault in &vaults {
+                let _ = watch_control(&st, &data, &pass, vault);
+            }
+            if st.proposals.is_some() && st.active_payments.lock().is_ok_and(|mut active| active.insert("proposals".into())) {
+                let st = st.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _active = ActivePayment { st: &st, key: "proposals".into() };
+                    for vault in vaults {
+                        if ask_proposals(&st, &data, &pass, &vault).is_err() {
+                            eprintln!("vault {vault}: error asking about payment requests");
+                        }
+                    }
+                });
+            }
+            drop(st);
+            tokio::time::sleep(CONTROL_EVERY).await;
+        }
+    });
+}
+
+/// Asks [`AppState::proposals`] about each request this member has not answered, then does
+/// what `/api/payment-review` + `/api/payment-approve` (or `/api/payment-discard`) would.
+fn ask_proposals(st: &Shared, data: &Path, pass: &str, vault: &str) -> Result<(), String> {
+    let Some(ask) = &st.proposals else { return Ok(()) };
+    let (v, pending) = {
+        let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+        let v = load_vault(st, data, pass, vault)?;
+        let pending = requests_for(data, pass, vault, v.slot, true)?;
+        (v, pending)
+    };
+    for row in pending {
+        if st.is_stopping() || st.session.blocking_read().is_none() { break; }
+        let Some(attempt) = row["attempt"].as_str() else { continue };
+        let reviewed = {
+            let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+            review_payment(st, data, pass, vault, attempt).and_then(|review| Ok((review, read_payment(data, pass, vault, attempt)?)))
+        };
+        let Ok((review, p)) = reviewed else { continue };
+        let summary = json!({
+            "vault_name": super::vault_label(&v.name), "proposer": p.proposer, "yours": p.proposer == v.slot, "recipient": p.recipient,
+            "amount_zat": p.amount_zat, "fee_zat": p.fee_zat, "change_zat": p.change_zat, "memo": p.memo,
+            "approvals": p.approvals.len(), "threshold": v.threshold, "replaces": p.replaces.as_ref().map(|r| &r.attempt),
+        });
+        match ask(&summary.to_string()) {
+            super::ApprovalAnswer::Approve => {
+                let body = json!({"vault": vault, "attempt": attempt, "review_token": review["review_token"], "intent_hash": review["intent_hash"]});
+                match approve_payment(st, data, pass, &body) {
+                    Ok(_) => eprintln!("payment {attempt}: member {} approved the request on the terminal", v.slot),
+                    Err(error) => eprintln!("payment {attempt}: approval not recorded: {error}"),
+                }
+            }
+            super::ApprovalAnswer::Refuse => {
+                let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+                let mut p = read_payment(data, pass, vault, attempt)?;
+                if dismiss(data, pass, &v, &mut p)? {
+                    eprintln!("payment {attempt}: member {} declined the request on the terminal", v.slot);
+                }
+            }
+            super::ApprovalAnswer::Timeout => {}
+        }
+    }
+    Ok(())
+}
+
+fn control_round(st: &Shared, data: &Path, pass: &str, vault: &str) {
+    set_control_status(st, vault, |s| s.in_progress = true);
+    let started = std::time::Instant::now();
+    let result = (|| {
+        let v = load_vault(st, data, pass, vault)?;
+        let fetch_error = {
+            let lock = control_receiver(st, vault)?;
+            let _receiving = lock.lock().map_err(|e| e.to_string())?;
+            let (skip, read) = {
+                let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+                let payments = all_payments(data, pass, vault)?;
+                (final_control_sessions(&payments, v.slot), read_control_sessions(data, &v, &payments))
+            };
+            let (batches, fetch_error) = fetch_control(st, vault, &v, None, &skip);
+            {
+                let _guard = st.payment.lock().map_err(|e| e.to_string())?;
+                apply_received(st, data, pass, vault, &v, batches)?;
+            }
+            if let Err(error) = close_read_sessions(st, data, pass, &v, vault, read) {
+                eprintln!("vault {vault}: frostd close read control session error");
+                eprintln!("[verbose] vault {}: close read control session: {error}", &vault[..8.min(vault.len())]);
+            }
+            fetch_error
+        };
+        restore_workers(st, data, pass, vault, v.slot)?;
+        fetch_error.map_or(Ok(()), Err)
+    })();
+    let stopping = st.is_stopping();
+    match &result {
+        Ok(()) => {
+            eprintln!("[verbose] vault {}: control sync ok in {} ms", &vault[..8.min(vault.len())], started.elapsed().as_millis());
+            native_event!(st, Event::RelayReachable)
+        }
+        Err(_) if stopping => {}
+        Err(error) => {
+            eprintln!("vault {vault}: frostd control receive error");
+            eprintln!("[verbose] vault {}: control sync failed after {} ms: {error}", &vault[..8.min(vault.len())], started.elapsed().as_millis());
+            native_event!(st, Event::RelayUnavailable);
+        }
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    set_control_status(st, vault, |s| {
+        s.in_progress = false;
+        match result {
+            Ok(()) => { s.last_ok_at = Some(now); s.last_error = None; }
+            Err(_) if stopping => {}
+            Err(_) => s.last_error = Some("relay_unavailable"),
+        }
+    });
+}
+
 fn chain_watch_round(st: &Shared, data: &Path, pass: &str, vault: &str) -> Result<bool, String> {
     let in_flight = {
         let _guard = st.payment.lock().map_err(|e| e.to_string())?;
@@ -2416,7 +2992,6 @@ fn chain_watch_round(st: &Shared, data: &Path, pass: &str, vault: &str) -> Resul
     };
     if in_flight {
         let v = load_vault(st, data, pass, vault)?;
-        // A co-signer must be able to receive control notices even if chain scanning fails.
         let _guard = st.payment.lock().map_err(|e| e.to_string())?;
         let _ = sync_control(st, data, pass, vault, &v);
         let (mut w, _, _) = wallet(st, data, pass, vault, &v)?;
@@ -2426,7 +3001,6 @@ fn chain_watch_round(st: &Shared, data: &Path, pass: &str, vault: &str) -> Resul
 }
 const WATCH_EVERY: Duration = Duration::from_secs(30);
 
-/// This member's payments of the vault, most recently changed first.
 fn local_attempts(data: &Path, vault: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(payment_dir(data, vault)?.path()).map_err(|e| e.to_string())? {
@@ -2448,6 +3022,14 @@ fn restore_workers(st: &Shared, data: &Path, pass: &str, vault: &str, slot: u16)
     watch_chain(st, data, pass, vault)
 }
 
+/// Called with `st.payment` held.
+fn dismiss(data: &Path, pass: &str, v: &Vault, p: &mut Payment) -> Result<bool, String> {
+    if !can_dismiss(p, v.slot) { return Ok(false); }
+    p.phase = "dismissed".into();
+    save_payment(data, pass, p)?;
+    Ok(true)
+}
+
 fn can_dismiss(p: &Payment, slot: u16) -> bool {
     p.proposer != slot
         && !p.approval_requested
@@ -2458,8 +3040,6 @@ fn can_dismiss(p: &Payment, slot: u16) -> bool {
 }
 
 fn discardable(data: &Path, p: &Payment) -> Result<(), String> {
-    // No nonce exists before the proposer's worker marks `approval_started`; after it, one may
-    // be in use, so a request can be cancelled only while it is still collecting approvals.
     if p.phase == "signing" && p.approval_started {
         return Err("signing already started; this payment can no longer be cancelled".into());
     }
@@ -2472,10 +3052,12 @@ fn discardable(data: &Path, p: &Payment) -> Result<(), String> {
         return Err("only an open request, a failed unsigned payment or a draft can be discarded".into());
     }
     let dir = member_dir(data, &p.vault)?;
-    let burn = format!("{}{}.burn", p.attempt, p.attempt);
-    for nonces in ["signer/nonces", "signer-nonces"] {
-        if dir.path().join(nonces).join(&burn).try_exists().map_err(|e| e.to_string())? {
-            return Err("a signature share was released; keep the input reserved for recovery".into());
+    for spend in spend_refs(p)? {
+        let burn = format!("{}{}.burn", hex::encode(spend.payment_id), hex::encode(spend.attempt_id));
+        for nonces in ["signer/nonces", "signer-nonces"] {
+            if dir.path().join(nonces).join(&burn).try_exists().map_err(|e| e.to_string())? {
+                return Err("a signature share was released; keep the inputs reserved for recovery".into());
+            }
         }
     }
     Ok(())
@@ -2493,9 +3075,6 @@ fn close_if_present(tx: &mut FrostdTransport, session: Uuid) -> Result<(), Strin
     Ok(())
 }
 
-/// Everything a discard does before releasing the note. Runs under `st.payment`. An open
-/// request is cancelled even while the proposer's worker waits for approvals: the worker takes
-/// the same lock to mark `approval_started` and stops once the phase is no longer `signing`.
 fn stop_payment(
     st: &Shared,
     data: &Path,
@@ -2510,7 +3089,6 @@ fn stop_payment(
         p.phase = "failed".into();
     }
     discardable(data, p)?;
-    // Published and not failed: an open request, or a cancel interrupted after `discarding`.
     let cancel = !p.approval_started && p.error.is_none() && p.control_session_id.is_some();
     if !cancel
         && st
@@ -2524,8 +3102,6 @@ fn stop_payment(
     p.phase = "discarding".into();
     save_payment(data, pass, p)?;
     if let Some(session) = p.session_id {
-        // Every group needs this proposer, which hasn't released a share (`discardable`).
-        // `discarding` prevents it from signing later, even if the relay lost both sessions.
         if p.control_session_id.is_some() {
             let _ = send_control(st, v, p, "cancelled", &members(v));
         }
@@ -2543,29 +3119,22 @@ fn stop_payment(
         p.session_id = None;
         save_payment(data, pass, p)?;
     }
-    // The control session stays open: closing it would drop the notice for members who have
-    // not read it yet. frostd expires the session once it is idle.
     Ok(())
 }
 
-/// Discards a draft or a failed unsigned payment, or cancels a request still collecting
-/// approvals, and releases its reserved note. An unapproved peer proposal is only hidden here.
 pub(super) async fn discard(State(st): State<Shared>, Json(body): Json<Value>) -> Reply {
     with_body(st, body, |st, data, pass, body| {
         let (vault, attempt) = pair(&body)?;
         let v = load_vault(&st, &data, &pass, &vault)?;
         let mut p = read_payment(&data, &pass, &vault, &attempt)?;
-        if can_dismiss(&p, v.slot) {
-            // Keep a local tombstone so replayed notices cannot recreate the proposal.
-            p.phase = "dismissed".into();
-            save_payment(&data, &pass, &p)?;
+        if dismiss(&data, &pass, &v, &mut p)? {
             return Ok(json!({"phase":"dismissed"}));
         }
         stop_payment(&st, &data, &pass, &v, &mut p)?;
         let (mut w, _, _) = wallet(&st, &data, &pass, &vault, &v)?;
         w.release_inputs(
             zcash_client_backend::wallet::LockOwner::new(hex32(&attempt)?),
-            &[hex32(&p.note_selection[0])?],
+            &input_nullifiers(&p)?,
         )?;
         p.phase = "cancelled".into();
         save_payment(&data, &pass, &p)?;
@@ -2588,11 +3157,7 @@ pub(super) async fn payments(
     };
     blocking(move || {
         let v = load_vault(&st, &data, &pass, &vault)?;
-        {
-            let _guard = st.payment.lock().map_err(|e| e.to_string())?;
-            let _ = sync_control(&st, &data, &pass, &vault, &v);
-        }
-        restore_workers(&st, &data, &pass, &vault, v.slot)?;
+        watch_control(&st, &data, &pass, &vault)?;
         let _guard = st.payment.lock().map_err(|e| e.to_string())?;
         let all = all_payments(&data, &pass, &vault)?;
         let active = st.active_payments.lock().map_err(|e| e.to_string())?.clone();
@@ -2607,7 +3172,6 @@ pub(super) async fn payments(
                 "signers": p.signers, "approvals": p.approvals, "approval_requested": p.approval_requested,
                 "can_discard": p.proposer == v.slot && discardable(&data, p).is_ok(),
                 "can_dismiss": can_dismiss(p, v.slot),
-                // Any member holding the checked transaction may send it, or send it again.
                 "can_send": !busy && (can_send(p) || finishing),
                 "sending": busy && finishing,
                 "can_replace": stuck(&data, &v, p, &all)?,
@@ -2616,14 +3180,23 @@ pub(super) async fn payments(
                 "mined_height": p.mined_height,
                 "target_height": p.target_height, "expiry_height": p.expiry_height,
                 "signing_expiry": p.signing_expiry, "tx_expiry": held_tx_expiry(&v, p),
-                "error": p.error,
+                "error": p.error, "failure_reason": p.failure_reason,
+                "created_at": created_at(&data, p),
             }));
         }
-        Ok(json!({"payments":out, "chain_trust": PROVIDER_REPORTED}))
+        let received = st.received.lock().ok().and_then(|all| all.get(&vault).cloned()).unwrap_or_default();
+        for r in received {
+            out.push(json!({
+                "attempt": r.txid, "txid": r.txid, "direction": "received", "phase": "confirmed",
+                "recipient": "", "amount_zat": r.value_zat.to_string(), "mined_height": r.mined_height,
+                "created_at": r.block_time, "tx_verified": true,
+            }));
+        }
+        out.sort_by_key(|row| std::cmp::Reverse(row["created_at"].as_u64().unwrap_or(0)));
+        Ok(json!({"payments":out, "chain_trust": PROVIDER_REPORTED, "sync": control_status(&st, &vault)}))
     }).await
 }
 
-/// The expiry height of the transaction this member holds for `p`, read from its bytes.
 fn held_tx_expiry(v: &Vault, p: &Payment) -> Option<u32> {
     let raw = hex::decode(p.raw_tx.as_deref()?).ok()?;
     let tx = zcash_primitives::transaction::Transaction::read(
@@ -2634,9 +3207,13 @@ fn held_tx_expiry(v: &Vault, p: &Payment) -> Option<u32> {
     Some(tx.expiry_height().into())
 }
 
-/// A co-signer's approval inbox: payments in this member's local store that another member
-/// proposed, that are still open to this member, and that it has not yet approved.
 fn pending_for(data: &Path, pass: &str, vault: &str, slot: u16) -> Result<Vec<Value>, String> {
+    requests_for(data, pass, vault, slot, false)
+}
+
+/// With `own`, also this member's own published requests it has not approved yet: a headless
+/// proposer has no UI to approve its own request, so the terminal asks it too.
+fn requests_for(data: &Path, pass: &str, vault: &str, slot: u16, own: bool) -> Result<Vec<Value>, String> {
     let dir = payment_dir(data, vault)?;
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir.path()).map_err(|e| e.to_string())? {
@@ -2650,7 +3227,7 @@ fn pending_for(data: &Path, pass: &str, vault: &str, slot: u16) -> Result<Vec<Va
         }
         let p = read_payment(data, pass, vault, attempt)?;
         if p.phase == "signing"
-            && p.proposer != slot
+            && (own || p.proposer != slot)
             && (p.signers.is_empty() || p.signers.contains(&slot))
             && !p.approval_requested
             && p.error.is_none()
@@ -2674,21 +3251,14 @@ pub(super) async fn pending(
         Err(e) => return e,
     };
     blocking(move || {
-        // load_vault authorizes the caller as a member of this vault before listing anything.
         let v = load_vault(&st, &data, &pass, &vault)?;
-        {
-            let _guard = st.payment.lock().map_err(|e| e.to_string())?;
-            sync_control(&st, &data, &pass, &vault, &v)?;
-        }
-        restore_workers(&st, &data, &pass, &vault, v.slot)?;
+        watch_control(&st, &data, &pass, &vault)?;
         let _guard = st.payment.lock().map_err(|e| e.to_string())?;
-        Ok(json!({"pending": pending_for(&data, &pass, &vault, v.slot)?}))
+        Ok(json!({"pending": pending_for(&data, &pass, &vault, v.slot)?, "sync": control_status(&st, &vault)}))
     })
     .await
 }
 
-/// A payment's current status for the UI (replaces the removed UI-facing payment-session GET):
-/// the sealed intent this member already holds locally, plus live signer readiness.
 pub(super) async fn status(
     State(st): State<Shared>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -2704,13 +3274,14 @@ pub(super) async fn status(
     blocking(move || {
         let v = load_vault(&st, &data, &pass, &vault)?;
         ensure_worker(&st, &data, &pass, &vault, &attempt, v.slot)?;
+        watch_control(&st, &data, &pass, &vault)?;
         let _guard = st.payment.lock().map_err(|e| e.to_string())?;
-        let _ = sync_control(&st, &data, &pass, &vault, &v);
         let p = read_payment(&data, &pass, &vault, &attempt)?;
         Ok(json!({
+            "sync": control_status(&st, &vault),
             "phase": reported_phase(&p),
             "chain_trust": PROVIDER_REPORTED,
-            "approvals":p.approvals,"error":p.error,"approval_requested":p.approval_requested,
+            "approvals":p.approvals,"error":p.error,"failure_reason":p.failure_reason,"approval_requested":p.approval_requested,
             "signatures_received": p.signed_pczt.is_some() || p.tx_verified,
             "txid": p.txid.filter(|_| p.tx_verified), "replaces": p.replaces, "spent_by": p.replaced_by,
             "replaced_by": if p.phase == "replaced" && p.tx_verified { p.replaced_by.as_deref() } else { None },
@@ -2729,6 +3300,16 @@ pub(super) async fn status(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn draft_errors_map_to_fixed_log_reasons() {
+        use crate::host::diagnostics::DraftRefusal;
+        assert_eq!(draft_refusal(&format!("{} Incoming deposits need 3 confirmations before they can be spent.", crate::wallet_store::FUNDS_WAITING)),
+            DraftRefusal::WaitingForConfirmations);
+        assert_eq!(draft_refusal(TOO_MANY_NOTES), DraftRefusal::NoSingleNote);
+        assert_eq!(draft_refusal("fund payment: insufficient balance"), DraftRefusal::InsufficientFunds);
+        assert_eq!(draft_refusal("invalid amount_zat"), DraftRefusal::Other);
+    }
+
     use super::*;
     use orchard::{
         keys::Scope,
@@ -2773,7 +3354,6 @@ mod tests {
         let dir = ceremony::dir(&data, &vault).unwrap();
         let sdir = ceremony::signer_dir(&data, &vault).unwrap();
 
-        // Make a certified DKG store without requiring a relay or biometric hardware.
         let mut members = Vec::new();
         let mut roster = Vec::new();
         for id in 1..=3 {
@@ -2815,8 +3395,6 @@ mod tests {
         }
         let (public, fvk) = members[0].1.hosted_metadata().unwrap();
         drop(members);
-        // load_vault checks a separate profile relay identity. Use the same public identity
-        // as member 1's store, taken from the store's sealed identity file.
         let se = SoftwareSecureElement::persistent(&sdir, pass).unwrap();
         let store = crate::signer::store::SignerStore::open(&sdir).unwrap();
         let (_, identity) = store.read(&se, crate::signer::store::FileKind::Identity).unwrap().unwrap();
@@ -2841,7 +3419,6 @@ mod tests {
             (1, "Hidden\nname", "open vault 49494949")]
         {
             if unwraps == 1 {
-                // Recovery publishes a store with only the share, not the DKG checkpoint.
                 for file in ["identity.sealed", "roster.sealed", "setup.sealed"] {
                     std::fs::remove_file(sdir.join(file)).unwrap();
                 }
@@ -2869,8 +3446,6 @@ mod tests {
             drop(signer);
             payment_scope.closed = true;
 
-            // The cold approval path can hand an already authorized signer to the round.
-            // The round must reuse it, not authenticate again or reuse the closed vault scope.
             st.viewing_keys.lock().unwrap().clear();
             let (v, opened) = load_vault_for_approval(&st, &data, pass, &p).unwrap();
             let signer = payment_signer_for_round(&st, &data, pass, &p, &v, Box::new(|_| false), opened).unwrap();
@@ -2982,8 +3557,6 @@ mod tests {
         };
         review_candidate(&pczt, &p, &v).unwrap();
 
-        // A candidate with the right terms but no fee openings is blocked in the worker's
-        // review, before it can reach sign_approve. Only that typed refusal prompts a notice.
         let unverified = pczt::roles::redactor::Redactor::new(pczt::Pczt::parse(&pczt).unwrap())
             .redact_ironwood_with(|mut bundle| bundle.redact_actions(|mut action| action.clear_rcv()))
             .finish()
@@ -3002,7 +3575,6 @@ mod tests {
         on_refusal(&SignerError::Other(error.to_string()));
         assert!(rx.try_recv().is_err());
 
-        // Once the proposer fixes a shorter real expiry, a candidate built for the bound is refused.
         p.signing_expiry = Some(p.expiry_height - 1);
         assert!(review_candidate(&pczt, &p, &v).is_err());
         p.signing_expiry = Some(p.expiry_height);
@@ -3011,7 +3583,109 @@ mod tests {
         assert!(review_candidate(&pczt, &p, &v).is_err());
     }
 
-    /// A vault member's view: a share of a throwaway 2-of-3 key plus the roster.
+    /// A payment signed for either side of Testnet NU8 carries the branch and version of its
+    /// target height, and only that era's final-transaction check accepts it.
+    #[test]
+    fn final_transaction_follows_the_target_height_era() {
+        let nu8 = VaultNetwork::Testnet
+            .activation_height(NetworkUpgrade::Nu8)
+            .map(u32::from);
+        assert_eq!(nu8, Some(4_726_000));
+        let eras = [(TESTNET_NU7_BIRTH + 1, BranchId::Nu7), (4_726_000 + 1, BranchId::Nu8)];
+        let (shares, public) =
+            frost::keys::generate_with_dealer(3, 2, frost::keys::IdentifierList::Default, &mut OsRng)
+                .unwrap();
+        let ak: [u8; 32] = public.verifying_key().serialize().unwrap().try_into().unwrap();
+        let fvk = zip2005::frost_viewing_key(&ak, &[42u8; 32]).unwrap();
+        let rho = Rho::from_bytes(&[1u8; 32]).unwrap();
+        let rseed = RandomSeed::from_bytes([2u8; 32], &rho).unwrap();
+        let note = orchard::Note::from_parts(
+            fvk.address_at(0u64, Scope::External),
+            NoteValue::from_raw(625_000_000),
+            rho,
+            rseed,
+            NoteVersion::V3,
+        )
+        .unwrap();
+        let cmx = orchard::note::ExtractedNoteCommitment::from(note.commitment()).to_bytes();
+        let tree = crate::witness::CommitmentTree::build(&[cmx]).unwrap();
+        let signers: Vec<_> = [1u16, 2].map(|id| frost::Identifier::try_from(id).unwrap()).into();
+        let packages: BTreeMap<_, _> = signers
+            .iter()
+            .map(|id| (*id, frost::keys::KeyPackage::try_from(shares[id].clone()).unwrap()))
+            .collect();
+
+        let mut signed = Vec::new();
+        for (target_height, branch) in eras {
+            let (nonces, commitments): (BTreeMap<_, _>, BTreeMap<_, _>) = signers
+                .iter()
+                .map(|id| {
+                    let (n, c) = frost::round1::commit(packages[id].signing_share(), &mut OsRng);
+                    ((*id, n), (*id, c))
+                })
+                .unzip();
+            let (params, seed) = frost_rerandomized::RandomizedParams::new_from_commitments(
+                public.verifying_key(),
+                &commitments,
+                OsRng,
+            )
+            .unwrap();
+            let alpha: [u8; 32] = params.randomizer().serialize().try_into().unwrap();
+            let payment = crate::signer::PublicPaymentParams {
+                recipient: fvk.address_at(7u64, Scope::External),
+                amount: Zatoshis::const_from_u64(40_000_000),
+                memo: MemoBytes::empty(),
+                target_height,
+                expiry_height: target_height + 1_152,
+            };
+            let candidate =
+                crate::builder::build_unsigned(&fvk, &VaultNetwork::Testnet, &payment, &[note], &[alpha])
+                    .unwrap();
+            let candidate = pczt::Pczt::parse(&candidate).unwrap();
+            assert_eq!(*candidate.global().consensus_branch_id(), u32::from(branch));
+            assert_eq!(*candidate.global().tx_version(), zcash_protocol::constants::V6_TX_VERSION);
+
+            let nf = note.nullifier(&fvk).to_bytes();
+            let index = candidate.ironwood().actions().iter().position(|a| a.spend().nullifier() == &nf).unwrap();
+            let mut signer = pczt::roles::signer::Signer::new(candidate).unwrap();
+            let sighash = signer.shielded_sighash();
+            let package = frost::SigningPackage::new(commitments, &sighash);
+            let sig_shares: BTreeMap<_, _> = signers
+                .iter()
+                .map(|id| {
+                    let share = frost_rerandomized::sign_with_randomizer_seed(
+                        &package,
+                        &nonces[id],
+                        &packages[id],
+                        &seed,
+                    )
+                    .unwrap();
+                    (*id, share)
+                })
+                .collect();
+            let sig = frost_rerandomized::aggregate(&package, &sig_shares, &public, &params).unwrap();
+            let sig: [u8; 64] = sig.serialize().unwrap().try_into().unwrap();
+            signer.apply_ironwood_signature(index, sig.into()).unwrap();
+            let pczt = signer.finish();
+            let (raw, txid) = crate::tx_finalize::prove(
+                pczt,
+                sighash,
+                vec![(index, tree.path(0).unwrap())],
+                tree.root().to_bytes(),
+            )
+            .unwrap();
+            let p = Payment { target_height, expiry_height: target_height + 1_152, ..Default::default() };
+            check_final_transaction(VaultNetwork::Testnet, &p, &raw, &txid.to_string(), sighash).unwrap();
+            signed.push((raw, txid, sighash));
+        }
+
+        // Each transaction is refused under the other era's height.
+        for ((raw, txid, sighash), (target_height, _)) in signed.iter().zip(eras.iter().rev()) {
+            let p = Payment { target_height: *target_height, expiry_height: target_height + 1_152, ..Default::default() };
+            assert!(check_final_transaction(VaultNetwork::Testnet, &p, raw, &txid.to_string(), *sighash).is_err());
+        }
+    }
+
     fn member(identity: &Identity, peers: &BTreeMap<u16, PublicIdentity>) -> Vault {
         let (shares, public) = frost::keys::generate_with_dealer(
             3,
@@ -3048,20 +3722,17 @@ mod tests {
         let peers = BTreeMap::from([(1, identity.public())]);
         let v = Arc::new(member(&identity, &peers));
         let p = open_payment(&hex::encode([2; 32]), 1);
-        // A member that would approve, but has no `--nonce-witnesses`.
         let config = crate::host::config_from_args(&[
             "--data".into(), data.to_str().unwrap().into(), "--port".into(), "0".into(),
             "--frostd-url".into(), "http://127.0.0.1:9".into(),
         ]).unwrap();
         let approval: crate::host::LocalApproval = Arc::new(|_, _| super::super::ApprovalAnswer::Approve);
         let st = std::sync::Arc::new(AppState { approval: Some(approval), ..AppState::new(config) });
-        // Refused before it contacts frostd (unreachable here) or opens any signer.
         let refused = sign(&st, &data, "pass", &p, &v, None, &|| Ok(())).unwrap_err();
         assert!(refused.contains("--nonce-witnesses"), "{refused}");
         assert!(!data.exists(), "nothing was written");
     }
 
-    /// A request no member has acted on yet: proposed by `proposer`, open to every member.
     fn open_payment(vault: &str, proposer: u16) -> Payment {
         Payment {
             attempt: hex::encode([1; 32]),
@@ -3095,7 +3766,6 @@ mod tests {
 
     fn state(data: &Path, frostd_url: &str) -> Shared {
         use crate::host::state::{AppState, Config};
-        // These members stand in for a member who approves every payment natively.
         let approval: crate::host::LocalApproval = Arc::new(|_, _| super::super::ApprovalAnswer::Approve);
         std::sync::Arc::new(AppState { approval: Some(approval), ..AppState::new(Config {
             registration: None, native: false,
@@ -3109,7 +3779,6 @@ mod tests {
             transport: "frostd".into(),
             secure_element: "software".into(),
             operator_bundle: None,
-            // Two provisioned dev relays (`examples/provision_nonce_witnesses`).
             nonce_witnesses: std::env::var_os("LOKI_NONCE_WITNESSES").map(Into::into),
             operator_key: None,
             enrollment_issuer: None,
@@ -3198,7 +3867,6 @@ mod tests {
             if watch {
                 let payments = wallet_request(&format!("payments?vault={vault}"), None, false);
                 assert_eq!(payments["status"], 200, "{payments}");
-                // Let the offline round reach its inter-scan wait, not just the task queue.
                 std::thread::sleep(Duration::from_millis(500));
             }
             let lock = std::time::Instant::now();
@@ -3239,15 +3907,12 @@ mod tests {
         let mut copy = attempt.clone();
         copy.phase = "approved".into();
         save_payment(&b, "pass", &copy).unwrap();
-        // Neither a sender log nor sender teardown synchronizes the receiver.
         let sender = std::sync::Arc::new(sender);
         sender.stopping.send_replace(true);
         let error = "native reviewer refused";
         record_failure(&sender, &a, "pass", &vault, &attempt.attempt, error.into(), Some(FailureReason::Refused));
         assert_eq!(read_payment(&a, "pass", &vault, &attempt.attempt).unwrap().error.as_deref(), Some(error));
         assert_eq!(read_payment(&b, "pass", &vault, &attempt.attempt).unwrap().phase, "approved");
-        // Run the normal background watcher, with no lightwalletd configured. No API call
-        // drains the mailbox on its behalf, and the assertion reopens the sealed peer record.
         *receiver.session.blocking_write() = Some(super::super::state::Session { data: b.clone(), passphrase: Zeroizing::new("pass".into()) });
         let rt = runtime().unwrap();
         {
@@ -3282,7 +3947,6 @@ mod tests {
             .collect();
         let a = member(&identities[0], &peers);
         let b = member(&identities[1], &peers);
-        // Every refusal comes before frostd is contacted, so no relay is needed.
         let st = state(&data, "http://127.0.0.1:9");
         let vault = hex::encode([2; 32]);
         let mut p = open_payment(&vault, 1);
@@ -3290,7 +3954,6 @@ mod tests {
         p.control_session_id = Some(Uuid::new_v4());
         p.approval_requested = true;
         p.approvals = vec![1, 2];
-        // The group is fixed and the worker prepares outside the lock: still cancellable.
         p.signers = vec![1, 2];
         st.active_payments
             .lock()
@@ -3306,7 +3969,6 @@ mod tests {
             assert_eq!(saved.session_id, p.session_id);
         };
         refused(&p, &b, "only the proposer");
-        // Once the worker marked `approval_started` under the lock, nonces may be in use.
         p.approval_started = true;
         assert!(discardable(&data, &p).is_err());
         refused(&p, &a, "signing already started");
@@ -3329,7 +3991,6 @@ mod tests {
     #[tokio::test]
     async fn approve_needs_the_reviewed_intent_hash_and_records_nothing_without_it() {
         let data = std::env::temp_dir().join(format!("loki-consent-approve-{}", Uuid::new_v4()));
-        // Every refusal comes before the vault or frostd is used.
         let st = state(&data, "http://127.0.0.1:9");
         *st.session.write().await = Some(crate::host::state::Session {
             data: data.clone(),
@@ -3383,7 +4044,6 @@ mod tests {
             network_branch_id: 0,
             fee_verified: true,
         };
-        // The member's native dialog: counts how often it is asked and answers `member_says`.
         let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let member_says = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let dialog: super::super::LocalApproval = {
@@ -3394,23 +4054,19 @@ mod tests {
                 else { super::super::ApprovalAnswer::Refuse }
             })
         };
-        let native = || super::super::approval_policy(Some(dialog.clone()), Network::Testnet, 1, None);
+        let native = || super::super::approval_policy(Some(dialog.clone()), Network::Testnet, 1, None, None);
         let mut policy = payment_approval(&data, "pass", &p, &v.network, native(), None, None).unwrap();
         let mut approves = |candidate: &CandidateRef, sighash: [u8; 32], view: &crate::signer::wysiwys::PaymentView| {
             policy(&crate::signer::local::ApprovalRequest { candidate, sighash, view })
         };
-        // No consent record yet.
         assert!(!approves(&candidate, sighash, &view));
         record_consent(&data, "pass", &p).unwrap();
-        // Consent, but no candidate sighash pinned yet.
         assert!(!approves(&candidate, sighash, &view));
         pin_sighash(&data, "pass", &p, sighash).unwrap();
         assert!(pin_sighash(&data, "pass", &p, [8; 32]).is_err());
-        // Binding failures never reach the member's dialog.
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(approves(&candidate, sighash, &view));
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // The binding holds but the member declines in the dialog: refused.
         member_says.store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(!approves(&candidate, sighash, &view));
         member_says.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3427,7 +4083,6 @@ mod tests {
         let mut changed = view.clone();
         changed.expiry_height += 1;
         assert!(!approves(&candidate, sighash, &changed));
-        // The consent recorded for these terms neither changes nor approves other terms.
         let mut terms = p.clone();
         terms.amount_zat += 1;
         assert!(record_consent(&data, "pass", &terms).is_err());
@@ -3437,12 +4092,10 @@ mod tests {
         let request = crate::signer::local::ApprovalRequest { candidate: &candidate, sighash, view: &changed };
         assert!(!policy(&request));
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
-        // Without a native approval channel (headless), even the bound request is refused.
         let mut headless = payment_approval(&data, "pass", &p, &v.network,
-            super::super::approval_policy(None, Network::Testnet, 1, None), None, None).unwrap();
+            super::super::approval_policy(None, Network::Testnet, 1, None, None), None, None).unwrap();
         assert!(!headless(&crate::signer::local::ApprovalRequest { candidate: &candidate, sighash, view: &view }));
 
-        // The worker hasn't polled again yet, but the wallet has ended the attempt.
         let st = state(&data, "http://127.0.0.1:9");
         *st.session.blocking_write() = Some(crate::host::state::Session {
             data: data.clone(), passphrase: Zeroizing::new("pass".into()),
@@ -3619,7 +4272,6 @@ mod tests {
         let mut control = relay(&m[0].identity, &url).unwrap();
         let control_ch = control.open(&everyone, 4).unwrap();
         p.control_session_id = Some(control_ch.session_id());
-        // The proposer approved and its worker waits for one more approval.
         p.approval_requested = true;
         record_approval(&mut p, 1);
         save_payment(&dirs[0], "pass", &p).unwrap();
@@ -3633,8 +4285,6 @@ mod tests {
             sync_control(&url, &dirs[i], "pass", &vault, &m[i]).unwrap();
             assert_eq!(pending_for(&dirs[i], "pass", &vault, m[i].slot).unwrap().len(), 1);
         }
-        // Member 2 approved and waits for the group. Member 4's copy stands in for a member
-        // left outside a group.
         let mut local = read_payment(&dirs[1], "pass", &vault, &p.attempt).unwrap();
         local.approval_requested = true;
         record_approval(&mut local, 2);
@@ -3643,7 +4293,6 @@ mod tests {
         local.phase = "not_selected".into();
         save_payment(&dirs[3], "pass", &local).unwrap();
 
-        // Only the proposer can cancel its request.
         send_control(&url, &m[1], &p, "cancelled", &members(&m[1])).unwrap();
         for i in 2..4 {
             sync_control(&url, &dirs[i], "pass", &vault, &m[i]).unwrap();
@@ -3657,7 +4306,6 @@ mod tests {
         );
 
         stop_payment(&st, &dirs[0], "pass", &m[0], &mut p).unwrap();
-        // The waiting worker rereads this under the lock before it marks `approval_started`.
         let proposer = read_payment(&dirs[0], "pass", &vault, &p.attempt).unwrap();
         assert_eq!(proposer.phase, "discarding");
         assert!(proposer.session_id.is_none());
@@ -3673,8 +4321,6 @@ mod tests {
                 .unwrap()
                 .is_empty());
         }
-        // Member 2 approved the cancelled request. The identical payment on the same note,
-        // proposed again as a fresh request or as a retry of it, needs a fresh approval.
         for (n, replaces) in [(4u8, None), (5, Some(Replaces { attempt: p.attempt.clone(), cancel: false }))] {
             let mut again = open_payment(&vault, 1);
             again.recipient = p.recipient.clone();
@@ -3708,7 +4354,6 @@ mod tests {
             .collect();
         let mut v = member(&identities[1], &peers);
         let mut p = open_payment(&hex::encode([2; 32]), 2);
-        // Arrival order decides, not slot numbers; the proposer must approve too.
         for (threshold, approvals, group) in [
             (2, vec![], None),
             (2, vec![3, 1], None),
@@ -3733,7 +4378,6 @@ mod tests {
 
     #[test]
     fn testnet_control_opens_requests_to_every_member_and_signs_with_the_first_approvers() {
-        // Live: frostd plus two provisioned nonce witnesses (hosted signing refuses without).
         let (Ok(url), Some(_)) = (std::env::var("FROSTD_URL"), std::env::var_os("LOKI_NONCE_WITNESSES")) else {
             return;
         };
@@ -3776,7 +4420,6 @@ mod tests {
                 &Outbound::RandomizerSeed([7; 32]),
             )
             .unwrap();
-        // Every member, not a preselected pair, can approve the request.
         for (data, m) in [(data_b, &b), (data_c, &c)] {
             sync_control(&url, data, "pass", &vault, m).unwrap();
             assert_eq!(pending_for(data, "pass", &vault, m.slot).unwrap().len(), 2);
@@ -3800,7 +4443,6 @@ mod tests {
             b"unreadable sealed record"
         );
 
-        // Member 3 approves before member 2, so member 3 signs: arrival order, not slot order.
         let approve = |data: &Path, m: &Vault| {
             let mut local = read_payment(data, "pass", &vault, &p.attempt).unwrap();
             assert!(!local.approval_requested);
@@ -3816,7 +4458,6 @@ mod tests {
         let mut proposer = read_payment(data_a, "pass", &vault, &p.attempt).unwrap();
         assert_eq!(proposer.approvals, vec![3, 2]);
         assert!(signing_group(&proposer, &a).is_none(), "the proposer approves too");
-        // A repeated notice preserves consent; conflicting terms cannot replace it.
         send_control(&url, &a, &p, "intent", &members(&a)).unwrap();
         let mut changed = p.clone();
         changed.amount_zat += 1;
@@ -3825,7 +4466,6 @@ mod tests {
         let local = read_payment(data_b, "pass", &vault, &p.attempt).unwrap();
         assert!(local.approval_requested);
         assert_eq!(local.amount_zat, p.amount_zat);
-        // Only the proposer fixes the group.
         let mut forged = p.clone();
         forged.signers = vec![1, 2];
         send_control(&url, &b, &forged, "start", &[3]).unwrap();
@@ -3837,7 +4477,6 @@ mod tests {
         proposer.signing_expiry = Some(proposer.expiry_height - 1);
         assert_eq!(proposer.signers, vec![1, 3]);
         save_payment(data_a, "pass", &proposer).unwrap();
-        // Human delay exceeds the old timeout without starting a nonce or signing round.
         std::thread::sleep(Duration::from_secs(12));
         sync_control(&url, data_c, "pass", &vault, &c).unwrap();
         assert!(
@@ -3846,11 +4485,9 @@ mod tests {
                 .approval_started
         );
         send_control(&url, &a, &proposer, "start", &members(&a)).unwrap();
-        // A later, different group from the proposer cannot replace the first.
         let mut regroup = proposer.clone();
         regroup.signers = vec![1, 2];
         send_control(&url, &a, &regroup, "start", &members(&a)).unwrap();
-        // Nor can a later expiry, or a `start` without one.
         let mut reexpire = proposer.clone();
         reexpire.signing_expiry = Some(proposer.expiry_height);
         send_control(&url, &a, &reexpire, "start", &members(&a)).unwrap();
@@ -3858,7 +4495,6 @@ mod tests {
         sync_control(&url, data_c, "pass", &vault, &c).unwrap();
         let signer = read_payment(data_c, "pass", &vault, &p.attempt).unwrap();
         assert_eq!(signer.signers, vec![1, 3]);
-        // The group is made of approvers only, so every member shows it fully approved.
         assert_eq!(signer.approvals, vec![3, 1]);
         assert_eq!(signer.signing_expiry, proposer.signing_expiry);
         assert!(signer.start_requested);
@@ -3923,7 +4559,6 @@ mod tests {
 
     #[test]
     fn testnet_signed_artifact_survives_a_delayed_final_send() {
-        // Live: frostd plus two provisioned nonce witnesses (hosted signing refuses without).
         let (Ok(url), Some(_)) = (std::env::var("FROSTD_URL"), std::env::var_os("LOKI_NONCE_WITNESSES")) else {
             return;
         };
@@ -3962,7 +4597,6 @@ mod tests {
             peers: peers.clone(),
             birth_height: TESTNET_NU7_BIRTH,
         };
-        // Members 1 and 3 sign; member 2 is in the session but never joins it.
         let a = Arc::new(make(1));
         let b = Arc::new(make(3));
         let rho = Rho::from_bytes(&[1; 32]).unwrap();
@@ -4026,7 +4660,6 @@ mod tests {
         let st = state(&data, &url);
         let b_data = data.join("b");
         std::fs::create_dir_all(b_data.join("vaults").join(&vault)).unwrap();
-        // Each member's share sits in its own signer store, as after DKG or a restore.
         for (root, slot) in [(&data, 1u16), (&b_data, 3)] {
             use crate::signer::{secure_element::SoftwareSecureElement, store::{FileKind, SignerStore}};
             let sdir = super::super::ceremony::signer_dir(root, &vault).unwrap();
@@ -4055,7 +4688,6 @@ mod tests {
         assert!(reloaded.txid.is_none());
         assert!(discardable(&data, &reloaded).is_err());
 
-        // The final transaction, proved against a one-note tree, as `deliver` builds it.
         let pczt = pczt::Pczt::parse(&signed).unwrap();
         let sighash = pczt::roles::signer::Signer::new(pczt.clone())
             .unwrap()
@@ -4081,8 +4713,6 @@ mod tests {
         p.txid = Some(txid.to_string());
         p.phase = "signed".into();
 
-        // Every member keeps a checked copy before the proposer broadcasts: member 3 signed,
-        // member 2 was outside the group.
         let c = make(2);
         let c_data = data.join("c");
         std::fs::create_dir_all(c_data.join("vaults").join(&vault)).unwrap();
@@ -4096,17 +4726,14 @@ mod tests {
             let copy = read_payment(member_data, "pass", &vault, &p.attempt).unwrap();
             assert!(copy.raw_tx.is_none() && !can_send(&copy));
         }
-        // A copy that does not match the reviewed payment is refused: here its txid, then a
-        // transaction carrying other effects than the signed PCZT.
         let mut forged = p.clone();
         forged.txid = Some(hex::encode([6; 32]));
         send_control(&url, &a, &forged, "signed", &[3]).unwrap();
         forged.txid = p.txid.clone();
         let mut other = raw.clone();
-        other[16] ^= 1; // the expiry height in the transaction header
+        other[16] ^= 1;
         forged.raw_tx = Some(hex::encode(other));
         send_control(&url, &a, &forged, "signed", &[3]).unwrap();
-        // Only the proposer's copy counts.
         send_control(&url, &c, &p, "signed", &[3]).unwrap();
         sync_control(&url, &b_data, "pass", &vault, &b).unwrap();
         let copy = read_payment(&b_data, "pass", &vault, &p.attempt).unwrap();
@@ -4121,7 +4748,6 @@ mod tests {
             assert_eq!(copy.txid, p.txid);
             assert!(can_send(&copy));
         }
-        // After the broadcast notice members keep the transaction, so any of them can resend it.
         send_control(&url, &a, &p, "broadcast", &members(&a)).unwrap();
         sync_control(&url, &c_data, "pass", &vault, &c).unwrap();
         let copy = read_payment(&c_data, "pass", &vault, &p.attempt).unwrap();
@@ -4142,8 +4768,6 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
-    /// A vault wallet that scanned `notes` arriving in one block, then a block in which
-    /// transaction `spender` spends the first of them (or, with `None`, spends nothing).
     fn wallet_with_spend(
         path: &Path,
         fvk: &FullViewingKey,
@@ -4166,7 +4790,7 @@ mod tests {
             .map(|(i, note)| {
                 let enc = IronwoodNoteEncryption::new(None, *note, [0; 512]);
                 CompactOrchardAction {
-                    nullifier: vec![20 + i as u8; 32], // the rho of the note it carries
+                    nullifier: vec![20 + i as u8; 32],
                     cmx: orchard::note::ExtractedNoteCommitment::from(note.commitment())
                         .to_bytes()
                         .to_vec(),
@@ -4211,6 +4835,8 @@ mod tests {
                         }], txid.as_ref().to_vec(), n + 1),
                         None => block(height + 1, vec![], vec![12; 32], n),
                     },
+                    // Anchors sit one block behind the tip's confirmation depth (ZIP 218).
+                    block(height + 2, vec![], vec![0xee; 32], n + u32::from(spender.is_some())),
                 ],
             )
             .unwrap();
@@ -4241,7 +4867,6 @@ mod tests {
         assert_eq!(draft_error(&mut wallet, 50_000, true),
             "Funds for this payment are waiting for confirmations. Incoming deposits need 10 confirmations before they can be spent.");
         assert_eq!(draft_error(&mut wallet, 50_000, false), empty_error);
-        // The amount fits in the deposit but the amount plus fee does not.
         assert_eq!(draft_error(&mut wallet, 995_000, true),
             "fund payment: Insufficient balance (have 0, need 1005000 including fee)");
         let owner = zcash_client_backend::wallet::LockOwner::new([1; 32]);
@@ -4291,8 +4916,6 @@ mod tests {
             ..Default::default()
         };
         let mined_id = Some(*mined.as_ref());
-        // Two members' views of the same events. The first knows both transactions of note 0;
-        // the second never learned the stuck payment's txid, only its replacement's.
         for (stuck_txid, replacement_txid, stuck_ends, replacement_ends) in [
             (Some([12; 32]), mined_id, "replaced", "confirmed"),
             (None, Some([13; 32]), "spent_unverified", "replaced"),
@@ -4330,12 +4953,10 @@ mod tests {
                 usize::from(replacement_ends == "confirmed"),
                 "only a verified match identifies the mined payment"
             );
-            // The open request's note is reserved for every draft; the expired one's is not.
             let other = zcash_client_backend::wallet::LockOwner::new([99; 32]);
             assert!(w.reserve_inputs(other, &[notes[1].nullifier(&fvk).to_bytes()], height + 50).is_err());
             assert_eq!(read(&late).phase, "expired");
             w.reserve_inputs(other, &[notes[2].nullifier(&fvk).to_bytes()], height + 50).unwrap();
-            // Once the request settles, its reservation goes too.
             let mut cancelled = read(&open);
             cancelled.phase = "cancelled".into();
             save_payment(&data, "pass", &cancelled).unwrap();
@@ -4346,11 +4967,6 @@ mod tests {
         }
     }
 
-    /// A reorg can drop the block that confirmed a payment. Each wallet below is the scanned
-    /// chain on one branch (the wallet's own rollback is `wallet_store`'s
-    /// `broadcast_reservation_expires_and_reorg_releases_confirmed_spend`): the payment must not
-    /// stay `confirmed` once its spend is gone, keeps its note reserved, and settles again on
-    /// whatever the next branch mines.
     #[test]
     fn reconcile_reopens_a_confirmed_payment_whose_spend_a_reorg_dropped() {
         use orchard::keys::SpendingKey;
@@ -4396,7 +5012,6 @@ mod tests {
         assert_eq!(read().phase, "confirmed");
         assert_eq!(read().mined_height, Some(height + 1), "the block that mined it");
 
-        // The block that mined it is reorged out; the new branch has no spend of the note.
         let mut w = branch("reorged", None);
         reconcile(&data, "pass", &vault, 1, &mut w).unwrap();
         let reopened = read();
@@ -4411,7 +5026,6 @@ mod tests {
             "its note stays reserved while it may still be mined"
         );
 
-        // A branch that mines another transaction spending the note: it was replaced.
         let rival = TxId::from_bytes([13; 32]);
         reconcile(&data, "pass", &vault, 1, &mut branch("rival", Some(rival))).unwrap();
         let replaced = read();
@@ -4435,7 +5049,6 @@ mod tests {
         old.approval_started = true;
         old.phase = "approved".into();
         save_payment(&data, "pass", &old).unwrap();
-        // A member's own approved copy is not stuck until it stops changing; a failed one is.
         assert!(!stuck(&data, &v, &old, &[old.clone()]).unwrap());
         old.phase = "failed".into();
         save_payment(&data, "pass", &old).unwrap();
@@ -4448,7 +5061,6 @@ mod tests {
         retry.replaces = Some(Replaces { attempt: old.attempt.clone(), cancel: false });
         retry.fee_zat = 10_000;
         check_replacement(&data, "pass", &v, &retry).unwrap();
-        // Members refuse a replacement that spends another note or changes the payment.
         for change in [
             |p: &mut Payment| p.note_selection = vec![hex::encode([6; 32])],
             |p: &mut Payment| p.amount_zat += 1,
@@ -4459,16 +5071,47 @@ mod tests {
             change(&mut changed);
             assert!(check_replacement(&data, "pass", &v, &changed).is_err());
         }
-        // Cancel pays the whole note, less the fee, back to the vault.
         let mut cancel = retry.clone();
         cancel.replaces = Some(Replaces { attempt: old.attempt.clone(), cancel: true });
         cancel.recipient = vault::unified_address(&v.fvk, v.network.network_type());
         cancel.change_zat = 0;
         check_replacement(&data, "pass", &v, &cancel).unwrap();
-        // Once a replacement is in flight, the stuck payment is not offered again.
         assert!(!stuck(&data, &v, &old, &[old.clone(), cancel.clone()]).unwrap());
         cancel.phase = "cancelled".into();
         assert!(stuck(&data, &v, &old, &[old.clone(), cancel]).unwrap());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_headless_member_watches_its_vaults_only_while_unlocked() {
+        use crate::host::state::Session;
+        let data = std::env::temp_dir().join(format!("loki-control-watch-{}", Uuid::new_v4()));
+        let vault = hex::encode([7u8; 32]);
+        std::fs::create_dir_all(data.join("vaults").join(&vault)).unwrap();
+        std::fs::write(data.join("vaults").join(&vault).join("vault.sealed"), b"").unwrap();
+        let st = state(&data, "http://127.0.0.1:9");
+        let running = |st: &Shared| st.control_watch.load(Ordering::SeqCst);
+        let watching = |st: &Shared| st.active_payments.lock().unwrap().contains(&format!("control/{vault}"));
+        async fn until(what: impl Fn() -> bool) -> bool {
+            for _ in 0..100 {
+                if what() { return true; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            false
+        }
+        for _ in 0..2 {
+            let session = Session { passphrase: Zeroizing::new("pass".into()), data: data.clone() };
+            assert!(st.activate_session(st.session_generation(), session).await);
+            assert!(running(&st));
+            assert!(until(|| watching(&st)).await, "unlock syncs the vault's control sessions without an HTTP client");
+            st.lock_session().await;
+            assert!(until(|| !running(&st) && !watching(&st)).await, "locking stops both loops");
+        }
+
+        let mut native = state(&data, "http://127.0.0.1:9");
+        Arc::get_mut(&mut native).unwrap().config.native = true;
+        spawn_control_watch(&native);
+        assert!(!running(&native), "the native app polls from its UI");
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -4535,39 +5178,38 @@ mod tests {
         failed.raw_tx = None;
         failed.signed_pczt = Some("signed".into());
         assert!(discardable(&data, &failed).is_err());
-        // Member 2's inbox should surface only the first payment.
         save_payment(
             &data,
             "pass",
             &mk([1u8; 32], vec![1, 2], 1, "signing", false),
         )
-        .unwrap(); // must approve → shown
+        .unwrap();
         save_payment(
             &data,
             "pass",
             &mk([2u8; 32], vec![1, 3], 1, "signing", false),
         )
-        .unwrap(); // not a signer → hidden
+        .unwrap();
         save_payment(
             &data,
             "pass",
             &mk([3u8; 32], vec![1, 2], 1, "signing", true),
         )
-        .unwrap(); // already approved → hidden
+        .unwrap();
         save_payment(
             &data,
             "pass",
             &mk([4u8; 32], vec![2, 1], 2, "signing", false),
         )
-        .unwrap(); // own proposal → hidden
+        .unwrap();
         save_payment(
             &data,
             "pass",
             &mk([5u8; 32], vec![1, 2], 1, "broadcast", false),
         )
-        .unwrap(); // not signing → hidden
+        .unwrap();
         save_payment(&data, "pass", &mk([6u8; 32], vec![], 3, "signing", false))
-            .unwrap(); // open to every member → shown
+            .unwrap();
 
         let mut seen: Vec<String> = pending_for(&data, "pass", &vault, 2)
             .unwrap()
@@ -4576,6 +5218,14 @@ mod tests {
             .collect();
         seen.sort();
         assert_eq!(seen, vec![hex::encode([1u8; 32]), hex::encode([6u8; 32])]);
+        let mut asked: Vec<String> = requests_for(&data, "pass", &vault, 2, true)
+            .unwrap()
+            .iter()
+            .map(|p| p["attempt"].as_str().unwrap().to_owned())
+            .collect();
+        asked.sort();
+        assert_eq!(asked, vec![hex::encode([1u8; 32]), hex::encode([4u8; 32]), hex::encode([6u8; 32])],
+            "the terminal also asks the proposer about its own unapproved request");
         std::fs::remove_dir_all(data).unwrap();
     }
 
@@ -4585,12 +5235,10 @@ mod tests {
         let peers: BTreeMap<_, _> = identities.iter().map(|i| (i.public().id, i.public())).collect();
         let v = member(&identities[1], &peers);
         let vault = hex::encode([2; 32]);
-        // Member 2 approved payment 1 and heard its `start`; the round then failed.
         let mut earlier = open_payment(&vault, 1);
         earlier.approval_requested = true;
         earlier.signers = vec![1, 2];
         earlier.phase = "failed".into();
-        // Member 3 retries it: another proposer, a later anchor, the same bound and terms.
         let mut retry = earlier.clone();
         retry.attempt = hex::encode([7; 32]);
         retry.proposer = 3;
@@ -4618,17 +5266,15 @@ mod tests {
             change(&mut e);
             assert!(!repeats(&e, &retry, 2), "{what}");
         }
-        // Which earlier copies carry an approval over, for a co-signer (slot 2) and for the
-        // proposer of the earlier payment (slot 1).
         for (phase, started, signers, slot, counts) in [
-            ("signing", false, false, 2, false), // open request: may be cancelled unread
-            ("signing", false, true, 2, true),   // heard `start`
+            ("signing", false, false, 2, false),
+            ("signing", false, true, 2, true),
             ("signing", true, true, 2, true),
-            ("signing", false, true, 1, false),  // proposer fixed the group, can still cancel
+            ("signing", false, true, 1, false),
             ("signing", true, true, 1, true),
             ("approved", true, true, 2, true),
             ("not_selected", false, true, 2, true),
-            ("failed", false, false, 2, false),  // failed before `start`
+            ("failed", false, false, 2, false),
             ("failed", false, true, 2, true),
             ("failed", true, true, 1, true),
             ("ready", true, true, 1, true),
@@ -4648,7 +5294,6 @@ mod tests {
             e.signers = if signers { vec![1, 2] } else { Vec::new() };
             assert_eq!(repeats(&e, &retry, slot), counts, "{phase} started={started} signers={signers} slot={slot}");
         }
-        // On disk: only a retry naming the approved payment counts, never a cancel request.
         let data = std::env::temp_dir().join(format!("loki-auto-approve-{}", Uuid::new_v4()));
         save_payment(&data, "pass", &earlier).unwrap();
         assert!(approved_before(&data, "pass", &v, &retry));
@@ -4672,8 +5317,6 @@ mod tests {
         let v = member(&identities[1], &peers);
         let vault = hex::encode([2; 32]);
         let data = std::env::temp_dir().join(format!("loki-refused-retry-{}", Uuid::new_v4()));
-        // Member 2 approved payment 1 and heard its `start`, then its signer refused the
-        // candidate; the round failed.
         let mut earlier = open_payment(&vault, 1);
         earlier.recipient = vault::unified_address(&v.fvk, v.network.network_type());
         earlier.approval_requested = true;
@@ -4705,17 +5348,15 @@ mod tests {
             fee_verified: true,
         };
         let declines: super::super::LocalApproval = Arc::new(|_, _| super::super::ApprovalAnswer::Refuse);
-        let native = super::super::approval_policy(Some(declines), Network::Testnet, 2, None);
+        let native = super::super::approval_policy(Some(declines), Network::Testnet, 2, None, None);
         let mut policy = payment_approval(&data, "pass", &earlier, &v.network, native, None, None).unwrap();
         assert!(!policy(&crate::signer::local::ApprovalRequest { candidate: &candidate, sighash, view: &view }));
-        // The refusal stands: the retry waits for this member's own approval again.
         assert!(!approved_before(&data, "pass", &v, &retry));
         std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
     fn the_signing_expiry_is_seven_days_out_bounded_and_outside_the_terms() {
-        // 8,064 blocks above the tip, rounded up to 1,152, never above the approved bound.
         assert_eq!(signing_expiry(4_633_700, 4_700_000).unwrap(), 4_642_560);
         assert_eq!(signing_expiry(4_633_700, 4_640_000).unwrap(), 4_640_000);
         assert_eq!(signing_expiry(1_152, 100_000).unwrap(), 9_216);
@@ -4731,7 +5372,6 @@ mod tests {
         p.signing_expiry = Some(p.target_height + 1);
         check_intent(&p, &v).unwrap();
         assert_eq!(tx_expiry(&p), p.target_height + 1);
-        // Outside the approved terms, like the signing group.
         assert_eq!(intent_hash(&p), hash);
         for bad in [p.target_height, p.expiry_height + 1] {
             p.signing_expiry = Some(bad);

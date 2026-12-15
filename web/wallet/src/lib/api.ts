@@ -1,26 +1,17 @@
 "use client";
 
-// Member calls go to one of two signer kinds, chosen per tab:
-//   - a paired NATIVE member app (loki_member_app): HTTP to its loopback origin with its
-//     process capability (X-Loki-Token), exactly the device API it serves; or
-//   - the in-browser wasm signer (src/lib/signer.ts) on its own origin.
-// A tab paired with a native member routes every member call there; otherwise to the browser
-// signer. Only coordinator calls (/api/members, /api/fund) go to this origin.
-// Explicit .ts extension so Node's test loader resolves the chained import.
-import { signer, ApiError, onboardingGrant, type CreateSignerOpts, type EnrolledMember, type SignerSession, type UnlockOpts } from "./signer.ts";
+import { signer, ApiError, type CreateSignerOpts, type EnrolledMember, type SignerSession, type UnlockOpts } from "./signer.ts";
 import { isLokiSignerUrl } from "./lokisigner-url.ts";
+import { registrationSlot } from "./member-admission.ts";
 export { ApiError };
 export type { CustodyMethod, CreateSignerOpts, EnrolledMember, UnlockOpts } from "./signer";
 export type Slot = { slot: number; signing_pubkey: string; relay_pubkey: string; advertise_url: string; lokisigner_url?: string };
 
-/** Register this in-browser signer into the public roster; returns its allocated member/slot. */
 export function enroll(coordinatorOrigin?: string): Promise<EnrolledMember> { return signer.enroll(coordinatorOrigin); }
 
-// ─── native member (paired tab) ──────────────────────────────────────────────
 type Pairing = { endpoint: string; capability: string; lokisigner?: true };
-const PAIRING = "loki_device_session"; // sessionStorage: headless paste flow only
-const LOKISIGNER_SLOT = "loki_lokisigner_slot"; // public reconnect hint, not authorization
-// Browsers can copy sessionStorage to a new tab; keep an approved grant in this page only.
+const PAIRING = "loki_device_session";
+const LOKISIGNER_SLOT = "loki_lokisigner_slot";
 let lokiSignerSession: Pairing | null = null;
 function paired(): Pairing | null {
   if (typeof window === "undefined") return null;
@@ -29,12 +20,10 @@ function paired(): Pairing | null {
     const raw = sessionStorage.getItem(PAIRING);
     const stored = raw ? JSON.parse(raw) as Pairing : null;
     if (!stored?.lokisigner) return stored;
-    // Older wallets stored LokiSigner grants here. Never use a copy from storage.
     sessionStorage.removeItem(PAIRING);
   } catch {}
   return null;
 }
-/** Which signer this tab drives. */
 export function signerKind(): "native" | "browser" { return paired() ? "native" : "browser"; }
 export function hasLokiSignerSession(): boolean { return paired()?.lokisigner === true; }
 export function lastLokiSignerSlot(): number | undefined {
@@ -60,9 +49,7 @@ async function nativeApi<T>(session: Pairing, path: string, body?: unknown, sign
   return data as T;
 }
 
-/** Pair this tab with a native member from the link it printed (`http://127.0.0.1:<port>/#<capability>`).
- *  The member's identity must be the one the public roster lists for its slot. */
-export async function pairDevice(link: string, cancel?: AbortSignal): Promise<Slot> {
+export async function pairDevice(link: string, expectedSlot?: number, cancel?: AbortSignal): Promise<Slot> {
   const url = new URL(link.trim());
   if (url.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(url.hostname)
     || !url.port || Number(url.port) < 1024 || url.pathname !== "/" || url.search || url.username || url.password
@@ -73,8 +60,11 @@ export async function pairDevice(link: string, cancel?: AbortSignal): Promise<Sl
   let member: Slot;
   try {
     member = await nativeApi<Slot>(session, "registration", undefined, signal);
-    const roster = await listSlots(signal);
-    if (!roster.some((m) => m.slot === member.slot && m.signing_pubkey === member.signing_pubkey && m.relay_pubkey === member.relay_pubkey && m.advertise_url === member.advertise_url)) {
+    if (expectedSlot !== undefined && member.slot !== expectedSlot) {
+      throw new Error(`Pairing link belongs to a different member. Use the link for slot ${expectedSlot}.`);
+    }
+    const row = await memberByKey(member.signing_pubkey, signal);
+    if (!row || row.slot !== member.slot || row.relay_pubkey !== member.relay_pubkey || row.advertise_url !== member.advertise_url) {
       throw new Error("Device identity does not match the public roster; register the device first");
     }
     const status = await nativeApi<{ phase: string }>(session, "status", undefined, signal);
@@ -100,49 +90,64 @@ export class LokiSignerStartupTimeout extends Error {
   }
 }
 
-/** Discover this launch and keep its single response open until LokiSigner decides. */
-export async function connectLokiSigner(slot: number, show: (progress: ConnectProgress) => void, signal: AbortSignal): Promise<void> {
+export type ConnectCode = { slot: number; signing_pubkey: string; relay_pubkey: string; lokisigner_url: string };
+const CONNECT_CODE_FIELDS = ["coordinator", "lokisigner_url", "relay_pubkey", "signing_pubkey", "slot", "v"];
+
+/** Decodes the public "browser connect code" Loki shows on the Mac; it must name this coordinator. */
+export function readConnectCode(text: string, origin: string): ConnectCode {
+  const invalid = new Error("Paste the browser connect code shown by Loki on this Mac.");
+  const raw = text.trim();
+  if (!/^[A-Za-z0-9_-]{1,2048}$/.test(raw)) throw invalid;
+  let code: Record<string, unknown>;
+  try { code = JSON.parse(atob(raw.replaceAll("-", "+").replaceAll("_", "/"))); } catch { throw invalid; }
+  if (typeof code !== "object" || code === null || Object.keys(code).sort().join() !== CONNECT_CODE_FIELDS.join() || code.v !== 1) throw invalid;
+  if (code.coordinator !== origin) throw new Error("This connect code belongs to another coordinator.");
+  const { slot, signing_pubkey, relay_pubkey, lokisigner_url } = code;
+  try { registrationSlot(slot); } catch { throw invalid; }
+  if (typeof signing_pubkey !== "string" || !/^[0-9a-f]{64}$/.test(signing_pubkey)
+    || typeof relay_pubkey !== "string" || !/^[0-9a-f]{64}$/.test(relay_pubkey)) throw invalid;
+  if (!isLokiSignerUrl(lokisigner_url)) throw new Error("The connect code does not hold a valid LokiSigner loopback address.");
+  return { slot: slot as number, signing_pubkey, relay_pubkey, lokisigner_url };
+}
+
+export async function connectLokiSigner(text: string, show: (progress: ConnectProgress) => void, signal: AbortSignal): Promise<void> {
+  const { slot, signing_pubkey, relay_pubkey, lokisigner_url: endpoint } = readConnectCode(text, window.location.origin);
   show({ phase: "starting" });
+  const row = await memberByKey(signing_pubkey, signal);
+  if (!row || row.slot !== slot || row.relay_pubkey !== relay_pubkey || (row.lokisigner_url !== undefined && row.lokisigner_url !== endpoint)) {
+    throw new Error("This connect code does not match the coordinator's roster. Copy a new code from Loki on this Mac.");
+  }
   const starting = new AbortController();
   const discovery = AbortSignal.any([signal, starting.signal]);
   const deadline = setTimeout(() => starting.abort(new LokiSignerStartupTimeout()), 60_000);
   try {
     while (true) {
       discovery.throwIfAborted();
-      const member = (await listSlots(discovery)).find((m) => m.slot === slot);
+      const stalled = new AbortController();
+      const responseSignal = AbortSignal.any([discovery, stalled.signal]);
+      const timer = setTimeout(() => stalled.abort(), 15_000);
+      const res = await fetch(`${endpoint}/api/connect`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot, signing_pubkey, relay_pubkey }),
+        signal: responseSignal, credentials: "omit", redirect: "error", cache: "no-store",
+      }).catch(() => null).finally(() => clearTimeout(timer));
       discovery.throwIfAborted();
-      const endpoint = member?.lokisigner_url;
-      if (endpoint !== undefined && !isLokiSignerUrl(endpoint)) throw new Error("The coordinator did not give a valid LokiSigner loopback address.");
-      if (member && endpoint) {
-        const { signing_pubkey, relay_pubkey } = member;
-        const stalled = new AbortController();
-        const responseSignal = AbortSignal.any([discovery, stalled.signal]);
-        const timer = setTimeout(() => stalled.abort(), 15_000);
-        const res = await fetch(`${endpoint}/api/connect`, {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ slot, signing_pubkey, relay_pubkey }),
-          signal: responseSignal, credentials: "omit", redirect: "error", cache: "no-store",
-        }).catch(() => null).finally(() => clearTimeout(timer));
-        discovery.throwIfAborted();
-        if (res?.ok) {
-          clearTimeout(deadline);
-          // The native app can wait 110 seconds for Allow. Bound the entire body, including EOF.
-          const decision = setTimeout(() => stalled.abort(new Error("LokiSigner connection timed out. Try again.")), 120_000);
-          const capability = await readConnectDecision(res, show, responseSignal).finally(() => clearTimeout(decision));
-          responseSignal.throwIfAborted();
-          sessionStorage.setItem(LOKISIGNER_SLOT, String(slot));
-          sessionStorage.setItem("loki_me", JSON.stringify({ slot }));
-          sessionStorage.removeItem(PAIRING);
-          lokiSignerSession = { endpoint, capability, lokisigner: true };
-          return;
-        }
-        if (res && ![404, 405, 425].includes(res.status)) {
-          throw new Error(res.status === 429
-            ? "LokiSigner is showing another connection request or waiting before it can show a new one. Refuse any request you did not start, then try again in a few seconds."
-            : "LokiSigner did not allow this connection.");
-        }
+      if (res?.ok) {
+        clearTimeout(deadline);
+        const decision = setTimeout(() => stalled.abort(new Error("LokiSigner connection timed out. Try again.")), 120_000);
+        const capability = await readConnectDecision(res, show, responseSignal).finally(() => clearTimeout(decision));
+        responseSignal.throwIfAborted();
+        sessionStorage.setItem(LOKISIGNER_SLOT, String(slot));
+        sessionStorage.setItem("loki_me", JSON.stringify({ slot }));
+        sessionStorage.removeItem(PAIRING);
+        lokiSignerSession = { endpoint, capability, lokisigner: true };
+        return;
       }
-      // Wait for a fresh registration rather than sending a credential to a stale port.
+      if (res && ![404, 405, 425].includes(res.status)) {
+        throw new Error(res.status === 429
+          ? "LokiSigner is showing another connection request or waiting before it can show a new one. Refuse any request you did not start, then try again in a few seconds."
+          : "LokiSigner did not allow this connection.");
+      }
       await new Promise<void>((resolve) => {
         const wake = () => { clearTimeout(timer); discovery.removeEventListener("abort", wake); resolve(); };
         const timer = setTimeout(wake, 1500);
@@ -188,46 +193,45 @@ async function readConnectDecision(res: Response, show: (progress: ConnectProgre
   finally { signal.removeEventListener("abort", cancel); cancel(); }
 }
 
-/** A pairing link LokiSigner opens; the coordinator reserves its slot until `expires`, in this
- *  browser's clock (ms). */
 export type PairingLink = { slot: number; url: string; expires: number };
-/** The asked-for slot is registered or reserved, possibly by another member: the next link must
- *  let the coordinator pick a new slot. */
 export class PairingSlotTaken extends Error {}
-// The coordinator builds `loki://pair?` + URLSearchParams; anything else is never a link target.
 const PAIRING_LINK = /^loki:\/\/pair\?[A-Za-z0-9%*._+=&-]+$/;
 const PAIRING_TTL_MS = 120_000;
-const PAIRING_REFUSALS: [string, (slot?: number) => string][] = [
-  ["a valid onboarding grant is required", () => "Open the onboarding link from your coordinator operator to pair a new signer."],
-  ["onboarding grant already used", () => "This onboarding link has already been used. Ask your coordinator operator for a new one."],
+function retryIn(header: string | null): string {
+  const seconds = /^\d{1,6}$/.test(header ?? "") ? Number(header) : NaN;
+  if (!(seconds > 0)) return "later";
+  if (seconds < 90) return "in about a minute";
+  if (seconds < 90 * 60) return `in about ${Math.round(seconds / 60)} minutes`;
+  return `in about ${Math.round(seconds / 3600)} hours`;
+}
+const PAIRING_REFUSALS: [string, (wait: string) => string][] = [
+  ["This coordinator has reached its sign-up limit", (wait) => `This coordinator has reached its sign-up limit for this hour. Try again ${wait}.`],
+  ["Too many pairing requests", (wait) => `Too many pairing requests from this network. Try again ${wait}.`],
+  ["no free slot", () => "This coordinator is full: its operator caps the number of members."],
   ["too many pending registrations", () => "The coordinator has too many pairing links waiting. Try again in two minutes."],
   ["registration is busy", () => "The coordinator is busy registering another member. Try again in a moment."],
   ["expected an HTTPS origin", () => "This coordinator issues pairing links only over HTTPS. Open the wallet at its HTTPS address and try again."],
 ];
 
-/** Ask the coordinator for a native pairing link: the next free slot, or `slot` again after
- *  its link expired. Each request reserves a slot, so callers never reissue on their own. */
 export async function requestPairingLink(slot?: number): Promise<PairingLink> {
   const res = await fetch("/api/members/pairing", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ slot, onboarding_grant: onboardingGrant() }), cache: "no-store",
+    body: JSON.stringify({ slot }), cache: "no-store",
   });
   const now = Date.now();
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    // Only our own sentences reach the page, never the coordinator's text.
     const error = typeof data.error === "string" ? data.error : "";
     if (error.startsWith("slot already registered or reserved")) {
       throw new PairingSlotTaken(`${slot === undefined ? "That slot" : `Slot ${slot}`} was taken, possibly by another member. If LokiSigner is running and paired with that slot, connect in step 2. Otherwise get a new link; it will use another slot.`);
     }
     const known = PAIRING_REFUSALS.find(([prefix]) => error.startsWith(prefix));
-    throw new Error(known ? known[1](slot) : `The coordinator refused a pairing link (HTTP ${res.status}). Try again, or ask whoever runs it.`);
+    throw new Error(known ? known[1](retryIn(res.status === 429 ? res.headers.get("retry-after") : null)) : `The coordinator refused a pairing link (HTTP ${res.status}). Try again, or ask whoever runs it.`);
   }
   if (!Number.isSafeInteger(data.slot) || data.slot < 1 || !Number.isSafeInteger(data.expires)
     || typeof data.url !== "string" || !PAIRING_LINK.test(data.url)) {
     throw new Error("The coordinator returned a pairing link LokiSigner would not accept. Try again, or ask whoever runs it.");
   }
-  // LokiSigner shows the origin and slot from the link itself; they must be what this page shows.
   const query = new URLSearchParams(data.url.slice("loki://pair?".length));
   const keys = [...query.keys()].sort();
   if ((slot !== undefined && data.slot !== slot) || keys.join() !== "challenge,origin,slot"
@@ -235,13 +239,11 @@ export async function requestPairingLink(slot?: number): Promise<PairingLink> {
     || !/^[0-9a-f]{64}$/.test(query.get("challenge")!)) {
     throw new Error("The coordinator's pairing link does not match this page, so it is not shown. Ask whoever runs the coordinator.");
   }
-  // `expires` is on the coordinator's clock: keep only the time left, measured from its Date header.
   const served = Date.parse(res.headers.get("date") ?? "");
   const left = Number.isNaN(served) ? PAIRING_TTL_MS : data.expires - served;
   return { slot: data.slot, url: data.url, expires: now + Math.min(left, PAIRING_TTL_MS) };
 }
 
-/** A member request: to this tab's paired native member, else into the in-browser signer. */
 export async function api<T = unknown>(path: string, body?: unknown): Promise<T> {
   if (!/^[a-z][a-z0-9-]*(\?[^#]*)?$/.test(path)) throw new Error("invalid signer API path");
   const native = paired();
@@ -261,15 +263,20 @@ export async function api<T = unknown>(path: string, body?: unknown): Promise<T>
   }
 }
 
-export async function listSlots(signal?: AbortSignal): Promise<Slot[]> {
-  const res = await fetch("/api/members", { cache: "no-store", signal });
-  if (!res.ok) throw new Error("could not read public roster");
-  return (await res.json()).slots as Slot[];
+async function memberByKey(signing_pubkey: string, signal?: AbortSignal): Promise<Slot | undefined> {
+  const res = await fetch(`/api/members?signing_pubkey=${encodeURIComponent(signing_pubkey)}`, { cache: "no-store", signal });
+  if (!res.ok) throw new Error("could not read your roster entry");
+  return ((await res.json()).slots as Slot[]).find((m) => m.signing_pubkey === signing_pubkey);
 }
 
-/** True once a share is sealed in this browser → Unlock rather than Create. */
+export async function slotRegistered(slot: number, signal?: AbortSignal): Promise<boolean> {
+  const res = await fetch(`/api/members?slot=${slot}`, { cache: "no-store", signal });
+  if (!res.ok) throw new Error("could not check the slot");
+  return ((await res.json()).slots as { slot: number }[]).some((m) => m.slot === slot);
+}
+
 export function hasSigner(): Promise<boolean> { return signer.hasSigner(); }
-export { hasSignerHint } from "./signer.ts"; // sync first-paint guess; hasSigner() confirms
+export { hasSignerHint } from "./signer.ts";
 
 function rememberMe(s: SignerSession): void {
   try { sessionStorage.setItem("loki_me", JSON.stringify({ slot: s.slot })); sessionStorage.removeItem(LOKISIGNER_SLOT); } catch {}
@@ -281,9 +288,7 @@ export async function createSigner(opts: CreateSignerOpts): Promise<SignerSessio
 }
 export async function unlock(opts: UnlockOpts): Promise<SignerSession> {
   const s = await signer.unlock(opts);
-  // The browser signer returns no slot. If it registered before this reload, its roster entry
-  // is the one carrying its signing key, which is its profile id.
-  const slot = s.slot ?? (await listSlots(AbortSignal.timeout(15_000)).catch(() => [])).find((m) => m.signing_pubkey === s.profile.id)?.slot;
+  const slot = s.slot ?? (await memberByKey(s.profile.id, AbortSignal.timeout(15_000)).catch(() => undefined))?.slot;
   rememberMe({ ...s, slot });
   return s;
 }
@@ -292,15 +297,13 @@ export function forgetSession(): void {
   try { sessionStorage.removeItem("loki_me"); sessionStorage.removeItem(PAIRING); } catch {}
 }
 export async function logout(): Promise<boolean> {
-  // A native member locks its own profile; unlock it locally before reconnecting.
   try { if (paired()) await api("lock", {}); else await signer.lock(); return true; }
   catch { return false; }
   finally { forgetSession(); }
 }
 
-/** Development faucet accepts only a public regtest address. */
-export async function fund(address: string): Promise<{ mined: boolean }> {
-  const res = await fetch("/api/fund", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ address }) });
+export async function fund(address: string, idempotency_key: string): Promise<{ mined: boolean }> {
+  const res = await fetch("/api/fund", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ address, idempotency_key }) });
   if (!res.ok) throw new Error((await res.json()).error ?? "could not request funds");
   return { mined: res.status === 200 };
 }
@@ -308,19 +311,12 @@ export type RecoveryStatus = { recovery_identity: boolean; recovery_backup: bool
 export function recoveryStatus(vault: string): Promise<RecoveryStatus> { return api(`recovery-status?vault=${vault}`); }
 export function recoveryBackup(vault: string): Promise<{ vault: string; backup: string; fingerprint?: string }> { return api(`recovery-backup?vault=${vault}`); }
 
-// The in-browser signer's recovery. The words are shown, re-typed and entered only on the
-// signer page; the wallet sees public results and the opaque backup ciphertext.
 function browserOnly(): void {
   if (paired()) throw new ApiError("This tab uses a native member; recover it in the member app", 400);
 }
-/** Show the 24 words once on the signer page and confirm three of them. */
 export async function setupBrowserRecovery(): Promise<{ recovery: boolean }> { browserOnly(); return signer.request("recovery-setup", {}); }
-/** Download this vault's recovery backup on the signer page (ciphertext only the words open). */
-export async function exportRecoveryBackup(vault: string): Promise<{ backup: string }> { browserOnly(); return signer.request("recovery-export", { vault }); }
-/** Fresh browser: restore a vault member from its words (typed on the signer page) and its backup:
- *  the file the member picks there, or `backup` (hex ciphertext) + `vault` the wallet already holds. */
-export async function restoreSigner(opts: CreateSignerOpts & { vault?: string; backup?: string }): Promise<SignerSession> { browserOnly(); return signer.request("restore", opts); }
-/** Open signer controls and report whether the member removed custody in the signer tab. */
+export async function exportRecoveryBackup(vault: string): Promise<void> { browserOnly(); await signer.request("recovery-export", { vault }); }
+export async function restoreSigner(opts: Partial<CreateSignerOpts> & { vault?: string; backup?: string }): Promise<SignerSession> { browserOnly(); return signer.request("restore", opts); }
 export async function manageBrowserCustody(): Promise<boolean> {
   browserOnly();
   const removed = await signer.request<boolean>("manage-custody");

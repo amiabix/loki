@@ -40,7 +40,7 @@ fn checkpoint_restores_exact_dkg_packages_for_both_policies() {
             let completed = member.finish(&incoming).unwrap();
             let bytes = completed.checkpoint().unwrap();
             {
-                use reddsa_frost::frost::redpallas as frost;
+                use reddsa_frost::redpallas as frost;
                 let key_len = u32::from_be_bytes(bytes[13..17].try_into().unwrap()) as usize;
                 let public_offset = 17 + key_len;
                 let public_len =
@@ -271,7 +271,7 @@ fn ceremony_restarts_every_complete_phase_and_preserves_saved_ciphertext() {
             let body = identity
                 .verify_round1(&identity.public(), &[78; 32], round1)
                 .unwrap();
-            let package = reddsa_frost::frost::redpallas::keys::dkg::round1::Package::deserialize(&body[64..]).unwrap();
+            let package = reddsa_frost::redpallas::keys::dkg::round1::Package::deserialize(&body[64..]).unwrap();
             assert_eq!(package.commitment().serialize().unwrap().len(), threshold as usize);
             let checkpoint = engine.checkpoint();
             let ciphertext = engine.prepared_delivery().unwrap().to_vec();
@@ -333,10 +333,10 @@ fn ceremony_restarts_every_complete_phase_and_preserves_saved_ciphertext() {
             let state = engine.certified_vault_state().unwrap();
             let state_json: serde_json::Value = serde_json::from_slice(&state).unwrap();
             assert_eq!(state_json["threshold"], threshold);
-            let key = reddsa_frost::frost::redpallas::keys::KeyPackage::deserialize(
+            let key = reddsa_frost::redpallas::keys::KeyPackage::deserialize(
                 &hex::decode(state_json["key_package"].as_str().unwrap()).unwrap(),
             ).unwrap();
-            let public = reddsa_frost::frost::redpallas::keys::PublicKeyPackage::deserialize(
+            let public = reddsa_frost::redpallas::keys::PublicKeyPackage::deserialize(
                 &hex::decode(state_json["public_package"].as_str().unwrap()).unwrap(),
             ).unwrap();
             assert_eq!(*key.min_signers(), threshold);
@@ -423,19 +423,17 @@ fn ceremony_restarts_every_complete_phase_and_preserves_saved_ciphertext() {
         }
         drop(engines);
         std::fs::remove_dir_all(root).unwrap();
-        // The DKG-born shares sign: a quorum of exactly `threshold` members (the last ones)
-        // produces a rerandomized signature that verifies under the group key.
         sign_with_quorum(&keys, &group.unwrap(), threshold, count);
     }
 }
 
 fn sign_with_quorum(
-    keys: &BTreeMap<u16, reddsa_frost::frost::redpallas::keys::KeyPackage>,
-    public: &reddsa_frost::frost::redpallas::keys::PublicKeyPackage,
+    keys: &BTreeMap<u16, reddsa_frost::redpallas::keys::KeyPackage>,
+    public: &reddsa_frost::redpallas::keys::PublicKeyPackage,
     threshold: u16,
     count: u16,
 ) {
-    use reddsa_frost::frost::redpallas as frost;
+    use reddsa_frost::redpallas as frost;
     let quorum: Vec<u16> = (count - threshold + 1..=count).collect();
     let mut nonces = BTreeMap::new();
     let mut commitments = BTreeMap::new();

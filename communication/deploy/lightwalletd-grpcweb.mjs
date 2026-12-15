@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import { connect } from "node:http2";
+import { isIP } from "node:net";
 
 const origin = process.env.ORIGIN;
 if (!origin || new URL(origin).origin !== origin || !/^https?:\/\//.test(origin)) {
@@ -15,13 +16,12 @@ const service = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/";
 const latest = `${service}GetLatestBlock`, range = `${service}GetBlockRange`;
 const mime = "application/grpc-web+proto";
 const deadlineMs = 25_000;
-const maxRequest = 23; // envelope + two height-only BlockIDs (uint32 height varints)
+const maxRequest = 23;
 const maxResponse = 32 * 1024 * 1024;
+const trustForwarded = process.env.TRUST_FORWARDED === "1";
 const active = new Map();
 let total = 0;
 
-// Accept only the signer wire format, not hash selectors, extra protobuf fields, multiple
-// messages, or compression. Pass the original bytes upstream only after proving the range.
 function validRequest(path, bytes) {
   if (bytes.length < 5 || bytes[0] !== 0 || bytes.readUInt32BE(1) !== bytes.length - 5) return false;
   if (path === latest) return bytes.length === 5;
@@ -64,22 +64,11 @@ const server = createServer({ headersTimeout: 5_000, requestTimeout: 30_000, con
   if (req.headers["content-type"] !== mime) return reply(415);
   if (Number(req.headers["content-length"]) > maxRequest) return reply(413);
 
-  // Key on the actual peer, never a client-supplied forwarding header. A TLS terminator
-  // shares this budget across its downstream clients unless it applies its own fair limits.
-  const peer = req.socket.remoteAddress;
-  const inFlight = active.get(peer) ?? 0;
-  if (inFlight >= 4 || total >= 32) return reply(429);
-  active.set(peer, inFlight + 1);
-  total++;
   let session;
   const timer = setTimeout(() => fail(504), deadlineMs);
   res.once("close", () => {
     clearTimeout(timer);
     session?.destroy();
-    const left = active.get(peer) - 1;
-    if (left) active.set(peer, left);
-    else active.delete(peer);
-    total--;
   });
 
   try {
@@ -93,6 +82,23 @@ const server = createServer({ headersTimeout: 5_000, requestTimeout: 30_000, con
     if (res.destroyed || res.writableEnded) return;
     const bytes = Buffer.concat(chunks, length);
     if (!validRequest(req.url, bytes)) return fail(400);
+
+    const socketPeer = req.socket.remoteAddress;
+    const forwarded = trustForwarded && ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(socketPeer)
+      ? req.headers["x-forwarded-for"]?.split(",").at(-1)?.trim()
+      : undefined;
+    const family = forwarded && !forwarded.includes("%") ? isIP(forwarded) : 0;
+    const peer = family === 6 ? new URL(`http://[${forwarded}]`).hostname : family === 4 ? forwarded : socketPeer;
+    const inFlight = active.get(peer) ?? 0;
+    if (inFlight >= 4 || total >= 32) return reply(429);
+    active.set(peer, inFlight + 1);
+    total++;
+    res.once("close", () => {
+      const left = active.get(peer) - 1;
+      if (left) active.set(peer, left);
+      else active.delete(peer);
+      total--;
+    });
     session = connect(upstream, { rejectUnauthorized: true, maxHeaderListPairs: 32 });
     session.on("error", () => fail(502));
     const stream = session.request({
@@ -103,7 +109,7 @@ const server = createServer({ headersTimeout: 5_000, requestTimeout: 30_000, con
     stream.once("response", (headers) => {
       if (res.destroyed || res.writableEnded) return;
       if (headers[":status"] !== 200 || !/^application\/grpc(?:\+proto)?(?:;|$)/.test(headers["content-type"] ?? "")) return fail(502);
-      if (headers["grpc-status"] !== undefined) trailers = headers; // trailers-only gRPC response
+      if (headers["grpc-status"] !== undefined) trailers = headers;
       res.writeHead(200, { "content-type": mime });
     });
     stream.once("trailers", (headers) => { trailers = headers; });

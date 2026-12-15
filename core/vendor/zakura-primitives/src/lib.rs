@@ -4,7 +4,13 @@
 //! for working with Zcash.
 //!
 //! ## Feature flags
-#![cfg_attr(feature = "std", doc = document_features::document_features!())]
+//!
+//! *No documented features in Cargo.toml*
+//!
+
+//! The default-enabled `wallet` feature supplies wallet derivation APIs.
+//! Clients selecting features explicitly may omit it for verification and
+//! coinbase construction; wallet input and PCZT features imply it.
 //!
 
 #![cfg_attr(docsrs, feature(doc_cfg))]

@@ -275,7 +275,7 @@ fn three_processes_create_one_vault_without_sharing_secrets() {
             signer::Signer,
             verifier::{OrchardError, Verifier},
         };
-        use reddsa_frost::frost::redpallas as frost;
+        use reddsa_frost::redpallas as frost;
         use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
 
         let public =
@@ -501,7 +501,6 @@ fn three_processes_create_one_vault_without_sharing_secrets() {
             "backup verify: {}",
             String::from_utf8_lossy(&checked.stderr)
         );
-        // The member can reopen the words until the final card has been made.
         assert!(member.join("secrets/backup-words.sealed").exists());
         if id < 3 {
             let pending = Command::new(exe)
@@ -628,8 +627,6 @@ fn three_processes_create_one_vault_without_sharing_secrets() {
             String::from_utf8_lossy(&repeated.stderr)
         );
     }
-    // The payment CLI must reject bad local context before it can create an
-    // attempt record or publish any commitment.
     let pay = env!("CARGO_BIN_EXE_loki_member_payment");
     let work = root.join("payment-cli-faults");
     fs::create_dir(&work).unwrap();
@@ -658,7 +655,7 @@ fn three_processes_create_one_vault_without_sharing_secrets() {
     assert!(!first.join("signing").exists());
 
     let intent = loki_poc::intent::Intent {
-        proposer: reddsa_frost::frost::redpallas::Identifier::try_from(1u16)
+        proposer: reddsa_frost::redpallas::Identifier::try_from(1u16)
             .unwrap()
             .serialize(),
         created_height: 1,
@@ -706,8 +703,6 @@ fn three_processes_create_one_vault_without_sharing_secrets() {
     assert!(String::from_utf8_lossy(&wrong_certificate.stderr).contains("roster differs"));
     assert!(!first.join("signing").exists());
 
-    // A killed signer cannot reuse the attempt. A fresh attempt ID starts a
-    // distinct local record, while resend refuses before a share was saved.
     manifest["vault"] = serde_json::Value::String(hex::encode([7u8; 32]));
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let start = || {

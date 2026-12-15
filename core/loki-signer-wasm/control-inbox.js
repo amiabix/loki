@@ -1,6 +1,3 @@
-// Frostd's receive is destructive and offers no cursor. The worker serializes reads and
-// reduces each drain before saving. Retry a failed write before the next receive, even if
-// that receive would be empty. A worker crash before commit can still lose the drain.
 export function controlInbox(store = memoryStore()) {
   let dirty;
   async function flush() {
@@ -11,16 +8,25 @@ export function controlInbox(store = memoryStore()) {
   async function read(key, drain, reduce = (old, fresh) => fresh.length ? [...old, ...fresh] : old) {
     await flush();
     const old = await store.get(key);
-    const next = await reduce(old, await drain(old));
-    if (next !== old) {
+    let marked = false;
+    const fresh = await drain(old, async () => {
+      await store.put(key, { ...old, draining: true });
+      marked = true;
+    });
+    const next = await reduce(old, fresh);
+    if (next !== old || marked && !old.draining) {
       dirty = [key, next];
       await flush();
     }
     return next;
   }
   read.prune = async (scope, live) => {
-    await store.prune(scope, live);
     await flush();
+    await store.prune(scope, live);
+  };
+  read.clear = async () => {
+    await store.clear();
+    dirty = undefined;
   };
   return read;
 }
@@ -32,8 +38,6 @@ function memoryStore() {
 
 export const MAX_CONTROL_SESSIONS = 256;
 
-// Keep legacy ciphertext readable until it can be authenticated and compacted. New records
-// are scoped to the relay and device, and still contain only sealed payment terms.
 export function idbStore(name = "loki_control") {
   const db = new Promise((resolve, reject) => {
     const req = indexedDB.open(name, 2);
@@ -86,16 +90,17 @@ export function idbStore(name = "loki_control") {
       const keys = notices.getAllKeys();
       keys.onsuccess = () => {
         for (const key of keys.result) {
-          if (key[0] === scope && !live.has(key[1])) notices.delete(key);
+          if (key[0] !== scope || !live.has(key[1])) notices.delete(key);
         }
       };
+    }),
+    clear: () => run("readwrite", (notices, legacy) => {
+      notices.clear();
+      legacy.clear();
     }),
   };
 }
 
-// Whether a proposer notice ends a request for this member (slot): cancelled, failed, already
-// signed or sent, or a signing group that leaves this member out. Kept notices outlive the
-// request, so the inbox must drop it on these, not only when the notices stop coming.
 export function endsRequest(msg, slot) {
   if (["cancelled", "failed", "signed", "broadcast", "confirmed"].includes(msg.kind)) return true;
   return msg.kind === "start" && !!msg.intent?.signers?.length && !msg.intent.signers.includes(slot);

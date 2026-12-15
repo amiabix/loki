@@ -1,6 +1,5 @@
 import 'package:loki_signer/wallet_api.dart';
 
-// UI-only signer double. Not imported by the product entry point.
 class FixtureWallet implements WalletApi {
   FixtureWallet({this.running = true, this.fresh = false});
   static const recipient =
@@ -60,7 +59,9 @@ class FixtureWallet implements WalletApi {
       'status' => {
         'phase': 'home',
         'network': 'testnet',
+        'profile': {'id': 'a' * 64, 'name': 'Abix', 'version': 1},
         'paired_coordinator': coordinator,
+        'connect_code': 'eyJ2IjoxfQ',
         'vaults': [
           {
             'vault': studio,

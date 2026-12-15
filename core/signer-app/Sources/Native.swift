@@ -1,4 +1,5 @@
 import AppKit
+import LocalAuthentication
 import UserNotifications
 
 typealias ConnectCancellation = @convention(c) (UnsafeRawPointer?) -> Int32
@@ -20,11 +21,23 @@ func loki_member_app_disconnect_wallet_tabs()
 @_silgen_name("loki_member_app_pairing_target")
 func loki_member_app_pairing_target(_ launch: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 
+@_silgen_name("loki_member_app_request_pairing")
+func loki_member_app_request_pairing(_ launch: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+
 @_silgen_name("loki_member_app_configuration")
 func loki_member_app_configuration(_ launch: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("loki_member_app_profile")
 func loki_member_app_profile(_ launch: UnsafePointer<CChar>, _ action: UInt32) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("loki_member_app_trust_witnesses")
+func loki_member_app_trust_witnesses(_ launch: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("loki_member_app_keep_witnesses")
+func loki_member_app_keep_witnesses()
+
+@_silgen_name("loki_member_app_lock_profile")
+func loki_member_app_lock_profile(_ launch: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
 
 @_silgen_name("loki_member_app_stop")
 func loki_member_app_stop() -> Int32
@@ -94,7 +107,8 @@ func loki_signer_approval_selftest(_ approve: ApprovalDecision) -> Int32
 func runDecisionAlert(_ alert: NSAlert, timeout: TimeInterval? = nil,
                       escape: NSApplication.ModalResponse,
                       fields: [NSTextField] = [], cancelled: (() -> Bool)? = nil,
-                      timeoutResponse: NSApplication.ModalResponse = .abort) -> NSApplication.ModalResponse {
+                      timeoutResponse: NSApplication.ModalResponse = .abort,
+                      activate: Bool = true) -> NSApplication.ModalResponse {
     guard (NSApp.delegate as? NativeSigner)?.lockingForAbsence != true else { return escape }
     alert.layout()
     let window = alert.window
@@ -139,10 +153,9 @@ func runDecisionAlert(_ alert: NSAlert, timeout: TimeInterval? = nil,
         let focused = window.firstResponder
         let editing = fields.firstIndex { $0 === focused || (focused != nil && $0.currentEditor() === focused) }
         switch event.keyCode {
-        case 36, 76: // Return, keypad Enter
+        case 36, 76:
             return nil
-        case 48: // Tab / Shift-Tab
-            // Keep the field reachable even when macOS Keyboard Navigation is off.
+        case 48:
             guard !event.isARepeat else { return nil }
             let reverse = event.modifierFlags.contains(.shift)
             let current = editing.map { buttons.count + $0 } ?? controls.firstIndex { $0 === focused }
@@ -150,11 +163,11 @@ func runDecisionAlert(_ alert: NSAlert, timeout: TimeInterval? = nil,
                 ?? (reverse ? controls.count - 1 : 0)
             window.makeFirstResponder(controls[next])
             return nil
-        case 49: // Space
+        case 49:
             if editing != nil { return event }
             if !event.isARepeat { buttons.first { $0 === focused }?.performClick(nil) }
             return nil
-        case 53: // Escape
+        case 53:
             if !event.isARepeat { NSApp.stopModal(withCode: escape) }
             return nil
         default:
@@ -162,7 +175,7 @@ func runDecisionAlert(_ alert: NSAlert, timeout: TimeInterval? = nil,
         }
     }
 
-    NSApp.activate(ignoringOtherApps: true)
+    if activate { NSApp.activate(ignoringOtherApps: true) }
     let deadline = timeout.map { ProcessInfo.processInfo.systemUptime + $0 }
     let interval = cancelled == nil ? timeout : 0.1
     let expiry = interval.map { seconds in
@@ -187,7 +200,6 @@ func runDecisionAlert(_ alert: NSAlert, timeout: TimeInterval? = nil,
     return alert.runModal()
 }
 
-/// The signer callback runs on a worker. The main thread remains free for wallet navigation.
 private func walletDecision(timeout: TimeInterval, escape: NSApplication.ModalResponse,
                             makeReview: @escaping () -> SignerReview?,
                             makeAlert: @escaping () -> NSAlert) -> NSApplication.ModalResponse {
@@ -211,7 +223,6 @@ private func walletDecision(timeout: TimeInterval, escape: NSApplication.ModalRe
     return answer
 }
 
-/// An unanswered payment request times out after this long, or sooner if the round ends.
 private let approvalTimeout: TimeInterval = 120
 private let approvalTimedOut = NSApplication.ModalResponse(rawValue: 1003)
 
@@ -220,12 +231,10 @@ private final class ApprovalNotifications: NSObject, UNUserNotificationCenterDel
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler complete: @escaping (UNNotificationPresentationOptions) -> Void) {
-        // The wallet-triggered alert may have activated the app since we asked for attention.
         complete(notification.request.identifier.hasPrefix("payment-approval-") ? [.banner, .list] : [])
     }
 }
 
-// Keep the last unanswered request visible even with system notifications disabled.
 private var approvalEndedWindow: NSPanel?
 
 private func showApprovalEnded(_ state: Int32) {
@@ -234,12 +243,12 @@ private func showApprovalEnded(_ state: Int32) {
     case 2: reason = "You did not answer the payment request in time."
     case 3: reason = "Another member did not answer the payment request in time."
     case 4: reason = "Another member refused the payment."
-    case 5: reason = "The signing round timed out waiting for members."
-    default: reason = "This payment attempt ended before LokiSigner could complete it."
+    case 5: reason = "Time ran out waiting for members to sign."
+    default: reason = "This payment attempt ended before Loki could finish it."
     }
     if NativeSigner.embeddedMode {
         if let signer = NativeSigner.embeddedSigner, signer.walletReady {
-            signer.walletNotice = reason + " LokiSigner did not approve it."
+            signer.walletNotice = reason + " Loki did not approve it."
         }
         return
     }
@@ -249,7 +258,7 @@ private func showApprovalEnded(_ state: Int32) {
     panel.title = state == 2 ? "Payment approval timed out" : "Payment request ended"
     panel.isReleasedWhenClosed = false
     panel.hidesOnDeactivate = false
-    let label = NSTextField(wrappingLabelWithString: reason + " LokiSigner did not approve it.")
+    let label = NSTextField(wrappingLabelWithString: reason + " Loki did not approve it.")
     panel.contentView = NSView(frame: frame)
     label.frame = frame.insetBy(dx: 16, dy: 12)
     panel.contentView?.addSubview(label)
@@ -258,12 +267,18 @@ private func showApprovalEnded(_ state: Int32) {
     panel.orderFront(nil)
 }
 
+private func shortFingerprint(_ value: String) -> String {
+    value.count > 16 ? "\(value.prefix(8))…\(value.suffix(8))" : value
+}
+
 private func zec(_ zat: UInt64) -> String {
     return String(format: "%llu.%08llu ZEC", zat / 100_000_000, zat % 100_000_000)
 }
 
 private struct PaymentReview: Decodable {
     let recipient: String
+    /// Present when `recipient` is the approved address and the transaction was checked to pay this, its Orchard receiver.
+    let orchard_receiver: String?
     let amount_zat: UInt64
     let fee_zat: UInt64
     let fee_verified: Bool
@@ -281,7 +296,9 @@ private struct PaymentReview: Decodable {
 
     var valid: Bool {
         network == "testnet" && member > 0 && !recipient.isEmpty &&
-            recipient.utf8.allSatisfy { (48...57).contains($0) || (97...122).contains($0) } &&
+            ([recipient] + (orchard_receiver.map { [$0] } ?? [])).allSatisfy {
+                !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) || (97...122).contains($0) }
+            } &&
             branch_id.range(of: "\\A[0-9a-f]{8}\\z", options: .regularExpression) != nil &&
             [vault, payment, attempt, sighash].allSatisfy {
                 $0.range(of: "\\A[0-9a-f]{64}\\z", options: .regularExpression) != nil
@@ -291,18 +308,20 @@ private struct PaymentReview: Decodable {
     func page() -> SignerReview {
         let r = SignerReview.self
         let full = r.label(recipient, size: 13, weight: .semibold, mono: true, selectable: true)
-        let destination = r.card("Destination", [r.label("Shielded recipient", weight: .semibold), full] +
-            (memo.isEmpty ? [] : [r.label("Memo · sender’s text", size: 12, tone: r.muted), r.quote(memo)]))
+        let checked = orchard_receiver.map { [r.label("✓  Pays its Orchard receiver, checked on this Mac", size: 11, weight: .semibold, tone: r.mint),
+                                              r.label($0, size: 11, tone: r.muted, mono: true, selectable: true)] } ?? []
+        let destination = r.card("Destination", [r.label("Shielded recipient", weight: .semibold), full] + checked +
+            (memo.isEmpty ? [] : [r.label("Memo · sender’s text", size: 12, tone: r.muted, mono: true), r.quote(memo)]))
         let breakdown = r.card("Transaction breakdown", [
             r.row("Network fee", zec(fee_zat)),
-            r.label("✓  Fee verified by signer", size: 11, weight: .semibold, tone: r.mint),
-            r.row("Change to vault", zec(change_zat)), r.row("Network", "Testnet"), r.row("Branch ID", branch_id),
-            r.row("Expiry height", String(expiry_height)),
+            r.label("✓  Fee checked on this Mac", size: 11, weight: .semibold, tone: r.mint),
+            r.row("Change to vault", zec(change_zat)), r.row("Network", "Testnet"), r.row("Network version", branch_id),
+            r.row("Expires at block", String(expiry_height)),
         ])
         let amountValue = zec(amount_zat)
         let amountText = r.label(amountValue, size: 31, weight: .semibold, tone: r.gold, mono: true, wrap: false)
         let styled = NSMutableAttributedString(string: amountValue, attributes: [.font: amountText.font!, .foregroundColor: r.gold])
-        styled.addAttributes([.font: NSFont.monospacedSystemFont(ofSize: 16, weight: .medium), .foregroundColor: r.muted],
+        styled.addAttributes([.font: SignerReview.font(16, .medium, mono: true), .foregroundColor: r.muted],
                              range: NSRange(location: styled.length - 3, length: 3))
         amountText.attributedStringValue = styled
         let amount = r.column([r.caption("Amount to recipient"), amountText], spacing: 4)
@@ -312,27 +331,23 @@ private struct PaymentReview: Decodable {
         memberInfo.widthAnchor.constraint(equalToConstant: 122).isActive = true
         memberInfo.trailingAnchor.constraint(equalTo: summary.trailingAnchor).isActive = true
         summary.alignment = .centerY
-        let identifiers = r.disclosure("Signing identifiers · 4", [
+        let identifiers = r.disclosure("Technical details · 4", [
             r.row("Vault ID", vault, wide: true), r.row("Payment ID", payment, wide: true),
-            r.row("Attempt ID", attempt, wide: true), r.row("Signature hash", sighash, wide: true),
+            r.row("Attempt ID", attempt, wide: true), r.row("Transaction fingerprint", sighash, wide: true),
         ])
         return SignerReview(section: "Approvals", title: "Review payment",
-            intro: "Compare the transaction read by this Mac with the payment you intend.",
+            intro: "This Mac read these details from the transaction itself. Approve only if they match the payment you meant to make.",
             content: [r.surface(summary, padding: 17, tone: r.hero, radius: 14), r.split(destination, breakdown),
                       r.card("Vault name", [r.quote(vault_name)]), identifiers],
-            hint: "No answer in 2 minutes: this signer refuses.", actions: ["Refuse", "Approve and sign"], primary: 1)
+            hint: "If you don’t answer in 2 minutes, Loki refuses.", actions: ["Refuse", "Approve and sign"], primary: 1)
     }
 }
 
-/// The member's decision on one payment, called by the signer from a worker thread just
-/// before it would release its signature share. The cancellation context is borrowed until
-/// this call returns. Returns 1 only for an explicit approval and 2 for a local timeout.
 private func nativeApprove(_ summary: UnsafePointer<CChar>?, _ context: UnsafeRawPointer?,
                            _ cancellation: ConnectCancellation) -> Int32 {
     guard let summary, let context,
           let payment = try? JSONDecoder().decode(PaymentReview.self, from: Data(String(cString: summary).utf8))
     else { return 0 }
-    // The core already refuses before consent. Reject an unverified callback at this boundary too.
     guard payment.fee_verified else {
         DispatchQueue.main.async { NativeSigner.embeddedSigner?.showBlockedFee() }
         return 0
@@ -345,7 +360,7 @@ private func nativeApprove(_ summary: UnsafePointer<CChar>?, _ context: UnsafeRa
         alert.messageText = "Approve this payment?"
         let memo = payment.memo
         alert.informativeText = """
-            Recipient: \(payment.recipient)
+            Recipient: \(payment.recipient)\(payment.orchard_receiver.map { " (pays its Orchard receiver \($0), checked)" } ?? "")
             Amount: \(zec(payment.amount_zat))
             Fee: \(zec(payment.fee_zat))
             Change back to the vault: \(zec(payment.change_zat))
@@ -369,14 +384,13 @@ private func nativeApprove(_ summary: UnsafePointer<CChar>?, _ context: UnsafeRa
             box.borderType = .bezelBorder
             box.hasVerticalScroller = true
             let memoText = NSTextView(frame: NSRect(x: 0, y: 0, width: width, height: 84))
-            // Only LF is a layout character, and only within this clipped scroll view.
             memoText.string = memo.components(separatedBy: "\n").map(untrustedText).joined(separator: "\n")
             memoText.isEditable = false
             memoText.isRichText = false
             memoText.isVerticallyResizable = true
             memoText.autoresizingMask = [.width]
             memoText.textContainer?.widthTracksTextView = true
-            memoText.font = .systemFont(ofSize: NSFont.systemFontSize)
+            memoText.font = SignerReview.font(NSFont.systemFontSize)
             box.documentView = memoText
             box.widthAnchor.constraint(equalToConstant: width).isActive = true
             box.heightAnchor.constraint(equalToConstant: 84).isActive = true
@@ -396,12 +410,9 @@ private func nativeApprove(_ summary: UnsafePointer<CChar>?, _ context: UnsafeRa
     }
 }
 
-/// Poll from the caller, not the main thread; a different alert's modal loop must be
-/// free to finish. The same deadline bounds both the queue and the decision.
 private func waitForApprovalDialog(cancellation: @escaping () -> Int32, timeout: TimeInterval,
                                    walletReview: (() -> SignerReview?)? = nil,
                                    present: @escaping (TimeInterval, @escaping () -> Bool) -> NSApplication.ModalResponse) -> Int32 {
-    // Connect and roster alerts can occupy the main dispatch queue while they run modally.
     func onMainRunLoop<T>(_ body: @escaping () -> T) -> T {
         var result: T?
         let work = DispatchWorkItem { result = body() }
@@ -423,8 +434,8 @@ private func waitForApprovalDialog(cancellation: @escaping () -> Int32, timeout:
                 RunLoop.main.perform(inModes: [.default, .modalPanel]) {
                     guard waiting else { return }
                     let content = UNMutableNotificationContent()
-                    content.title = "LokiSigner payment request"
-                    content.body = "Open LokiSigner to review a payment awaiting approval."
+                    content.title = "Loki payment request"
+                    content.body = "Open Loki to review a payment that needs your approval."
                     center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { _ in
                         RunLoop.main.perform(inModes: [.default, .modalPanel]) {
                             if !waiting { center.removeDeliveredNotifications(withIdentifiers: [id]) }
@@ -460,7 +471,6 @@ private func waitForApprovalDialog(cancellation: @escaping () -> Int32, timeout:
                 if walletPresenter == nil && NativeSigner.walletDecisionAllowed {
                     guard let review = walletReview() else { return 0 }
                     walletPresenter = signer
-                    // The worker owns the deadline, so time spent queued counts against it.
                     signer.presentPrompt(review, escape: .alertFirstButtonReturn) { walletAnswer = $0 }
                 }
                 return nil
@@ -480,16 +490,10 @@ private func waitForApprovalDialog(cancellation: @escaping () -> Int32, timeout:
     }
 }
 
-/// An unanswered roster comparison is refused after this long; members compare by phone.
 private let rosterTimeout: TimeInterval = 600
 
-/// The most combining marks shown in a row; the rest are dropped so text stays in its line.
 private let combiningMarksShown = 3
 
-/// Another party's text, such as a vault name from the creator, as one plain line. Rust already
-/// hides a name with control, format, default-ignorable or line-breaking characters or with a
-/// long run of combining marks (`vault_label`). This is the second layer: any such character
-/// that still arrives becomes U+FFFD, and a run of combining marks is cut to three.
 func untrustedText(_ text: String) -> String {
     let replaced: Set<Unicode.GeneralCategory> = [.control, .format, .lineSeparator, .paragraphSeparator]
     let marks: Set<Unicode.GeneralCategory> = [.nonspacingMark, .enclosingMark]
@@ -511,8 +515,6 @@ func untrustedText(_ text: String) -> String {
     return String(scalars)
 }
 
-/// A bordered one-line box holding another party's text, apart from the app's own wording.
-/// The text is truncated at the box's edge and its drawing is clipped to the box.
 func untrustedLine(_ text: String) -> NSTextField {
     let field = NSTextField(labelWithString: untrustedText(text))
     field.isBordered = true
@@ -527,10 +529,6 @@ func untrustedLine(_ text: String) -> NSTextField {
     return field
 }
 
-/// The member's comparison of a vault's roster code, called by the member from a worker thread
-/// when the wallet asks to agree to a roster. The code is the one Rust derived from the setup
-/// document key generation will use. Returns 1 for an explicit "Codes match" and 2 for
-/// "Codes differ"; closing the dialog, a malformed request or the timeout return 0.
 private func nativeConfirmRoster(_ summary: UnsafePointer<CChar>?) -> Int32 {
     guard let summary = summary,
           let request = try? JSONSerialization.jsonObject(with: Data(String(cString: summary).utf8)) as? [String: Any],
@@ -545,24 +543,24 @@ private func nativeConfirmRoster(_ summary: UnsafePointer<CChar>?) -> Int32 {
     let answer = walletDecision(timeout: rosterTimeout, escape: .abort, makeReview: {
         guard network == "testnet", member > 0, threshold > 0, members >= threshold else { return nil }
         let r = SignerReview.self
-        let codeCard = r.card("Roster code · computed on this Mac", [
+        let codeCard = r.card("Safety code · made on this Mac", [
             r.tiles(code.components(separatedBy: " ")),
             r.label("Choose Codes match only if everyone reads back the same code.", tone: r.muted),
         ], emphasized: true)
         let policyNumber = r.column([r.label("\(threshold) of \(members)", size: 26, weight: .semibold, mono: true),
-                                     r.label("Approvals required", size: 12, tone: r.muted)], spacing: 4)
+                                     r.label("Approvals needed", size: 12, tone: r.muted, mono: true)], spacing: 4)
         let slotNumber = r.column([r.label(String(format: "%02d", member), size: 26, weight: .semibold, mono: true),
-                                   r.label("Your member slot", size: 12, tone: r.muted)], spacing: 4)
+                                   r.label("Your member number in this vault", size: 12, tone: r.muted, mono: true)], spacing: 4)
         let facts = NSStackView(views: [policyNumber, slotNumber])
         facts.distribution = .fillEqually
-        let policy = r.card("Vault policy", [facts,
-            r.label("Vault name · set by creator", size: 12, tone: r.muted), r.quote(name)])
+        let policy = r.card("Vault rules", [facts,
+            r.label("Vault name · set by creator", size: 12, tone: r.muted, mono: true), r.quote(name)])
         let mismatch = r.card("If one group differs", [r.label("Stop the setup", weight: .semibold),
-            r.label("A different code may mean a member was substituted. Choose Codes differ and check the roster together.", tone: r.muted),
+            r.label("A different code may mean someone was swapped into this vault. Choose Codes differ and check the member list together.", tone: r.muted),
             r.row("Network", "Testnet")])
-        return SignerReview(section: "Vault setup", title: "Compare roster codes",
+        return SignerReview(section: "Vault setup", title: "Compare safety codes",
             intro: "Compare all six groups with every other member, by phone or in person.",
-            content: [codeCard, r.split(policy, mismatch)], hint: "No answer in 10 minutes: no match is recorded.",
+            content: [codeCard, r.split(policy, mismatch)], hint: "If you don’t answer in 10 minutes, the codes are not confirmed.",
             actions: ["Codes differ", "Codes match"], primary: 1)
     }) {
         let alert = NSAlert()
@@ -579,12 +577,12 @@ private func nativeConfirmRoster(_ summary: UnsafePointer<CChar>?) -> Int32 {
             Unanswered requests are refused after \(Int(rosterTimeout / 60)) minutes.
             """
         let codeLabel = NSTextField(labelWithString: "Roster code")
-        codeLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        codeLabel.font = SignerReview.font(NSFont.smallSystemFontSize, mono: true)
         let codeField = NSTextField(labelWithString: code)
-        codeField.font = .monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
+        codeField.font = SignerReview.font(20, .semibold, mono: true)
         codeField.isSelectable = true
         let nameLabel = NSTextField(labelWithString: "Vault name (set by creator):")
-        nameLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        nameLabel.font = SignerReview.font(NSFont.smallSystemFontSize, mono: true)
         let nameField = untrustedLine(name)
         let stack = NSStackView(views: [codeLabel, codeField, nameLabel, nameField])
         stack.orientation = .vertical
@@ -615,8 +613,6 @@ private func nativeConnect(_ origin: UnsafePointer<CChar>?, _ code: UnsafePointe
     }
 }
 
-/// Only answer the request whose code matches the wallet tab. The borrowed cancellation
-/// check is used only while the C callback is live, including during the modal run loop.
 func showConnectDialog(origin: String, code: String, cancelled: @escaping () -> Bool) -> Bool {
     guard !cancelled(), NSApp.modalWindow == nil else { return false }
     let alert = NSAlert()
@@ -628,7 +624,7 @@ func showConnectDialog(origin: String, code: String, cancelled: @escaping () -> 
         Unanswered requests are refused in under two minutes.
         """
     let comparison = NSTextField(labelWithString: code)
-    comparison.font = .monospacedDigitSystemFont(ofSize: 24, weight: .semibold)
+    comparison.font = SignerReview.font(24, .semibold, mono: true)
     comparison.frame = NSRect(x: 0, y: 0, width: 230, height: 30)
     alert.accessoryView = comparison
     alert.addButton(withTitle: "Refuse")
@@ -655,16 +651,45 @@ private func nativeNotice(_ kind: UnsafePointer<CChar>?, _ message: UnsafePointe
         }
         return 0
     }
-    if event == "registration-warning" || event == "registration-key" || event == "registration-key-gone" {
-        // Rust supplies fixed copy here. Don't block its retry loop on an open dialog.
+    if event == "registration-warning" || event == "registration-key" || event == "registration-key-gone" || event == "registration-ok" {
         DispatchQueue.main.async { NativeSigner.current?.warnRegistration(event, message: text) }
+        return 0
+    }
+    if event == "witness-change" {
+        DispatchQueue.main.async { NativeSigner.current?.noticeWitnessChange(text) }
         return 0
     }
     if event == "startup-key" || event == "startup-key-gone" {
         DispatchQueue.main.async { NativeSigner.current?.startupKeyFailure = event == "startup-key-gone" ? .keyGone(text) : .key(text) }
         return 0
     }
-    // Do not finish pairing unless the member explicitly confirms saving the words.
+    if event == "pairing-renew" {
+        guard !Thread.isMainThread else { return 0 }
+        let done = DispatchSemaphore(value: 0)
+        var renew = false
+        DispatchQueue.main.async {
+            if let signer = NativeSigner.embeddedSigner {
+                let r = SignerReview.self
+                signer.presentPrompt(SignerReview(section: "Connect", title: "Approve once more",
+                    intro: text, content: [r.info("Why Touch ID asks again", "Your first approval was for a hold that ran out. The new hold needs its own approval. You don’t need to enter your passphrase again.")],
+                    hint: "Cancel stops connecting. You can connect again later with your coordinator address.",
+                    actions: ["Continue", "Cancel"], primary: 0), escape: .alertSecondButtonReturn) { answer in
+                    renew = answer == .alertFirstButtonReturn
+                    done.signal()
+                }
+            } else {
+                let alert = NSAlert()
+                alert.messageText = "Approve once more"
+                alert.informativeText = text
+                alert.addButton(withTitle: "Continue")
+                alert.addButton(withTitle: "Cancel")
+                renew = runDecisionAlert(alert, escape: .alertSecondButtonReturn) == .alertFirstButtonReturn
+                done.signal()
+            }
+        }
+        done.wait()
+        return renew ? 1 : 0
+    }
     if event == "recovery" {
         guard !Thread.isMainThread else { return 0 }
         let done = DispatchSemaphore(value: 0)
@@ -676,9 +701,9 @@ private func nativeNotice(_ kind: UnsafePointer<CChar>?, _ message: UnsafePointe
                 let numbered = words.enumerated().map { String(format: "%02d", $0.offset + 1) + " " + $0.element }
                 let review = SignerReview(section: "Recovery", title: "Save your recovery words",
                     intro: "Write all 24 words down privately, in their numbered order.", content: [
-                        r.card("One-time recovery words", [r.tiles(numbered, secret: true)]),
+                        r.card("Your recovery words · shown once", [r.tiles(numbered, secret: true), RecoveryWordsCopyButton(numbered.joined(separator: "\n"))]),
                         r.info("You need two things to restore", "Keep your written words and the encrypted backup file for each vault. Never share either in chat."),
-                    ], hint: "Only explicit acknowledgment finishes this step.", actions: ["I saved these words"], primary: 0)
+                    ], hint: "This step finishes only when you confirm you saved the words.", actions: ["I saved these words"], primary: 0)
                 signer.presentPrompt(review, escape: nil) { answer in
                     acknowledged = answer == .alertFirstButtonReturn
                     done.signal()
@@ -711,14 +736,14 @@ private func nativeNotice(_ kind: UnsafePointer<CChar>?, _ message: UnsafePointe
                 signer.didStart()
                 if event != "ready" {
                     signer.walletNotice = event == "restore-pending"
-                        ? "Your vault is saved on this Mac. LokiSigner will keep trying to reconnect without your recovery words."
+                        ? "Your vault is saved on this Mac. Loki will keep trying to reconnect, and won’t need your recovery words."
                         : "Vault restored on this Mac."
                 }
                 return 0
             }
             let alert = NSAlert()
             alert.messageText = event == "ready" ? "LokiSigner is running" : "Vault restored"
-            let connect = "On this Mac, choose Connect LokiSigner in the wallet. If the wallet only offers to paste a link, ask the coordinator to update it. Keep LokiSigner running to approve and sign."
+            let connect = "To connect a wallet tab, choose Status… in LokiSigner, copy the browser connect code, and paste it in the wallet. If the wallet only offers to paste a link, ask the coordinator to update it. Keep LokiSigner running to approve and sign."
             alert.informativeText = event == "restore-pending"
                 ? "Your vault is saved on this Mac. LokiSigner will keep trying to reconnect, without your recovery words.\n\n\(connect)"
                 : connect
@@ -753,17 +778,26 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
     private var prompting = false {
         didSet {
             if !prompting && !registrationWarnings.isEmpty { DispatchQueue.main.async { self.showNextRegistrationWarning() } }
+            if !prompting && pendingWitnessChange != nil { DispatchQueue.main.async { self.showPendingWitnessChange() } }
         }
     }
     private var registrationWarnings: [(event: String, message: String)] = []
+    private var pendingWitnessChange: (saved: String?, offered: String)?
+    private var witnessChangeOpen = false
+    private var witnessChangeTimer: Timer?
     fileprivate var startupKeyFailure: SignerStartFailure?
     private var opened = false
     private var cleanupNeeded = true
     private var retryLink: String?
     private var queuedLink: String?
     private var attemptedPairingClaims: Set<String> = []
+    private var addressLinks: Set<String> = []
+    private var resumeRenewal = false
+    private static let renewalTouchID = "Your coordinator holds a spot for this Mac for two minutes. If the hold runs out while you’re still reviewing, Loki asks for the same spot again by itself, and Touch ID asks only once. If it runs out after you approve with Touch ID, Loki asks you before asking for the spot again, and Touch ID then asks once more."
     private var startingOver = false
     private var recoveringKey = false
+    private var discardingPending = false
+    private var registrationNoticeShown = false
     fileprivate private(set) var lockingForAbsence = false
     fileprivate var showingRecoveryWords = false
     private var lockTimer: Timer?
@@ -808,7 +842,6 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        // An external event must never interrupt a live signer or offer to replace its profile.
         guard !running, !lockingForAbsence else { return }
         var failure = SignerStartFailure.invalidLink
         for url in urls {
@@ -853,8 +886,6 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         didLock()
         SignerLog.write("LokiSigner locked because the Mac was unattended.")
         finishLockRequest()
-        // The Swift worker can be starting before Rust installs its stop handle. Also unwind
-        // any stacked decision panels without discarding the one-time recovery words.
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.finishLockRequest() }
         RunLoop.main.add(timer, forMode: .common)
         RunLoop.main.add(timer, forMode: .modalPanel)
@@ -883,7 +914,6 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
     func presentPrompt(_ review: SignerReview, fields: [NSTextField] = [], timeout: TimeInterval? = nil,
                        escape: NSApplication.ModalResponse? = .abort,
                        completion: @escaping (NSApplication.ModalResponse) -> Void) {
-        // Recovery words must remain available if the user minimized the window during setup.
         guard let parent = walletWindow, (parent.isVisible || escape == nil), !walletDialogOpen else { completion(.abort); return }
         let page = SignerPromptPage(review, fields: fields, timeout: timeout, escape: escape) { [weak self] answer in
             self?.promptPage = nil
@@ -901,12 +931,12 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         guard walletReady else { return }
         let r = SignerReview.self
         if !canShowWalletDecision {
-            walletNotice = "Payment blocked: the signer could not verify the fee. This Mac did not sign."
+            walletNotice = "Payment blocked: Loki could not check the fee. This Mac did not sign."
             return
         }
         presentPrompt(SignerReview(section: "Approvals", title: "Payment blocked",
             intro: "This Mac could not verify the fee from the transaction.", content: [
-                r.info("Fee not verified", "The declared fee is not proven by the transaction. The signer stopped before asking for a signature.", warning: true),
+                r.info("Fee not verified", "The transaction does not prove the fee it claims. Loki stopped before asking you to sign.", warning: true),
                 r.card("Signing decision", [r.label("No signature was requested", weight: .semibold),
                     r.label("There’s nothing to approve on this Mac. Return to the payment to check its status.", tone: r.muted)]),
             ], hint: "No override is available.", actions: ["Back to approvals"])) { _ in }
@@ -942,6 +972,7 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
     private func finishWalletOperation(_ failure: SignerStartFailure? = nil) {
         prompting = false
         retryLink = nil
+        resumeRenewal = false
         let completion = walletCompletion
         walletCompletion = nil
         completion?(failure)
@@ -952,14 +983,37 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         start(nil)
     }
 
-    func pairWallet(link: String) {
+    func pairWallet(link input: String) {
         guard !running else { finishWalletOperation(.differentPairing); return }
         prompting = true
         let state = startupProfile()
         guard let profile = state["profile"] as? String else { retry(.dataFolderUnavailable, link: nil); return }
         if profile == "fresh", !canSetUp() { return }
-        guard let link = unusedPairingLink(link) else { finishWalletOperation(.invalidLink); return }
+        guard input.lowercased().hasPrefix("loki:") else { requestPairing(address: input); return }
+        guard let link = unusedPairingLink(input) else { finishWalletOperation(.invalidLink); return }
         loadConfiguration(link: link)
+    }
+
+    private func requestPairing(address: String) {
+        let launch: [String: Any] = ["args": args, "coordinator": address]
+        DispatchQueue.global(qos: .userInitiated).async {
+            let reply = nativeQuery(loki_member_app_request_pairing, launch)
+            DispatchQueue.main.async {
+                if reply["resume"] as? Bool == true {
+                    self.resumeRenewal = true
+                    self.loadConfiguration(link: nil)
+                    return
+                }
+                guard let link = reply["link"] as? String, let checked = self.unusedPairingLink(link) else {
+                    let error = reply["error"] as? String
+                    self.retry(error == "different-pairing" ? .differentPairing
+                        : .pairingRefused(error ?? SignerStartFailure.unexpected.message), link: nil)
+                    return
+                }
+                self.addressLinks.insert(checked)
+                self.loadConfiguration(link: checked)
+            }
+        }
     }
 
     func restoreWallet() {
@@ -985,7 +1039,6 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         walletNotice = nil
         canRecoverWalletKey = false
         lockCompletions.append(completion)
-        // If Rust already exited, its queued stopped() callback still drains and completes lock.
         _ = loki_member_app_stop()
         didLock()
         leaveNativePrompt()
@@ -1032,7 +1085,6 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             if confirmStandaloneSetAside(recover: failure.keyIsGone) { return }
         default: break
         }
-        // Don't nest modal panels or keep a previous passphrase field alive on retry.
         DispatchQueue.main.async {
             self.prompting = false
             self.start(self.queuedLink ?? (failure == .differentPairing ? nil : self.retryLink))
@@ -1044,13 +1096,32 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         confirmSetAside(recover: true)
     }
 
+    func discardPendingProfile() {
+        prompting = true
+        let state = startupProfile()
+        guard !running, state["profile"] as? String == "profile", state["pairing_pending"] as? Bool == true else {
+            finishWalletOperation(.setAsideFailed)
+            return
+        }
+        guard canSetUp() else { return }
+        let r = SignerReview.self
+        presentPrompt(SignerReview(section: "Connect", title: "Remove this unfinished setup?",
+            intro: "Your coordinator never finished adding this Mac, so this profile has no recovery words or vaults yet.",
+            content: [r.info("Nothing is deleted", "Loki renames the local data folder and goes back to the start. Then connect again with your coordinator address.")],
+            hint: "Cancel keeps this profile.", actions: ["Cancel", "Remove and connect again"], primary: 1, destructive: true)) { answer in
+            guard answer == .alertSecondButtonReturn else { self.finishWalletOperation(.cancelled); return }
+            self.discardingPending = true
+            self.setAside(recover: false)
+        }
+    }
+
     private func confirmSetAside(recover: Bool = false) {
         prompting = true
         guard canSetUp() else { return }
         let r = SignerReview.self
         presentPrompt(SignerReview(section: "Profile recovery", title: "Set aside this profile?",
             intro: recover ? "The secure key for this profile is no longer available." : "Set aside this local profile to start recovery.",
-            content: [r.info("This moves the entire profile", "LokiSigner renames the local data folder, including identity, pairing and any vault data. Nothing is deleted.", warning: true),
+            content: [r.info("This moves the entire profile", "Loki renames the local data folder, including this Mac’s identity, coordinator connection and any vault data. Nothing is deleted.", warning: true),
                 r.card("Before starting over", [r.label("Locate your encrypted backup file for each vault you want to recover."),
                     r.label("Check that you also have the matching written recovery words.")])],
             hint: "Cancel leaves this profile where it is.", actions: ["Cancel", "Set aside and start over"], primary: 1, destructive: true)) { answer in
@@ -1084,6 +1155,12 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         let recover = recoveringKey
         recoveringKey = false
         let reply = profile(recover ? 3 : 2)
+        if discardingPending {
+            discardingPending = false
+            if reply["profile"] as? String == "fresh" { finishWalletOperation() }
+            else { retry(reply["error"] as? String == "vault" ? .protectedProfile : .setAsideFailed, link: nil) }
+            return
+        }
         if reply["profile"] as? String != "fresh" {
             retry(reply["error"] as? String == "vault" ? .protectedProfile : .setAsideFailed, link: retryLink)
         } else {
@@ -1114,13 +1191,23 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
     fileprivate func didLock() {
         if ready { sessionEnded?() }
         ready = false
+        pendingWitnessChange = nil
+        witnessChangeTimer?.invalidate()
+        witnessChangeTimer = nil
         vaultAddresses.setUnlocked(false)
     }
 
     fileprivate func warnRegistration(_ event: String, message: String) {
         guard running, !startingOver, !lockingForAbsence, !stopping else { return }
+        if event == "registration-ok" {
+            if registrationNoticeShown { walletNotice = nil }
+            registrationNoticeShown = false
+            registrationWarnings.removeAll()
+            return
+        }
         if embedded {
             walletNotice = message
+            registrationNoticeShown = true
             if event == "registration-key-gone" { canRecoverWalletKey = true }
             return
         }
@@ -1158,7 +1245,6 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             lockTimer?.invalidate()
             lockTimer = nil
             lockingForAbsence = false
-            // Resume only on an explicit Unlock, never from the consumed pairing claim.
             queuedLink = nil
             retryLink = nil
             prompting = false
@@ -1230,7 +1316,6 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         var launch: [String: Any] = ["args": args]
         if let link = link {
             launch["pairing_url"] = link
-            // Validate the link locally before asking the member to fetch configuration.
             let reply = nativeQuery(loki_member_app_pairing_target, launch)
             guard let target = reply["target"] as? [String: Any], let origin = target["coordinator"] as? String,
                   let slot = (target["slot"] as? NSNumber)?.stringValue else {
@@ -1249,7 +1334,6 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
 
     private func fetchConfiguration(link: String?, launch: [String: Any]) {
         let fresh = link != nil && profile()["profile"] as? String == "fresh"
-        // A pairing link, or an unlock with nothing saved, asks the coordinator; keep the UI live.
         DispatchQueue.global(qos: .userInitiated).async {
             let reply = nativeQuery(loki_member_app_configuration, launch)
             DispatchQueue.main.async { self.confirm(link: link, launch: launch, reply: reply, fresh: fresh) }
@@ -1262,24 +1346,23 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             let r = SignerReview.self
             let review: SignerReview
             if let slot {
-                review = SignerReview(section: "Signer setup · 03 / 04", title: "Confirm member slot",
-                    intro: "Check which slot this Mac will use.", content: [
-                        r.origin("Coordinator", origin, "Only continue if this is the origin you intended."),
-                        r.card("Returned slot", [r.label("Member \(slot)", size: 26, weight: .semibold, mono: true),
-                            r.label("Continue to fetch the signer configuration. Nothing has been saved.", tone: r.muted)]),
-                    ], hint: "Check the member slot before continuing.", actions: ["Continue", "Cancel"], primary: 0)
+                review = SignerReview(section: "Set up Loki · 03 / 04", title: "Confirm your coordinator",
+                    intro: "Continue to load the coordinator’s settings. Nothing has been saved yet.", content: [
+                        r.origin("Coordinator", origin, "Only continue if this is the coordinator you meant."),
+                        r.surface(r.label("Coordinator member #\(slot)", size: 26, weight: .semibold, mono: true), padding: 17, tone: r.hero, radius: 14),
+                    ], hint: "Cancel stops setup.", actions: ["Continue", "Cancel"], primary: 0)
             } else {
-                review = SignerReview(section: "Recovery · fresh profile", title: "Confirm original coordinator",
-                    intro: "Use the same HTTPS coordinator as the profile you are restoring.", content: [
-                        r.origin("Original coordinator", origin, "Check this full address before contacting it."),
-                        r.info("Why the original coordinator matters", "LokiSigner uses its roster to find the identity in your backup. It cannot transfer the profile to a different coordinator."),
-                    ], hint: "Continue requests its configuration.", actions: ["Continue", "Cancel"], primary: 0)
+                review = SignerReview(section: "Recovery · new profile", title: "Confirm your original coordinator",
+                    intro: "Use the same coordinator as the profile you are restoring.", content: [
+                        r.origin("Original coordinator", origin, "Check this full address before Loki contacts it."),
+                        r.info("Why the original coordinator matters", "Loki uses that coordinator’s member list to find you in your backup. It can’t move the profile to a different server."),
+                    ], hint: "Continue loads the coordinator’s settings.", actions: ["Continue", "Cancel"], primary: 0)
             }
             presentPrompt(review, escape: .alertSecondButtonReturn, completion: then)
             return
         }
         let alert = NSAlert()
-        alert.messageText = slot.map { "Pair this device with slot \($0)?" } ?? "Restore with this coordinator?"
+        alert.messageText = slot.map { "Pair this device with coordinator slot \($0)?" } ?? "Restore with this coordinator?"
         alert.informativeText = "Coordinator: \(origin)\n\nOnly continue if this is the coordinator you intended. LokiSigner then asks it for the signer configuration and shows it to you before anything is saved."
         alert.addButton(withTitle: "Continue")
         alert.addButton(withTitle: "Cancel")
@@ -1297,62 +1380,164 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             Nonce witnesses:
               \(witnesses)
 
-            The coordinator above chose these endpoints, except any you set with launch flags \
-            (those apply to this launch only, and then nothing is saved).
-            """
+            The coordinator above chose these endpoints, except any you set with launch flags.
+            """ + (launchOverrideText(config).map { "\n\n" + $0 } ?? "")
     }
 
     private func endpointRows(_ config: [String: Any]) -> [NSView] {
         let r = SignerReview.self
         let field = { (key: String) in config[key] as? String ?? "None" }
-        let rows = [r.row("FROST relay", field("frostd_url")), r.row("Lightwalletd", field("lightwalletd_url"))]
+        let rows = [r.row("Relay", field("frostd_url"), note: "Carries messages between members"),
+                    r.row("Zcash network", field("lightwalletd_url"), note: "Balance, history and sending")]
         return rows + (config["nonce_witnesses"] as? [String] ?? []).enumerated().map {
-            r.row("Nonce witness \($0.offset + 1)", $0.element)
+            r.row("Witness \($0.offset + 1)", $0.element, note: "Stops a signature being reused")
         }
     }
 
-    private var launchOverrideNotice: [NSView] {
+    private func launchOverrideText(_ config: [String: Any]) -> String? {
         let flags = ["--network", "--frostd-url", "--lightwalletd-url", "--nonce-witnesses"].filter { args.contains($0) }
-        return flags.isEmpty ? [] : [SignerReview.info("Launch-only settings", "Overrides: \(flags.joined(separator: ", ")). The configuration shown is not saved.", warning: true)]
+        guard !flags.isEmpty else { return nil }
+        var text = "Overrides: \(flags.joined(separator: ", ")). They apply to this launch only and are never saved."
+        let next = config["next_witness_fingerprint"] as? String
+        if args.contains("--nonce-witnesses") {
+            let running = (config["witness_fingerprint"] as? String).map(shortFingerprint) ?? "unknown"
+            text += " This launch signs with the nonce witnesses from your file (pair \(running))."
+            text += next.map { " The next launch without that flag signs with the coordinator’s saved pair (\(shortFingerprint($0)))." }
+                ?? " The next launch without that flag asks you to approve the coordinator’s pair first."
+        } else if let next {
+            text += " The nonce witness pair shown (\(shortFingerprint(next))) is saved for future launches."
+        }
+        return text
     }
 
-    private func confirmWitnesses(_ config: [String: Any], mismatch: Bool = false,
-                                  then: @escaping (String?) -> Void) {
-        guard let expected = config["witness_fingerprint"] as? String else { then(nil); return }
-        let instruction = "Paste the 64-character pair fingerprint from the witness operators through a channel you trust, not from the wallet. An old signing attempt cannot use replacement witnesses."
-        let warning = "That fingerprint does not match. Check it independently before approving."
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 26))
-        field.placeholderString = "Witness fingerprint"
-        field.setAccessibilityLabel("Witness fingerprint")
+    private func launchOverrideNotice(_ config: [String: Any]) -> [NSView] {
+        launchOverrideText(config).map { [SignerReview.info("Launch-only settings", $0, warning: true)] } ?? []
+    }
+
+    private func witnessChange(_ config: [String: Any]) -> (saved: String?, offered: String)? {
+        guard let change = config["witness_change"] as? [String: Any],
+              let offered = change["offered"] as? String else { return nil }
+        return (change["saved"] as? String, offered)
+    }
+
+    private func confirmWitnessChange(saved: String?, offered: String, coordinator: String, unsolicited: Bool = false,
+                                      then: @escaping (Bool) -> Void) {
+        let none = "None saved on this Mac"
+        let title = "Your coordinator changed its witnesses"
+        let warning = "Only trust the new witnesses if the person who runs your coordinator told you they changed. If you weren’t expecting this, your coordinator may be compromised: keep the current witnesses and contact the person who runs it."
+        let decided: (Bool) -> Void = { trust in
+            guard trust else { loki_member_app_keep_witnesses(); then(false); return }
+            let context = LAContext()
+            context.evaluatePolicy(.deviceOwnerAuthentication,
+                                   localizedReason: "Trust the new witnesses for \(coordinator)") { success, _ in
+                DispatchQueue.main.async {
+                    if !success { loki_member_app_keep_witnesses() }
+                    then(success)
+                }
+            }
+        }
         if embedded {
             let r = SignerReview.self
-            let error = mismatch ? [r.info("Fingerprint mismatch", warning, warning: true)] : []
-            presentPrompt(SignerReview(section: "Signer configuration", title: "Verify the nonce witnesses",
-                intro: instruction, content: error + [r.card("Witness fingerprint", [field])],
-                hint: "Cancel leaves your configuration unchanged.", actions: ["Approve witnesses", "Cancel"], primary: 0),
-                fields: [field], completion: { answer in
-                    guard answer == .alertFirstButtonReturn else { then(nil); return }
-                    let code = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if code == expected { then(code) }
-                    else { self.confirmWitnesses(config, mismatch: true, then: then) }
-                })
+            let pair = { (name: String, value: String?) -> NSView in
+                guard let value else { return r.row(name, none) }
+                return r.column([r.row(name, shortFingerprint(value)),
+                                 r.label(value, size: 11, tone: r.muted, mono: true, selectable: true)], spacing: 4)
+            }
+            presentPrompt(SignerReview(section: "Coordinator settings", title: title,
+                intro: "Loki keeps signing with the current witnesses unless you trust the new ones with Touch ID or your Mac password.", content: [
+                    r.origin("Coordinator", coordinator, "It now lists different witnesses."),
+                    r.card("Witness fingerprints", [pair("Current", saved), pair("New", offered)]),
+                    r.info("Check with whoever runs the coordinator first", warning, warning: true),
+                ], hint: "Keeping the current witnesses changes nothing.",
+                actions: ["Keep current witnesses", "Trust new witnesses"], primary: 0),
+                escape: .alertFirstButtonReturn) { decided($0 == .alertSecondButtonReturn) }
             return
         }
         let alert = NSAlert()
-        alert.messageText = "Verify the nonce witnesses"
-        alert.informativeText = instruction
-        alert.accessoryView = field
-        alert.addButton(withTitle: "Approve witnesses")
-        alert.addButton(withTitle: "Cancel")
-        while runDecisionAlert(alert, escape: .alertSecondButtonReturn, fields: [field]) == .alertFirstButtonReturn {
-            let code = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if code == expected { then(code); return }
-            alert.informativeText = warning
-        }
-        then(nil)
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = "Coordinator: \(coordinator)\nCurrent: \(saved.map(shortFingerprint) ?? none)\nNew: \(shortFingerprint(offered))\n\n\(warning)"
+        let full = NSTextField(wrappingLabelWithString: "Current: \(saved ?? none)\nNew: \(offered)")
+        full.font = SignerReview.font(10, mono: true)
+        full.isSelectable = true
+        full.frame = NSRect(x: 0, y: 0, width: 420, height: 56)
+        alert.accessoryView = full
+        alert.addButton(withTitle: "Keep current witnesses")
+        alert.addButton(withTitle: "Trust new witnesses")
+        var attention: Int?
+        if unsolicited && !NSApp.isActive { attention = NSApp.requestUserAttention(.informationalRequest) }
+        let answer = runDecisionAlert(alert, escape: .alertFirstButtonReturn, activate: !unsolicited)
+        if let attention { NSApp.cancelUserAttentionRequest(attention) }
+        decided(answer == .alertSecondButtonReturn)
     }
 
-    /// Shows the configuration before anything is saved; the member continues with exactly it.
+    fileprivate func noticeWitnessChange(_ message: String) {
+        guard running, !startingOver, !lockingForAbsence, !stopping,
+              let data = message.data(using: .utf8),
+              let change = (try? JSONSerialization.jsonObject(with: data)) as? [String: String],
+              let offered = change["offered"] else { return }
+        let saved = change["saved"]
+        pendingWitnessChange = (saved, offered)
+        showPendingWitnessChange()
+    }
+
+    private func showPendingWitnessChange() {
+        guard let change = pendingWitnessChange, ready, running, !startingOver, !lockingForAbsence, !stopping,
+              !witnessChangeOpen else { return }
+        guard !prompting, NSApp.modalWindow == nil, !embedded || canShowWalletDecision else {
+            if witnessChangeTimer == nil {
+                witnessChangeTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in
+                    self?.witnessChangeTimer = nil
+                    self?.showPendingWitnessChange()
+                }
+            }
+            return
+        }
+        pendingWitnessChange = nil
+        witnessChangeOpen = true
+        if !embedded { prompting = true }
+        let coordinator = pairedTarget?.coordinator ?? "the coordinator"
+        let finish = { (result: String?) in
+            self.witnessChangeOpen = false
+            if !self.embedded { self.prompting = false }
+            if let result { self.reportWitnessChange(result) }
+        }
+        confirmWitnessChange(saved: change.saved, offered: change.offered, coordinator: coordinator, unsolicited: true) { trusted in
+            guard trusted else { finish(nil); return }
+            guard self.ready, self.running, !self.stopping, !self.startingOver, !self.lockingForAbsence else {
+                finish("Loki was locked, so it kept the current witnesses.")
+                return
+            }
+            let launch: [String: Any] = ["args": self.args, "offered_fingerprint": change.offered]
+            self.walletWork.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let reply = nativeQuery(loki_member_app_trust_witnesses, launch)
+                DispatchQueue.main.async {
+                    defer { self.walletWork.leave() }
+                    if reply["trusted"] as? Bool == true, reply["unsynced"] as? Bool == true {
+                        finish("Loki replaced the saved witnesses, but couldn’t confirm the save finished. The next unlock will most likely use the new ones. If Loki asks about them again, review them again.")
+                    } else if reply["trusted"] as? Bool == true {
+                        finish("Loki saved the new witnesses. Signing uses them after you lock and unlock Loki again.")
+                    } else {
+                        let reason = reply["error"] as? String ?? "Loki couldn’t save them."
+                        finish("Loki kept the current witnesses: \(reason)")
+                    }
+                }
+            }
+        }
+    }
+
+    private func reportWitnessChange(_ message: String) {
+        if embedded { walletNotice = message; return }
+        let alert = NSAlert()
+        alert.messageText = "Witnesses"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        prompting = true
+        alert.runModal()
+        prompting = false
+    }
+
     private func confirm(link: String?, launch: [String: Any], reply: [String: Any], fresh: Bool) {
         guard let config = reply["config"] as? [String: Any] else {
             let refreshFailed = reply["error"] as? String == "saved-endpoints-refresh-failed"
@@ -1360,18 +1545,19 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             return
         }
         if embedded, config["network"] as? String != "testnet" { retry(.testnetOnly, link: link); return }
-        if config["confirm_witness_fingerprint"] as? Bool == true, launch["witness_confirmation"] == nil {
-            confirmWitnesses(config) { code in
-                guard let code else { self.retry(.cancelled, link: link); return }
+        if let change = witnessChange(config), launch["witness_confirmation"] == nil {
+            confirmWitnessChange(saved: change.saved, offered: change.offered,
+                                 coordinator: config["coordinator"] as? String ?? "the coordinator") { trusted in
+                guard trusted else { self.retry(.cancelled, link: link); return }
                 var verified = launch
-                verified["witness_confirmation"] = code
+                verified["witness_confirmation"] = change.offered
                 self.confirm(link: link, launch: verified, reply: reply, fresh: fresh)
             }
             return
         }
         let slot = (config["slot"] as? NSNumber)?.stringValue ?? "?"
         let password = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 26))
-        password.placeholderString = "Local profile passphrase"
+        password.placeholderString = "Passphrase"
         password.setAccessibilityLabel("Local profile passphrase")
         let nameField: NSTextField? = fresh && link != nil ? NSTextField(frame: NSRect(x: 0, y: 34, width: 420, height: 26)) : nil
         nameField?.placeholderString = "Profile name (optional)"
@@ -1392,33 +1578,43 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             if let name = nameField?.stringValue, !name.isEmpty { namedLaunch["profile_name"] = name }
             self.startConfirmed(link: link, launch: namedLaunch, config: config, password: password)
         }
+        let renewable = link.map(addressLinks.contains) ?? resumeRenewal
         if embedded {
             let r = SignerReview.self
             let pairing = link != nil
-            let origin = r.origin(pairing ? "Coordinator" : "Paired coordinator", config["coordinator"] as? String ?? "",
-                                  "Member slot \(slot) · Testnet")
+            let renewal = renewable ? [r.info("If the hold runs out", Self.renewalTouchID)] : []
+            let coordinator = config["coordinator"] as? String ?? ""
+            // Only older profiles keep a Touch ID-only key, which a fingerprint change can break.
+            let touchIDOnlyKey = args.firstIndex(of: "--data").map { index in index + 1 < args.count
+                && FileManager.default.fileExists(atPath: URL(fileURLWithPath: args[index + 1]).appendingPathComponent("biometry-state").path) } == true
             let local = (nameField.map { r.field("Profile name (optional)", $0) } ?? []) + r.field("Local profile passphrase", password)
+            let passphrase = r.surface(r.column(r.field("Passphrase for this Mac", password)), padding: 17, tone: r.panel, radius: 14)
             let content = pairing
-                ? [r.split(r.card("Signer endpoints", endpointRows(config)), r.card("Local profile",
-                      [r.label("Protect this signer", weight: .semibold)] + local + [r.label("Your passphrase stays on this Mac. Configuration is saved only after unlock, unless overridden for this launch.", tone: r.muted)]))]
-                : [r.split(r.card("Profile access", local), r.card("Touch ID", [r.label("Keep your recovery backup", weight: .semibold),
-                      r.label("Changing enrolled fingerprints can make these keys unusable. Keep your words and encrypted backup to recover them.", tone: r.muted)])),
-                   r.disclosure("Signer endpoints", endpointRows(config))]
-            presentPrompt(SignerReview(section: pairing ? "Signer setup · 04 / 04" : "This Mac",
-                title: pairing ? "Review configuration" : "Unlock signer",
-                intro: pairing ? "Check the endpoints chosen by the coordinator before pairing this Mac."
-                    : "Unlocking opens the local profile. It never approves a payment.",
-                content: [origin] + content + launchOverrideNotice,
-                hint: pairing ? "Pairing is not a payment approval." : "The coordinator address is read-only.",
-                actions: [pairing ? "Pair" : "Unlock", "Cancel"], primary: 0), fields: fields,
+                ? [r.origin("Coordinator", coordinator, "Coordinator member #\(slot) · Testnet"),
+                   r.split(r.card("Services from your coordinator", endpointRows(config)), r.card("Local profile",
+                      [r.label("Protect Loki on this Mac", weight: .semibold)] + local + [r.label("Your passphrase stays on this Mac. These settings are saved only after you unlock, unless you changed them for this launch only.", tone: r.muted)]))]
+                : [touchIDOnlyKey
+                      ? r.split(passphrase, r.card("Touch ID", [r.label("Keep your recovery backup", weight: .semibold),
+                          r.label("Adding or removing a Touch ID fingerprint can make these keys stop working. Keep your recovery words and backup file so you can recover them.", tone: r.muted)]))
+                      : passphrase,
+                   r.label("Coordinator \(coordinator) · coordinator member #\(slot) · Testnet", size: 11, tone: r.muted, selectable: true),
+                   r.disclosure("Services from your coordinator", endpointRows(config))]
+            presentPrompt(SignerReview(section: pairing ? "Set up Loki · 04 / 04" : "This Mac",
+                title: pairing ? "Review the coordinator’s settings" : "Welcome back",
+                intro: pairing ? "Check the servers your coordinator chose before you connect this Mac."
+                    : "Your vaults open after you unlock. Unlocking never approves a payment.",
+                content: content + renewal + launchOverrideNotice(config),
+                hint: pairing ? "Connecting does not approve any payment." : "The coordinator address can’t be changed here.",
+                actions: [pairing ? "Connect" : "Unlock", "Cancel"], primary: 0), fields: fields,
                 escape: .alertSecondButtonReturn, completion: confirmed)
         } else {
             let alert = NSAlert()
             let endpoints = configurationText(config)
-            alert.messageText = link == nil ? "Unlock your paired signer" : "Pair this device with slot \(slot)?"
+            alert.messageText = link == nil ? "Unlock your paired signer" : "Pair this device with coordinator slot \(slot)?"
             alert.informativeText = link == nil
                 ? "\(endpoints)\nFor a new device, cancel and open a pairing link from the wallet. Your passphrase stays in this app."
                 : "\(endpoints)\nCreate or unlock your local profile below. These values are saved once it unlocks."
+            if renewable { alert.informativeText += "\n\n" + Self.renewalTouchID }
             if let nameField {
                 let group = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 60))
                 group.addSubview(nameField)
@@ -1446,6 +1642,8 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         var confirmed = launch
         confirmed["config"] = config
         if embedded { confirmed["embedded"] = true }
+        if link.map(addressLinks.contains) ?? resumeRenewal { confirmed["renew_pairing"] = true }
+        resumeRenewal = false
         guard let json = try? JSONSerialization.data(withJSONObject: confirmed), let request = String(data: json, encoding: .utf8) else {
             password.stringValue = ""
             retry(.unexpected, link: link)
@@ -1470,10 +1668,13 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
                 case 8: failure = .registrationRosterUnavailable
                 case 9: failure = .invalidProfileName
                 case 10: failure = .cancelled
+                case 11: failure = .witnessesNotSaved
+                case 13: failure = .witnessesSaveUncertain
+                case 14: failure = .registrationExpired
+                case 15...20: failure = .pairingRefused(SignerStartFailure.renewalRefusal(code))
                 default: failure = .unexpected
                 }
                 self.startupKeyFailure = nil
-                // A local failure before the claim was sent leaves the link usable.
                 self.stopped(failure, link: code == 0 ? nil : self.unusedPairingLink(link))
             }
         }
@@ -1482,18 +1683,18 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
     private func beginRecovery() {
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 26))
         field.placeholderString = "https://wallet.example"
-        field.setAccessibilityLabel("Original coordinator HTTPS address")
+        field.setAccessibilityLabel("Original coordinator address")
         let next: (NSApplication.ModalResponse) -> Void = { answer in
             guard answer == .alertFirstButtonReturn else { self.retry(.cancelled, link: self.retryLink); return }
             self.loadRecoveryConfiguration(origin: field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         if embedded {
             let r = SignerReview.self
-            presentPrompt(SignerReview(section: "Recovery · fresh profile", title: "Enter original coordinator",
-                intro: "Use the HTTPS origin this signer was paired with.", content: [
-                    r.card("Original coordinator HTTPS origin", [field]),
-                    r.info("Next: check the address", "Continue shows the canonical origin for you to confirm before contacting it."),
-                ], hint: "Use the origin without a page or path.", actions: ["Continue", "Cancel"], primary: 0), fields: [field], completion: next)
+            presentPrompt(SignerReview(section: "Recovery · new profile", title: "Enter your original coordinator",
+                intro: "Use the coordinator address your old Mac was connected to.", content: [
+                    r.card("Original coordinator address", [field]),
+                    r.info("Next: check the address", "Continue shows the full address so you can confirm it before Loki contacts it."),
+                ], hint: "Enter just the coordinator address, without a page or path.", actions: ["Continue", "Cancel"], primary: 0), fields: [field], completion: next)
             return
         }
         let alert = NSAlert()
@@ -1528,11 +1729,12 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
             return
         }
         if embedded, config["network"] as? String != "testnet" { retry(.testnetOnly, link: retryLink); return }
-        if config["confirm_witness_fingerprint"] as? Bool == true, launch["witness_confirmation"] == nil {
-            confirmWitnesses(config) { code in
-                guard let code else { self.retry(.cancelled, link: self.retryLink); return }
+        if let change = witnessChange(config), launch["witness_confirmation"] == nil {
+            confirmWitnessChange(saved: change.saved, offered: change.offered,
+                                 coordinator: config["coordinator"] as? String ?? "the coordinator") { trusted in
+                guard trusted else { self.retry(.cancelled, link: self.retryLink); return }
                 var verified = launch
-                verified["witness_confirmation"] = code
+                verified["witness_confirmation"] = change.offered
                 self.confirmRecovery(launch: verified, reply: reply)
             }
             return
@@ -1543,11 +1745,11 @@ final class NativeSigner: NSObject, NSApplicationDelegate, NSMenuItemValidation 
         }
         if embedded {
             let r = SignerReview.self
-            presentPrompt(SignerReview(section: "Recovery · fresh profile", title: "Review recovery configuration",
-                intro: "Confirm the network and endpoints before choosing the encrypted backup.", content: [
-                    r.origin("Original coordinator", config["coordinator"] as? String ?? "", "Testnet · Member slot is resolved from the backup and roster."),
-                    r.card("Signer endpoints", endpointRows(config)),
-                ] + launchOverrideNotice, hint: "Continue opens the macOS file picker.", actions: ["Continue", "Cancel"], primary: 0), completion: next)
+            presentPrompt(SignerReview(section: "Recovery · new profile", title: "Review the coordinator’s settings",
+                intro: "Check the network and servers before you choose your backup file.", content: [
+                    r.origin("Original coordinator", config["coordinator"] as? String ?? "", "Testnet · Your coordinator member number comes from your backup and the coordinator’s member list."),
+                    r.card("Services from your coordinator", endpointRows(config)),
+                ] + launchOverrideNotice(config), hint: "Continue opens the macOS file picker.", actions: ["Continue", "Cancel"], primary: 0), completion: next)
             return
         }
         let alert = NSAlert()
@@ -1701,13 +1903,37 @@ func nativeSignerArguments(_ arguments: [String]) -> [String] {
     return args
 }
 
+func lockSignerProfile(_ args: [String]) -> (args: [String], problem: String?) {
+    let reply = nativeQuery(loki_member_app_lock_profile, ["args": args])
+    if reply["locked"] as? Bool == true, let data = reply["data"] as? String,
+       let index = args.firstIndex(of: "--data"), index + 1 < args.count {
+        var locked = args
+        locked[index + 1] = data
+        return (locked, nil)
+    }
+    if reply["error"] as? String == "profile-in-use" {
+        return (args, "This profile is already open in another Loki window. Use that window, or quit it first.")
+    }
+    return (args, "Loki couldn’t lock its profile folder. Check that the folder is available, then open Loki again.")
+}
+
 func runNativeSigner(arguments: [String], link: String?) -> Never {
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
+    let locked = lockSignerProfile(nativeSignerArguments(arguments))
+    if let problem = locked.problem {
+        let alert = NSAlert()
+        alert.messageText = "LokiSigner can’t open this profile"
+        alert.informativeText = problem
+        alert.addButton(withTitle: "Quit")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+        exit(1)
+    }
     let menu = NSMenu()
     let item = NSMenuItem()
     let actions = NSMenu(title: "LokiSigner")
-    let delegate = NativeSigner(args: nativeSignerArguments(arguments), link: link)
+    let delegate = NativeSigner(args: locked.args, link: link)
     let status = actions.addItem(withTitle: "Status…", action: #selector(NativeSigner.showStatus(_:)), keyEquivalent: "")
     status.target = delegate
     let showAddresses = actions.addItem(withTitle: "Vault addresses…", action: #selector(VaultAddressesWindow.show(_:)), keyEquivalent: "")
@@ -1730,8 +1956,6 @@ func runNativeSigner(arguments: [String], link: String?) -> Never {
     exit(0)
 }
 
-/// `LokiSigner approve`: a real 2-of-3 DKG and payment whose quorum members each ask the
-/// payment dialog above before signing. Exit 0 = signed after approval, 3 = refused.
 final class ApprovalSelftest: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.activate(ignoringOtherApps: true)
@@ -1750,7 +1974,6 @@ final class ApprovalSelftest: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Exercise the same main-queue modal ownership as Connect and roster.
     private func checkQueuedApproval(expire: Bool) {
         let blocker = NSAlert()
         blocker.messageText = "Existing dialog (approval self-test)"

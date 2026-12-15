@@ -3,7 +3,7 @@ use crate::{
     Capability, Limits, RelayError, RelayResult, RelayStore, Role, StoredResult,
 };
 use loki_relay_protocol::{
-    nonce::ClaimProof,
+    nonce::{ClaimProof, Enrollment},
     types::{CreationResult, Id32, Object, Page},
 };
 use std::{
@@ -17,7 +17,10 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 pub const WRITER_QUEUE_CAPACITY: usize = 64;
-const FRESH_QUEUE_LIMIT: usize = 62;
+// Fresh puts must leave room for retries and control commands.
+const RESERVED_WRITER_SLOTS: usize = 2;
+const FRESH_QUEUE_LIMIT: usize = WRITER_QUEUE_CAPACITY - RESERVED_WRITER_SLOTS;
+const _: () = assert!(RESERVED_WRITER_SLOTS > 0 && FRESH_QUEUE_LIMIT > 0);
 const CLASSIFY_QUEUE_CAPACITY: usize = 32;
 const CLASSIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -27,6 +30,7 @@ pub struct DbHandle {
     stopping: Arc<AtomicBool>,
     root: Arc<PathBuf>,
     classify: std_mpsc::SyncSender<ClassifyJob>,
+    classify_hash: std_mpsc::SyncSender<ClassifyJob>,
     fresh: Arc<AtomicUsize>,
 }
 
@@ -37,7 +41,6 @@ impl<T> DbReply<T> {
     }
 }
 
-/// Keep this owner alive while serving; dropping it stops admission and drains accepted work.
 pub struct DbWriter {
     handle: DbHandle,
     done: Option<oneshot::Receiver<()>>,
@@ -45,12 +48,9 @@ pub struct DbWriter {
 impl DbWriter {
     fn stop(&self) {
         self.handle.stopping.store(true, Ordering::Release);
-        // Wake an idle receiver. A full queue already has work to wake it.
         let _ = self.handle.sender.try_send(Command::Stop);
     }
 
-    /// Stop admission and wait up to five seconds for the drain and root-lock release.
-    /// On timeout, accepted work continues on the thread while retaining the root lock.
     pub async fn shutdown(mut self) -> RelayResult<()> {
         self.stop();
         let done = self.done.take().ok_or(RelayError::StorageUnavailable)?;
@@ -152,7 +152,6 @@ fn complete<T>(reply: ReplySender<T>, result: RelayResult<T>) {
     if let Some(pause) = reply.pause {
         pause.wait();
     }
-    // Losing the HTTP receiver must never cancel an accepted transaction.
     let _ = reply.sender.send(result);
 }
 
@@ -171,6 +170,13 @@ enum Command {
         ClaimProof,
         ReplySender<(bool, Vec<u8>)>,
     ),
+    EnrollOpen(
+        Id32,
+        Id32,
+        Enrollment,
+        Option<Vec<u8>>,
+        ReplySender<(bool, Vec<u8>)>,
+    ),
     Get(Id32, Id32, Capability, ReplySender<Vec<u8>>),
     Page(Id32, u64, u16, Capability, ReplySender<Page>),
     Stop,
@@ -181,23 +187,28 @@ enum Command {
 }
 
 impl DbHandle {
-    /// Open the connection and acquire the root lock on the dedicated database thread.
-    /// Provisioning a fresh root remains the existing offline RelayStore::init operation.
     pub async fn open(root: PathBuf, limits: Limits) -> RelayResult<(Self, DbWriter)> {
         let root = Arc::new(root);
         let (classify_tx, classify_rx) = std_mpsc::sync_channel(CLASSIFY_QUEUE_CAPACITY);
+        let (hash_tx, hash_rx) = std_mpsc::sync_channel(CLASSIFY_QUEUE_CAPACITY);
         let (sender, mut receiver) = mpsc::channel(WRITER_QUEUE_CAPACITY);
         let handle = Self {
             sender,
             stopping: Arc::new(AtomicBool::new(false)),
             root: Arc::clone(&root),
             classify: classify_tx,
+            classify_hash: hash_tx,
             fresh: Arc::new(AtomicUsize::new(0)),
         };
         let classify_root = Arc::clone(&handle.root);
         std::thread::Builder::new()
             .name("relay-db-classify".into())
             .spawn(move || classify_loop(classify_root, classify_rx))
+            .map_err(|_| RelayError::StorageUnavailable)?;
+        let hash_root = Arc::clone(&root);
+        std::thread::Builder::new()
+            .name("relay-db-screen-hash".into())
+            .spawn(move || classify_loop(hash_root, hash_rx))
             .map_err(|_| RelayError::StorageUnavailable)?;
         let stopping = Arc::clone(&handle.stopping);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -252,6 +263,15 @@ impl DbHandle {
                         Command::ClaimNonce(mailbox, cid, challenge, wire, proof, reply) => {
                             let result =
                                 store.claim_nonce(mailbox, cid, challenge, &wire, &proof);
+                            complete(reply, result);
+                        }
+                        Command::EnrollOpen(mailbox, challenge, request, source, reply) => {
+                            let result = store.enroll_open(
+                                mailbox,
+                                challenge,
+                                &request,
+                                source.as_deref(),
+                            );
                             complete(reply, result);
                         }
                         Command::Get(mailbox, hash, capability, reply) => {
@@ -321,7 +341,6 @@ impl DbHandle {
         Ok(reply)
     }
 
-    /// Advisory snapshot on the classify thread. The caller still runs `put`.
     pub(crate) fn classify_put(
         &self,
         mailbox: Id32,
@@ -353,7 +372,6 @@ impl DbHandle {
         })
     }
 
-    /// Presence only. Callers still run `put` after the body is buffered.
     pub(crate) fn classify_hash(
         &self,
         mailbox: Id32,
@@ -364,7 +382,7 @@ impl DbHandle {
             return Err(RelayError::StorageUnavailable);
         }
         let (reply_tx, reply_rx) = std_mpsc::channel();
-        self.classify
+        self.classify_hash
             .try_send(ClassifyJob::Hash {
                 mailbox,
                 hash,
@@ -396,13 +414,25 @@ impl DbHandle {
         mailbox: Id32,
         cid: Id32,
         challenge: Id32,
-        wire: &[u8],
+        record_hash: Id32,
         proof: &ClaimProof,
     ) -> RelayResult<()> {
         if self.stopping.load(Ordering::Acquire) {
             return Err(RelayError::StorageUnavailable);
         }
-        RelayStore::authenticate_committed_nonce(&self.root, mailbox, cid, challenge, wire, proof)
+        RelayStore::authenticate_committed_nonce(&self.root, mailbox, cid, challenge, record_hash, proof)
+    }
+
+    pub(crate) fn authenticate_enrollment(
+        &self,
+        mailbox: Id32,
+        challenge: Id32,
+        request: &Enrollment,
+    ) -> RelayResult<bool> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(RelayError::StorageUnavailable);
+        }
+        RelayStore::authenticate_committed_enrollment(&self.root, mailbox, challenge, request)
     }
 
     pub fn create(
@@ -425,7 +455,6 @@ impl DbHandle {
         self.admit_fresh(|sender| Command::CleanupSetup(now, sender))
     }
     pub fn challenge(&self, nonce: Id32) -> RelayResult<DbReply<Vec<u8>>> {
-        // Public identity checks must not consume reserved writer progress.
         self.admit_fresh(|sender| Command::Challenge(nonce, sender))
     }
     pub fn rotate(
@@ -442,8 +471,18 @@ impl DbHandle {
         object: Object,
         append: Capability,
     ) -> RelayResult<DbReply<StoredResult>> {
+        self.put_as(mailbox, object, append, false)
+    }
+    pub(crate) fn put_as(
+        &self,
+        mailbox: Id32,
+        object: Object,
+        append: Capability,
+        reserved_only: bool,
+    ) -> RelayResult<DbReply<StoredResult>> {
         let admission = self.classify_put(mailbox, object, append)?;
         let reserved = match admission.class {
+            Ok(PutClass::Fresh) if reserved_only => return Err(RelayError::RateLimit),
             Ok(PutClass::Fresh) => false,
             Ok(PutClass::Duplicate(_))
             | Err(RelayError::Conflict)
@@ -473,6 +512,15 @@ impl DbHandle {
         self.admit_fresh(|reply| {
             Command::ClaimNonce(mailbox, cid, challenge, wire, proof, reply)
         })
+    }
+    pub fn enroll_open(
+        &self,
+        mailbox: Id32,
+        challenge: Id32,
+        request: Enrollment,
+        source: Option<Vec<u8>>,
+    ) -> RelayResult<DbReply<(bool, Vec<u8>)>> {
+        self.admit_fresh(|reply| Command::EnrollOpen(mailbox, challenge, request, source, reply))
     }
     pub fn page(
         &self,

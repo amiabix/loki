@@ -71,8 +71,8 @@ and keep the default `FROSTD_URL`:
 ssh -N -L 2744:localhost:2744 your-frostd-host   # then run selfcustody-testnet.sh
 ```
 
-One member app on its own (for first enrollment, set `LOKI_ONBOARDING_GRANT` to
-an [operator-issued grant](../../web/wallet/README.md#onboarding-grants) pinned to slot 1):
+One member app on its own. The coordinator admits new members without an operator step,
+within its [admission rate limits](../../web/wallet/README.md#admission-and-rate-limits):
 
 ```sh
 core/target/release/loki_member_app --data /absolute/member-1 --port 3601 \
@@ -94,34 +94,97 @@ provision the mailboxes with `core/examples/provision_nonce_witnesses.rs`. For a
 pair, **reuse both relay roots and their existing mailboxes**; do not run `init` again,
 replace the output configuration, or restore an older copy of `relay.sqlite3`.
 
-Stop both witnesses before upgrading. At each stopped relay, enroll each signer using the
-vault ID, FROST slot and Ed25519 signing key from the member-confirmed vault roster (not an
-unverified coordinator registry or a relay login key). Use that relay's existing mailbox ID
-from the witness configuration. Standalone payment signers use their own configured inboxes
-as witnesses, so enroll each signer on the two inboxes it uses.
+When moving from receipt format v1 to v2, pause signing for the entire upgrade. All clients
+and both witnesses must support the same receipt format before signing can resume.
+
+First, allow the signer origin, `PUT`, and the `Authorization`, `Content-Type`,
+`X-Loki-Challenge`, and `X-Loki-Record-SHA256` headers at each witness TLS proxy. Next,
+upgrade the native clients and both browser WASM packages. Only then upgrade the witness
+relays: the upgraded relays immediately require the digest header and `Content-Length`.
+The claim signature format is unchanged. Do not forward chunked nonce claims or log the
+claim authorization.
+
+Stop both witnesses to upgrade them, and restart them before resuming signing. The public
+configuration contains only endpoints and pins. A `read` field in an old witness file is
+ignored by signing clients; the provisioning tool can still use it to check the mailbox. Read
+capabilities no longer authorize claims. Do not downgrade or roll either witness back.
+
+### Automatic enrollment
+
+A witness that serves with `--open-enrollment` enrolls new vaults itself, with no operator step:
+
+```sh
+loki-relay-server serve --root /path/to/relay-root --listen 127.0.0.1:39301 \
+  --open-enrollment proxied
+```
+
+When a vault finishes setup, its members ask both witnesses to enroll it, and retry until both
+accept. The request carries the vault ID, the threshold and every slot's Ed25519 signing key from
+the roster that member confirmed, never from the coordinator's registry. One roster member signs
+it for one witness key, run and mailbox and a fresh challenge, so it cannot be replayed at another
+witness or mailbox. The witness inserts every slot or none. A repeat stores nothing.
+
+The witness files a vault under a hash of that whole roster, not under the vault ID, and claims
+name the same hash. A roster with any other key has another hash, so nobody can take a vault's
+place by enrolling its vault ID first. Enrolling someone else's public key gains nothing either: a
+claim still needs that key's signature, and a key can claim a nonce only once, whatever roster it
+claims under.
+
+Anyone can enroll a vault of keys they made up, so enrollment is bounded:
+
+- Each signer reserves 256 KiB of claim budget (about 450 hosted claims). The operator can raise it
+  with `enroll-nonce`. A vault's budget is reserved when it enrolls, so later enrollments cannot
+  take it away.
+- All automatic enrollments together reserve at most half of the mailbox ceiling and half of the
+  relay ceiling. The rest stays available to `enroll-nonce`.
+- With `proxied`, one caller address (an IPv4 address or an IPv6 /48) can hold one eighth of that
+  half, or a single vault if that is larger. The root stores a keyed hash of the address, not the
+  address.
+- A relay accepts 60 new vaults an hour, and with `proxied` six an hour from one address. The
+  hourly counters reset on restart; the storage limits do not.
+
+Use `proxied` behind a TLS proxy or tunnel on the same host that sets, or appends to, the client's
+address as the rightmost `X-Forwarded-For` entry and is the relay's only caller. A request without
+that header is refused. `direct` ignores the header, so **every caller shares one budget and one
+caller can use the whole automatic allowance**. Use it only for local testing. Many addresses
+together can still fill the allowance, after which new vaults need `enroll-nonce`; vaults already
+enrolled are unaffected. Without the flag a witness enrolls no new vaults over HTTP, but still
+confirms the ones its operator enrolled. Set it only on a relay whose mailboxes are dedicated to
+nonce claims, because it covers every mailbox on the relay.
+
+The proxy must forward `PUT /v1/mailboxes/<mailbox>/nonce-vaults/<id>` as well as the claim route.
+The browser request needs no CORS header beyond those listed above.
+
+LokiSigner checks enrollment before it drafts or publishes a payment, and says why if a vault is
+not enrolled. After both witnesses accept a vault, that device does not ask again: a witness that
+later reports the vault missing has lost its record, so payments stop until its operator looks.
+
+### Enrolling by hand
+
+`enroll-nonce` is the fallback. It needs the witness stopped, takes the whole member-confirmed
+roster (not an unverified coordinator registry or a relay login key) and enrolls every signer or
+none. `--vault` is the vault ID, and `--quota-bytes` is per signer. Use that relay's existing
+mailbox ID from the witness configuration. Standalone payment signers use their own configured
+inboxes as witnesses, so enroll their roster on each inbox used.
 
 ```sh
 loki-relay-server enroll-nonce --root /path/to/relay-root \
-  --mailbox "$MAILBOX_HEX" --vault "$VAULT_HEX" --slot "$FROST_SLOT" \
-  --signing-key "$ED25519_PUBLIC_KEY_HEX" --quota-bytes 1048576
+  --mailbox "$MAILBOX_HEX" --vault "$VAULT_HEX" --threshold 2 \
+  --member "1:$KEY_1_HEX" --member "2:$KEY_2_HEX" --member "3:$KEY_3_HEX" \
+  --quota-bytes 1048576
 ```
 
 Enrollment installs the new policy in place, without deleting or reassigning any legacy
 claim. Legacy CIDs still block fresh receipts for that mailbox, regardless of who presents
-them. The relay reserves claim capacity separately from ordinary objects, using the existing
-mailbox and relay byte limits as ceilings for the claim ledger. Size the budgets for both
-ledgers; each claim consumes its record bytes plus a 512-byte row allowance. Legacy records
-also count against the claim budget. An enrollment that would exceed either ceiling fails
-without changing the root. A repeat with the same key can leave or increase its quota,
-but cannot replace that key or reset its usage. If a legacy ledger is already over budget,
-keep it intact and keep signing paused rather than creating an empty replacement.
-
-Restart the upgraded witnesses and update the native clients and both browser WASM packages
-before resuming signing. The public configuration contains only endpoints and pins. A `read`
-field in an old witness file is ignored by signing clients; the provisioning tool can still
-use it to check the mailbox. Read capabilities no longer authorize claims. For browser use,
-the witness TLS proxy must allow the signer origin, `PUT`, and the `Authorization`,
-`Content-Type`, and `X-Loki-Challenge` headers. Do not downgrade or roll either witness back.
+them. Vaults enrolled under their bare vault ID by an older relay must enroll again; a CID a
+signing key claimed there stays claimed for that key. The relay reserves claim capacity
+separately from ordinary objects, using the existing mailbox and relay byte limits as ceilings
+for the claim ledger. Size the budgets for both ledgers; each claim consumes its record bytes
+plus a 512-byte row allowance. Legacy records also count against the claim budget. An enrollment
+that would exceed either ceiling fails without changing the root. A repeat with the same key can
+leave or increase its quota, but cannot replace that key or reset its usage. If a legacy ledger
+is already over budget, keep it intact and keep signing paused rather than creating an empty
+replacement.
 
 ## frostd behind TLS + CORS for the in-browser signer (`frostd-tls.sh`)
 
@@ -169,10 +232,11 @@ Node.js 22+ to translate binary gRPC-web to native gRPC over verified TLS. It en
 for the exact signer origin, not the wallet origin, and forwards only `GetLatestBlock` and
 height-only `GetBlockRange` (up to 500 blocks inclusive).
 
-The proxy allows four simultaneous RPCs per peer IP and 32 overall, with a 25-second
-deadline through the end of the response. A TLS terminator or tunnel shares the peer budget
-and should enforce its own per-client limits for fairness. Untrusted forwarding headers do
-not change the proxy's budget.
+The proxy allows four simultaneous RPCs per peer IP and 32 overall, after validating each
+request, with a 25-second deadline through the end of the response. A TLS terminator or tunnel
+shares the peer budget by default. Set `TRUST_FORWARDED=1` only when a trusted loopback proxy
+is the only caller and sets or appends the actual downstream client's IP as the rightmost
+`X-Forwarded-For` entry. Requests from non-loopback socket addresses never use that header.
 
 ```sh
 ORIGIN=http://localhost:3002 communication/deploy/lightwalletd-grpcweb.sh
@@ -197,10 +261,11 @@ keep it on loopback and put it behind a TLS terminator.
 
 Hosts ONLY the shared coordinator over a free cloudflared quick tunnel, so testers on
 other machines/networks join without hosting anything. It ensures frostd is reachable
-(ssh tunnel to `FROSTD_HOST`, default `omarchy`), opens
+(ssh tunnel to `FROSTD_HOST`, default `omarchy`, starting `FROSTD_BIN` there if needed), opens
 `cloudflared tunnel --url http://127.0.0.1:$WEB_PORT`, captures the printed
 `https://*.trycloudflare.com` URL, and starts the loopback-only coordinator with
-`PUBLIC_ORIGIN` set to that URL. Requires `/opt/homebrew/bin/cloudflared`.
+`PUBLIC_ORIGIN` set to that URL and `LOKI_CLIENT_IP_HEADER=cf-connecting-ip`, so rate limits
+count each client address. Requires `/opt/homebrew/bin/cloudflared`.
 
 ```sh
 communication/deploy/public-testnet.sh /absolute/new/pub-stack
@@ -243,11 +308,13 @@ or share the link; the fragment authorizes the local API for the member process'
 If recovery is not set up, use the wallet to set it up and save the words privately.
 
 It self-registers to the coordinator URL (slot = 2nd arg), using `software` device storage.
-For first enrollment, set `LOKI_ONBOARDING_GRANT` to a grant pinned to that slot, or
-use `join-loki.sh <https-coordinator-url> [slot]` with the grant to reserve an eligible slot
-before launch. Existing members can restart with `run-member.sh` without a grant.
+For first enrollment, use `join-loki.sh <https-coordinator-url> [slot]` to reserve a free
+slot before launch (no operator grant is needed), or let `run-member.sh` ask for that slot
+directly. Existing members restart with `run-member.sh`.
 The wrapper advertises an HTTPS tunnel to the ceremony-only listener on
-`127.0.0.1:$PEER_PORT` (default `4610 + slot`). Only enrollment, roster, agreement
+`127.0.0.1:$PEER_PORT` (default `4610 + slot`; the private `PORT` defaults to `3610 + slot`).
+Coordinator slots have no upper bound, so for a slot above 1000 set both `PORT` and
+`PEER_PORT` to free, distinct ports yourself. Only enrollment, roster, agreement
 and session peer requests reach that listener; the full member API on `PORT` stays private.
 To use your own local TLS proxy instead, set `ADVERTISE_URL` to its public HTTPS origin and
 forward it only to `127.0.0.1:$PEER_PORT`. Choose an unused port distinct from `PORT`.
@@ -317,10 +384,13 @@ Each of the three relay stores has its own persistent root, signing key, run ide
 The owned relay and admission listeners cap open HTTP/1 connections at 128 each,
 request headers at 16 KiB, and header reads at five seconds. Admission gives
 unverified body reads up to three seconds in a separate pool (four per TCP peer).
+The relay authenticates nonce claim headers before reserving witness body capacity.
 `/health` does not use the request or body pools, but shares the connection cap.
 The backend counts the socket peer, not `Forwarded` or `X-Forwarded-For`, so
-clients behind a proxy share its backend allowance. Enforce per-client connection
-and body limits at the TLS proxy using client identity established at that boundary.
+clients behind a proxy share its backend allowance. The one exception is a witness's
+[`--open-enrollment proxied`](#automatic-enrollment) budget. Enforce per-client connection
+and body limits at the TLS proxy using a trusted client-address source established
+at that boundary, not forwarding headers supplied by clients.
 
 The admission service requires a signed operator bundle, its trusted configuration key, its own signing key and the three provisioning files. Keep operator capabilities exclusively on the service hosts, outside any member data root. Give them mode 0600 and their parent directories mode 0700. Admission provisioning records contain owner-generated verifiers; the service never creates member read/admin secrets. Store the admission SQLite database and its tombstones on durable encrypted storage. Back up the database coherently, including its WAL or a SQLite backup, and test recovery before operating it. Reusing an operation ID with changed bytes is refused.
 

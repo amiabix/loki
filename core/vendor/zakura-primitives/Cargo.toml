@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.97"
 name = "zakura-primitives"
-version = "2.2.0"
+version = "7.0.0-rc.1"
 authors = [
     "Dev Ojha <ValarDragon@users.noreply.github.com>",
     "Sean Bowe <ewillbefull@gmail.com>",
@@ -37,22 +37,36 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/zakura-core/common"
 
 [package.metadata.docs.rs]
-all-features = true
+features = [
+    "backend-halo2",
+    "non-standard-fees",
+    "temporary-zcashd",
+    "test-dependencies",
+    "transparent-inputs",
+]
 rustdoc-args = [
     "--cfg",
     "docsrs",
 ]
 
 [features]
+backend-halo2 = ["orchard/backend-halo2"]
+backend-sensei = ["orchard/backend-sensei"]
 circuits = [
     "orchard/circuit",
     "sapling/circuit",
 ]
 default = [
+    "backend-halo2",
+    "wallet",
     "multicore",
     "std",
     "circuits",
+    "pczt",
+    "equihash",
 ]
+document-features = []
+equihash = ["dep:equihash"]
 expensive-tests = []
 multicore = [
     "orchard/multicore",
@@ -60,9 +74,13 @@ multicore = [
 ]
 no-expensive-tests = []
 non-standard-fees = []
+pczt = [
+    "wallet",
+    "transparent/pczt",
+]
 std = [
     "document-features",
-    "equihash/std",
+    "equihash?/std",
     "redjubjub/std",
     "sapling/std",
     "orchard/std",
@@ -70,6 +88,7 @@ std = [
 ]
 temporary-zcashd = []
 test-dependencies = [
+    "wallet",
     "dep:proptest",
     "incrementalmerkletree/test-dependencies",
     "orchard/test-dependencies",
@@ -78,8 +97,14 @@ test-dependencies = [
     "zcash_protocol/test-dependencies",
 ]
 transparent-inputs = [
+    "pczt",
     "transparent/transparent-inputs",
     "dep:secp256k1",
+]
+wallet = [
+    "sapling/wallet",
+    "orchard/wallet",
+    "transparent/wallet",
 ]
 
 [lib]
@@ -91,29 +116,23 @@ bench = false
 name = "note_decryption"
 path = "benches/note_decryption.rs"
 harness = false
+required-features = [
+    "circuits",
+    "wallet",
+]
 
 [dependencies.blake2b_simd]
 version = "1"
 default-features = false
-
-[dependencies.block-buffer]
-version = "=0.11.0-rc.3"
 
 [dependencies.corez]
 version = "0.1.1"
 features = ["alloc"]
 default-features = false
 
-[dependencies.crypto-common]
-path = "../crypto-common-0.2.0-rc.1"
-version = "=0.2.0-rc.1"
-
-[dependencies.document-features]
-version = "0.2"
-optional = true
-
 [dependencies.equihash]
-version = "2.2.0"
+version = "7.0.0-rc.1"
+optional = true
 default-features = false
 package = "zakura-equihash"
 
@@ -132,21 +151,17 @@ features = ["legacy-api"]
 default-features = false
 
 [dependencies.jubjub]
-version = "2.2.0"
+version = "7.0.0-rc.1"
 features = ["default"]
 default-features = false
 package = "zakura-jubjub"
-
-[dependencies.memuse]
-version = "0.2.2"
-default-features = false
 
 [dependencies.nonempty]
 version = "0.11"
 default-features = false
 
 [dependencies.orchard]
-version = "2.2.0"
+version = "7.0.0-rc.1"
 default-features = false
 package = "zakura-orchard"
 
@@ -155,7 +170,7 @@ version = ">=1,<1.7"
 optional = true
 
 [dependencies.pasta_curves]
-version = "2.2.0"
+version = "7.0.0-rc.1"
 package = "zakura-pasta-curves"
 
 [dependencies.rand_core]
@@ -163,17 +178,17 @@ version = "0.10"
 default-features = false
 
 [dependencies.redjubjub]
-version = "2.2.0"
+version = "7.0.0-rc.1"
 default-features = false
 package = "zakura-redjubjub"
 
 [dependencies.sapling]
-version = "2.2.0"
+version = "7.0.0-rc.1"
 default-features = false
 package = "zakura-sapling-crypto"
 
 [dependencies.secp256k1]
-version = "0.29"
+version = "0.33"
 features = ["alloc"]
 optional = true
 default-features = false
@@ -183,38 +198,43 @@ version = "0.10"
 default-features = false
 
 [dependencies.transparent]
-version = "2.2.0"
+version = "7.0.0-rc.1"
 default-features = false
 package = "zakura-transparent"
 
-[dependencies.zcash_encoding]
-version = "0.4"
-default-features = false
-
 [dependencies.zcash_note_encryption]
-version = "0.4.1"
-features = ["pre-zip-212"]
+version = "7.0.0-rc.1"
+features = [
+    "alloc",
+    "pre-zip-212",
+]
+default-features = false
+package = "zakura-note-encryption"
 
 [dependencies.zcash_protocol]
-version = "2.2.0"
+version = "7.0.0-rc.1"
 default-features = false
 package = "zakura-protocol"
 
 [dependencies.zcash_script]
-version = "0.4.3"
+version = "0.0.4-rc.1"
 default-features = false
+package = "zakura-zcash-script"
 
 [dev-dependencies.assert_matches]
 version = "1.5"
 
+[dev-dependencies.bellman]
+version = "7.0.0-rc.1"
+features = ["groth16"]
+default-features = false
+package = "zakura-bellman"
+
 [dev-dependencies.bls12_381]
-version = "2.2.0"
+version = "7.0.0-rc.1"
 features = ["default"]
 default-features = false
 package = "zakura-bls12-381"
-
-[dev-dependencies.chacha20poly1305]
-version = "0.10"
 
 [dev-dependencies.criterion]
 version = "0.5"
@@ -228,8 +248,11 @@ features = [
 default-features = false
 
 [dev-dependencies.orchard]
-version = "2.2.0"
-features = ["test-dependencies"]
+version = "7.0.0-rc.1"
+features = [
+    "test-dependencies",
+    "zip32-addresses",
+]
 default-features = false
 package = "zakura-orchard"
 
@@ -239,29 +262,36 @@ version = ">=1,<1.7"
 [dev-dependencies.rand]
 version = "0.10"
 
-[dev-dependencies.rand_xorshift]
-version = "0.5"
-
 [dev-dependencies.sapling]
-version = "2.2.0"
-features = ["test-dependencies"]
+version = "7.0.0-rc.1"
+features = [
+    "pinned-vk-only",
+    "test-dependencies",
+    "zip32-addresses",
+]
 default-features = false
 package = "zakura-sapling-crypto"
 
 [dev-dependencies.transparent]
-version = "2.2.0"
+version = "7.0.0-rc.1"
 features = ["test-dependencies"]
 default-features = false
 package = "zakura-transparent"
 
 [dev-dependencies.zcash_protocol]
-version = "2.2.0"
+version = "7.0.0-rc.1"
 features = [
     "local-consensus",
     "test-dependencies",
 ]
 default-features = false
 package = "zakura-protocol"
+
+[dev-dependencies.zcash_script]
+version = "0.0.4-rc.1"
+features = ["signature-validation"]
+default-features = false
+package = "zakura-zcash-script"
 
 [dev-dependencies.zip32]
 version = "0.2"

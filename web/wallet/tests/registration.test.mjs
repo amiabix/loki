@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, sign } from 'node:crypto';
+import { createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, sign } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,16 +7,9 @@ import { test } from 'node:test';
 import * as members from '../src/lib/members.ts';
 
 const origin = 'http://localhost:3001';
-function grant(slot = null) {
-  const onboarding_grant = randomBytes(32).toString('hex');
-  const digest = createHash('sha256').update(onboarding_grant).digest('hex');
-  process.env.LOKI_ONBOARDING_GRANTS = JSON.stringify({ ...JSON.parse(process.env.LOKI_ONBOARDING_GRANTS ?? '{}'), [digest]: slot });
-  return { onboarding_grant };
-}
 function cleanup(dir) {
   rmSync(dir, { recursive: true, force: true });
   delete process.env.LOKI_REGISTRY;
-  delete process.env.LOKI_ONBOARDING_GRANTS;
 }
 function relayProof(d, { challenge, relay_challenge_pubkey }) {
   const publicKey = createPublicKey({ key: { kty: 'OKP', crv: 'X25519', x: Buffer.from(relay_challenge_pubkey, 'hex').toString('base64url') }, format: 'jwk' });
@@ -34,7 +27,6 @@ function device(slot, { advertise_url = 'http://127.0.0.1:3601' } = {}) {
     authorization: sign(null, Buffer.from(device_pubkey, 'hex'), identity.privateKey).toString('hex') };
   return { input, key, identity, relay };
 }
-// The same identity on a new device: a fresh device key, authorized by the identity's key.
 function newDevice(d) {
   const key = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   const jwk = key.publicKey.export({ format: 'jwk' });
@@ -52,7 +44,6 @@ function expirePending() {
   const file = process.env.LOKI_REGISTRY;
   const snapshot = JSON.parse(readFileSync(file));
   snapshot.challenges = snapshot.challenges.map((c) => ({ ...c, expires: 0 }));
-  for (const use of Object.values(snapshot.grants)) use.retry_after = 0;
   writeFileSync(file, JSON.stringify(snapshot));
 }
 
@@ -62,7 +53,7 @@ test('device self-registration binds identity, endpoint and slot; consumes chall
   try {
     assert.equal(typeof members.issueRegistrationChallenge, 'function', 'device challenge endpoint is required');
     const d = device();
-    const challenge = await members.issueRegistrationChallenge({ ...d.input, ...grant() }, origin);
+    const challenge = await members.issueRegistrationChallenge(d.input, origin);
     const member = await members.registerMember(response(d, challenge), origin);
     assert.deepEqual(Object.keys(member).sort(), ['advertise_url', 'relay_pubkey', 'signing_pubkey', 'slot']);
     assert.equal(member.slot, 1);
@@ -75,7 +66,7 @@ test('device self-registration binds identity, endpoint and slot; consumes chall
     const tampered = await members.issueRegistrationChallenge(d.input, origin);
     await assert.rejects(members.registerMember(response(d, tampered, { advertise_url: 'http://127.0.0.1:3602' }), origin), /registration|challenge/);
     const foreign = device(1);
-    await assert.rejects(members.issueRegistrationChallenge({ ...foreign.input, ...grant(1) }, origin), /slot/);
+    await assert.rejects(members.issueRegistrationChallenge(foreign.input, origin), /slot/);
     await assert.rejects(members.issueRegistrationChallenge({ ...d.input, authorization: '00'.repeat(64) }, origin), /authorization/);
     await assert.rejects(members.issueRegistrationChallenge({ ...d.input, passphrase: 'never accept' }, origin), /field/);
   } finally { cleanup(dir); }
@@ -85,24 +76,20 @@ test('a frostd-only in-browser signer enrolls without an advertise_url, beside n
   const dir = mkdtempSync(join(tmpdir(), 'loki-roster-frostd-'));
   process.env.LOKI_REGISTRY = join(dir, '.access.json');
   try {
-    // No advertise_url: the browser signer has no inbound peer HTTP (peer-over-frostd).
     const browser = device(undefined, { advertise_url: null });
-    const challenge = await members.issueRegistrationChallenge({ ...browser.input, ...grant() }, origin);
+    const challenge = await members.issueRegistrationChallenge(browser.input, origin);
     const member = await members.registerMember(response(browser, challenge), origin);
     assert.equal(member.slot, 1);
     assert.equal(member.advertise_url, '', 'frostd-only member stores an empty advertise_url');
     assert.deepEqual(members.memberById(1), member);
-    // A native member that still advertises a loopback origin registers alongside it.
     const native = device();
-    const nativeChallenge = await members.issueRegistrationChallenge({ ...native.input, ...grant() }, origin);
+    const nativeChallenge = await members.issueRegistrationChallenge(native.input, origin);
     const nativeMember = await members.registerMember(response(native, nativeChallenge), origin);
     assert.equal(nativeMember.slot, 2);
     assert.equal(nativeMember.advertise_url, 'http://127.0.0.1:3601');
-    // response() signs the original v1 transcript for both the browser and the headless member.
     assert.equal(Object.hasOwn(member, 'lokisigner_url'), false);
     assert.equal(Object.hasOwn(nativeMember, 'lokisigner_url'), false);
     assert.equal(members.slots().length, 2);
-    // A non-empty advertise_url that is not a valid origin is still rejected.
     await assert.rejects(members.issueRegistrationChallenge(device(undefined, { advertise_url: 'not-an-origin' }).input, origin));
   } finally { cleanup(dir); }
 });
@@ -125,8 +112,7 @@ test('registration signs the separate LokiSigner loopback port and refuses unsig
     const transcript = `loki-member-registration-v2\n${origin}\n${slot}\n${signing_pubkey}\n${relay_pubkey}\n${advertise_url}\n${signed}\n${device_pubkey}\n${challenge}`;
     return { ...d.input, lokisigner_url: value, challenge, relay_proof: relayProof(d, issued), signature: sign('sha256', Buffer.from(transcript), d.key.privateKey).toString('hex') };
   };
-  const onboarding = grant(7);
-  const issue = (value) => members.issueRegistrationChallenge({ ...d.input, ...onboarding, lokisigner_url: value }, origin);
+  const issue = (value) => members.issueRegistrationChallenge({ ...d.input, lokisigner_url: value }, origin);
   try {
     for (const invalid of [null, '', 'http://127.0.0.2:43812', 'http://localhost:43812', 'https://127.0.0.1:43812',
       'http://127.0.0.1', 'http://127.0.0.1:0', 'http://127.0.0.1:65536', ` ${endpoint}`, `${endpoint}\n`,
@@ -165,16 +151,16 @@ test('failed, expired and wrong-origin proofs cannot be replayed; allocations ar
   process.env.LOKI_REGISTRY = join(dir, '.access.json');
   try {
     const d = device();
-    let challenge = await members.issueRegistrationChallenge({ ...d.input, ...grant() }, origin);
+    let challenge = await members.issueRegistrationChallenge(d.input, origin);
     await assert.rejects(members.registerMember({ ...response(d, challenge), signature: '00'.repeat(64) }, origin));
     await assert.rejects(members.registerMember(response(d, challenge), origin), /challenge/);
-    challenge = await members.issueRegistrationChallenge({ ...d.input, ...grant() }, origin);
+    challenge = await members.issueRegistrationChallenge(d.input, origin);
     await assert.rejects(members.registerMember(response(d, challenge), 'https://other.example'), /challenge/);
-    challenge = await members.issueRegistrationChallenge({ ...d.input, ...grant() }, origin);
+    challenge = await members.issueRegistrationChallenge(d.input, origin);
     expirePending();
     await assert.rejects(members.registerMember(response(d, challenge), origin), /challenge/);
     const devices = Array.from({ length: 6 }, () => device());
-    const pending = await Promise.all(devices.map((d) => members.issueRegistrationChallenge({ ...d.input, ...grant() }, origin)));
+    const pending = await Promise.all(devices.map((d) => members.issueRegistrationChallenge(d.input, origin)));
     const registered = await Promise.all(devices.map((d, i) => members.registerMember(response(d, pending[i]), origin)));
     assert.equal(new Set(registered.map((m) => m.slot)).size, 6);
     assert.equal(members.slots().length, 6);
@@ -190,7 +176,7 @@ test('pairing reserves one slot, claims once, and pins one device to one identit
   const dir = mkdtempSync(join(tmpdir(), 'loki-pairing-'));
   process.env.LOKI_REGISTRY = join(dir, 'roster.json');
   try {
-    const pair = await members.issuePairingChallenge(grant(), origin);
+    const pair = await members.issuePairingChallenge({}, origin);
     assert.equal(pair.slot, 1);
     assert(pair.expires > Date.now() && pair.expires <= Date.now() + 120_000);
     const link = new URL(pair.url);
@@ -200,21 +186,19 @@ test('pairing reserves one slot, claims once, and pins one device to one identit
     assert.equal(link.searchParams.get('challenge'), pair.challenge);
     assert.equal(link.searchParams.get('slot'), '1');
     assert.deepEqual(members.slots(), []);
-    const competing = grant(1);
-    await assert.rejects(members.issuePairingChallenge({ slot: 1, ...competing }, origin), /slot/);
+    await assert.rejects(members.issuePairingChallenge({ slot: 1 }, origin), /slot/);
     const d = device(1);
-    await assert.rejects(members.issueRegistrationChallenge({ ...d.input, ...competing }, origin), /reserved/);
+    await assert.rejects(members.issueRegistrationChallenge(d.input, origin), /reserved/);
     const claims = await Promise.allSettled([1, 2].map(() => members.issueRegistrationChallenge({ ...d.input, pairing_challenge: pair.challenge }, origin)));
     assert.equal(claims.filter((r) => r.status === 'fulfilled').length, 1);
     const claim = claims.find((r) => r.status === 'fulfilled').value;
-    await assert.rejects(members.issueRegistrationChallenge({ ...device(1).input, ...competing }, origin), /reserved/);
+    await assert.rejects(members.issueRegistrationChallenge(device(1).input, origin), /reserved/);
     const member = await members.registerMember(response(d, claim), origin);
     assert.equal(member.slot, 1);
     await assert.rejects(members.registerMember(response(d, claim), origin), /challenge/);
-    await assert.rejects(members.issuePairingChallenge({ slot: 1, ...competing }, origin), /slot/);
-    const next = await members.issuePairingChallenge(grant(), origin);
+    await assert.rejects(members.issuePairingChallenge({ slot: 1 }, origin), /slot/);
+    const next = await members.issuePairingChallenge({}, origin);
     assert.equal(next.slot, 2);
-    // A different identity cannot reuse the same device, even with valid authorization.
     const other = generateKeyPairSync('ed25519');
     const moved = { ...d.input, slot: 2, signing_pubkey: other.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex'),
       authorization: sign(null, Buffer.from(d.input.device_pubkey, 'hex'), other.privateKey).toString('hex') };
@@ -224,7 +208,6 @@ test('pairing reserves one slot, claims once, and pins one device to one identit
     assert.deepEqual(await reloaded.registerMember(response(d, renewed), origin), member);
     const rotated = device(1);
     await assert.rejects(members.issueRegistrationChallenge({ ...rotated.input, signing_pubkey: d.input.signing_pubkey }, origin));
-    // The same identity may move to a new device; its slot and relay key stay pinned.
     const moved2 = newDevice(d);
     await assert.rejects(members.issueRegistrationChallenge({ ...moved2.input, slot: 2 }, origin), /slot/);
     await assert.rejects(members.issueRegistrationChallenge({ ...moved2.input, relay_pubkey: randomBytes(32).toString('hex') }, origin), /relay key/);
@@ -237,7 +220,14 @@ test('pairing reserves one slot, claims once, and pins one device to one identit
     const { devices } = JSON.parse(readFileSync(process.env.LOKI_REGISTRY));
     assert.deepEqual(devices, [{ slot: 1, signing_pubkey: d.input.signing_pubkey, device_pubkey: moved2.input.device_pubkey,
       generation: 2, retired: [d.input.device_pubkey] }]);
-    // The new device key is now bound to this identity; another identity still cannot take it.
+    const moved3 = newDevice(d);
+    const again = await members.issueRegistrationChallenge(moved3.input, origin);
+    assert.equal(again.replacement_generation, 3);
+    const authorization3 = sign(null, Buffer.from(['loki-member-device-replacement-v1', origin, moved3.input.signing_pubkey,
+      moved3.input.device_pubkey, 3, again.challenge].join('\n')), moved3.identity.privateKey).toString('hex');
+    assert.deepEqual(await members.registerMember(response(moved3, again, { replacement_authorization: authorization3 }), origin), member);
+    await assert.rejects(members.registerMember(response(moved2, replaced, { replacement_authorization }), origin), /challenge/);
+    assert.equal(JSON.parse(readFileSync(process.env.LOKI_REGISTRY)).devices[0].device_pubkey, moved3.input.device_pubkey);
     const thief = generateKeyPairSync('ed25519');
     await assert.rejects(members.issueRegistrationChallenge({ ...moved2.input, slot: undefined, signing_pubkey: thief.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex'),
       authorization: sign(null, Buffer.from(moved2.input.device_pubkey, 'hex'), thief.privateKey).toString('hex') }, origin), /device/);
@@ -250,7 +240,7 @@ test('pairing rejects expired, wrong-origin and changed-slot claims without revi
   try {
     const d = device(1);
     for (const failure of ['origin', 'slot', 'expiry']) {
-      const pair = await members.issuePairingChallenge({ slot: 1, ...grant(1) }, origin);
+      const pair = await members.issuePairingChallenge({ slot: 1 }, origin);
       if (failure === 'expiry') {
         expirePending();
       }
@@ -271,12 +261,12 @@ test('native pairing retries a cancelled proof on the same reservation without e
     const d = device(7);
     const first = { ...d.input, lokisigner_url: 'http://127.0.0.1:3601' };
     const retry = { ...first, advertise_url: 'http://127.0.0.1:3687', lokisigner_url: 'http://127.0.0.1:3687' };
-    const pair = await members.issuePairingChallenge({ slot: 7, ...grant(7) }, origin);
+    const pair = await members.issuePairingChallenge({ slot: 7 }, origin);
     const issue = (input, from = origin) => members.issueRegistrationChallenge(input, from);
     const issued = await issue({ ...first, pairing_challenge: pair.challenge });
     const { challenge } = issued;
     await assert.rejects(issue({ ...first, pairing_challenge: pair.challenge }), /pairing challenge/);
-    await assert.rejects(issue({ ...device(7).input, ...grant(7), lokisigner_url: retry.lokisigner_url }), /reserved/);
+    await assert.rejects(issue({ ...device(7).input, lokisigner_url: retry.lokisigner_url }), /reserved/);
     await assert.rejects(issue({ ...newDevice(d).input, lokisigner_url: retry.lokisigner_url }), /pending registration/);
     await assert.rejects(issue(retry, 'https://other.example'), /pending registration/);
     assert.deepEqual(await issue(retry), issued);
@@ -289,12 +279,11 @@ test('native pairing retries a cancelled proof on the same reservation without e
     });
     await assert.rejects(members.registerMember(proof, origin), /challenge/);
 
-    const nextGrant = grant(8);
-    const next = await members.issuePairingChallenge({ slot: 8, ...nextGrant }, origin);
+    const next = await members.issuePairingChallenge({ slot: 8 }, origin);
     const fresh = { ...device(8).input, lokisigner_url: first.lokisigner_url };
     const pending = await issue({ ...fresh, pairing_challenge: next.challenge });
     expirePending();
-    assert.notEqual((await issue({ ...fresh, ...nextGrant })).challenge, pending.challenge);
+    assert.notEqual((await issue(fresh)).challenge, pending.challenge);
   } finally { cleanup(dir); }
 });
 
@@ -304,13 +293,36 @@ test('a binding saved before a crashed roster write still reserves and recovers 
   try {
     const d = device();
     const { signing_pubkey, device_pubkey, relay_pubkey, advertise_url } = d.input;
-    // Legacy crash after the binding write but before the roster write.
     writeFileSync(process.env.LOKI_REGISTRY + '.devices', JSON.stringify([{ slot: 1, signing_pubkey, device_pubkey }]));
     const first = { slot: 1, signing_pubkey, relay_pubkey, advertise_url };
-    const pair = await members.issuePairingChallenge(grant(), origin);
+    const pair = await members.issuePairingChallenge({}, origin);
     assert.equal(pair.slot, 2);
-    await assert.rejects(members.issueRegistrationChallenge({ ...device(1).input, ...grant(1) }, origin), /slot/);
+    await assert.rejects(members.issueRegistrationChallenge({ ...device(1).input }, origin), /slot/);
     const retry = await members.issueRegistrationChallenge(d.input, origin);
     assert.deepEqual(await members.registerMember(response(d, retry), origin), first);
   } finally { cleanup(dir); }
+});
+
+test('GET /api/members shows the full roster only to the operator token; others get their own row or a slot check', () => {
+  const rows = [
+    { slot: 2, signing_pubkey: '11'.repeat(32), relay_pubkey: '22'.repeat(32), advertise_url: '', lokisigner_url: 'http://127.0.0.1:41227' },
+    { slot: 5, signing_pubkey: '33'.repeat(32), relay_pubkey: '44'.repeat(32), advertise_url: 'https://peer.example' },
+  ];
+  const query = (search, authorization = null, token = 'operator-secret') =>
+    members.rosterQuery(new URLSearchParams(search), authorization, () => rows, token);
+  const empty = { status: 200, body: { slots: [] } };
+  assert.deepEqual(query(''), empty, 'no parameter and no token');
+  assert.deepEqual(query('', 'Bearer operator-secret'), { status: 200, body: { slots: rows } });
+  for (const wrong of ['Bearer operator-secre', 'Bearer operator-secret ', 'bearer operator-secret', 'operator-secret', '']) {
+    assert.deepEqual(query('', wrong), empty, wrong);
+  }
+  assert.deepEqual(query('', 'Bearer ', ''), empty, 'an unset token never matches');
+  assert.deepEqual(query('', 'Bearer undefined', undefined), empty);
+  assert.deepEqual(query(`signing_pubkey=${'33'.repeat(32)}`), { status: 200, body: { slots: [rows[1]] } });
+  assert.deepEqual(query(`signing_pubkey=${'55'.repeat(32)}`), empty);
+  assert.equal(query('signing_pubkey=AB').status, 400);
+  assert.deepEqual(query('slot=2'), { status: 200, body: { slots: [{ slot: 2 }] } });
+  assert.deepEqual(query('slot=3'), empty);
+  for (const bad of ['0', '4294967296', '-1', '2.0', '02x', '', '1e1']) assert.equal(query(`slot=${bad}`).status, 400, bad);
+  assert.equal(query(`slot=2&signing_pubkey=${'11'.repeat(32)}`, 'Bearer operator-secret').status, 400);
 });

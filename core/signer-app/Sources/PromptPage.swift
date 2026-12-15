@@ -1,6 +1,6 @@
 import AppKit
+import CoreText
 
-// These are native document components; their contents and actions never cross the wallet bridge.
 struct SignerReview {
     let section: String
     let title: String
@@ -28,11 +28,32 @@ struct SignerReview {
         }
     }
 
+    // Body text is IBM Plex Sans; labels, buttons and codes are IBM Plex Mono. Loki.app ships
+    // the .ttf files as Flutter assets, LokiSigner.app in its Resources; register whichever
+    // this bundle has. A missing face falls back to the system font.
+    private static let fontsRegistered: Void = {
+        let dirs = [Bundle.main.resourceURL,
+                    Bundle.main.privateFrameworksURL?.appendingPathComponent("App.framework/Resources/flutter_assets/fonts")]
+        for dir in dirs.compactMap({ $0 }) {
+            for url in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            where url.lastPathComponent.hasPrefix("IBMPlex") && url.pathExtension == "ttf" {
+                CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+            }
+        }
+    }()
+
+    static func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular, mono: Bool = false) -> NSFont {
+        _ = fontsRegistered
+        let face = [NSFont.Weight.medium: "-Medm", .semibold: "-SmBld", .bold: "-Bold"][weight] ?? ""
+        return NSFont(name: (mono ? "IBMPlexMono" : "IBMPlexSans") + face, size: size)
+            ?? (mono ? .monospacedSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight))
+    }
+
     static func label(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regular,
                       tone: NSColor = ink, mono: Bool = false, wrap: Bool = true,
                       selectable: Bool = false) -> NSTextField {
         let label = wrap ? NSTextField(wrappingLabelWithString: text) : NSTextField(labelWithString: text)
-        label.font = mono ? .monospacedSystemFont(ofSize: size, weight: weight) : .systemFont(ofSize: size, weight: weight)
+        label.font = font(size, weight, mono: mono)
         label.textColor = tone
         label.isSelectable = selectable
         if wrap { label.lineBreakMode = mono ? .byCharWrapping : .byWordWrapping }
@@ -86,15 +107,17 @@ struct SignerReview {
         return stack
     }
 
-    static func row(_ name: String, _ value: String, wide: Bool = false) -> NSView {
-        let title = label(name, size: 12, tone: muted, wrap: false)
+    static func row(_ name: String, _ value: String, wide: Bool = false, note: String? = nil) -> NSView {
+        let named = label(name, size: 12, tone: muted, mono: true, wrap: false)
+        // An optional plain-language line under the name says what the value is for.
+        let title: NSView = note.map { column([named, label($0, size: 11, tone: muted, wrap: false)], spacing: 2) } ?? named
         let detail = label(value, size: 12, weight: .medium, mono: true, selectable: true)
         if wide { return column([title, detail], spacing: 4) }
         title.setContentCompressionResistancePriority(.required, for: .horizontal)
         detail.setContentHuggingPriority(.defaultLow, for: .horizontal)
         detail.alignment = .right
         let stack = NSStackView(views: [title, detail])
-        stack.alignment = .firstBaseline
+        stack.alignment = note == nil ? .firstBaseline : .top
         stack.spacing = 10
         detail.trailingAnchor.constraint(equalTo: stack.trailingAnchor).isActive = true
         return stack
@@ -134,10 +157,10 @@ struct SignerReview {
     }
 
     static func field(_ title: String, _ field: NSTextField) -> [NSView] {
-        field.font = .systemFont(ofSize: 13)
+        field.font = font(13)
         field.controlSize = .large
         field.heightAnchor.constraint(greaterThanOrEqualToConstant: 30).isActive = true
-        return [label(title, size: 12, tone: muted), field]
+        return [label(title, size: 12, tone: muted, mono: true), field]
     }
 
     static func disclosure(_ title: String, _ rows: [NSView]) -> NSView {
@@ -180,7 +203,7 @@ private final class ReviewDisclosure: NSButton {
         imagePosition = .imageTrailing
         alignment = .left
         isBordered = false
-        font = .systemFont(ofSize: 13, weight: .semibold)
+        font = SignerReview.font(13, .semibold, mono: true)
         target = self
         action = #selector(toggle)
         setAccessibilityLabel(title)
@@ -200,14 +223,59 @@ private final class ReviewDisclosure: NSButton {
     }
 }
 
-/// A regular document view in the wallet window. No modal session or Flutter decision channel.
+struct PromptArming {
+    static let delay: TimeInterval = 1
+
+    private(set) var acceptsInput = TimeInterval.infinity
+    private var pending: TimeInterval?
+
+    enum Click: Equatable {
+        case focusWindow
+        case arm
+        case deliver
+        case drop
+    }
+
+    var armed: Bool { acceptsInput.isFinite }
+
+    mutating func becameKey(at now: TimeInterval) -> TimeInterval {
+        acceptsInput = .infinity
+        pending = now + Self.delay
+        return Self.delay
+    }
+
+    mutating func delayElapsed(windowIsKey: Bool, visible: Bool) -> Bool {
+        guard let deadline = pending else { return false }
+        pending = nil
+        guard windowIsKey, visible else { return false }
+        acceptsInput = deadline
+        return true
+    }
+
+    mutating func resignedKey() {
+        pending = nil
+        acceptsInput = .infinity
+    }
+
+    func accepts(_ time: TimeInterval) -> Bool { time >= acceptsInput }
+
+    func click(at time: TimeInterval, windowIsKey: Bool) -> Click {
+        guard windowIsKey else { return .focusWindow }
+        if accepts(time) { return .deliver }
+        return armed || pending != nil ? .drop : .arm
+    }
+}
+
 final class SignerPromptPage: NSView {
     private let fields: [NSTextField]
     private let buttons: [NSButton]
     private let expiry: TimeInterval
     private let escape: NSApplication.ModalResponse?
     private var complete: ((NSApplication.ModalResponse) -> Void)?
-    private var acceptsInput = TimeInterval.infinity
+    private var arming = PromptArming()
+    private let hint: NSTextField
+    private let readyHint: String
+    static let waitingHint = "Click here to review this request."
     private var enable: Timer?
     private var timeout: Timer?
     private var monitor: Any?
@@ -224,12 +292,14 @@ final class SignerPromptPage: NSView {
         requiresAcknowledgment = escape == nil
         self.complete = complete
         expiry = timeout.map { ProcessInfo.processInfo.systemUptime + $0 } ?? .infinity
+        readyHint = review.hint
+        hint = SignerReview.label(Self.waitingHint, size: 11, tone: SignerReview.muted)
         buttons = review.actions.enumerated().map { index, title in
             let button = NSButton(title: title, target: nil, action: nil)
             button.tag = index
             button.bezelStyle = .rounded
             button.controlSize = .large
-            button.font = .systemFont(ofSize: 13, weight: .semibold)
+            button.font = SignerReview.font(13, .semibold, mono: true)
             if review.primary == index {
                 button.bezelColor = review.destructive ? .systemRed : SignerReview.mint
             }
@@ -241,7 +311,7 @@ final class SignerPromptPage: NSView {
         }
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        let kicker = SignerReview.caption(review.section + "  /  Local signer")
+        let kicker = SignerReview.caption(review.section)
         let title = SignerReview.label(review.title, size: 31, weight: .semibold)
         let detail = SignerReview.label(review.intro, tone: SignerReview.muted)
         let body = SignerReview.column([kicker, title, detail] + review.content, spacing: 11)
@@ -261,7 +331,6 @@ final class SignerPromptPage: NSView {
         actions.spacing = 10
         actions.setHuggingPriority(.required, for: .horizontal)
         actions.translatesAutoresizingMaskIntoConstraints = false
-        let hint = SignerReview.label(review.hint, size: 11, tone: SignerReview.muted)
         hint.translatesAutoresizingMaskIntoConstraints = false
         for button in buttons {
             button.target = self
@@ -296,7 +365,6 @@ final class SignerPromptPage: NSView {
         guard let host = parent.contentView else { finish(.abort); return }
         previousResponder = parent.firstResponder
         host.addSubview(self, positioned: .above, relativeTo: nil)
-        // Match the Flutter content slot; leave its sidebar, title controls, and footer usable.
         NSLayoutConstraint.activate([
             leadingAnchor.constraint(equalTo: host.leadingAnchor, constant: 230),
             trailingAnchor.constraint(equalTo: host.trailingAnchor, constant: -26),
@@ -313,6 +381,9 @@ final class SignerPromptPage: NSView {
             center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: parent, queue: nil) { [weak self] _ in self?.arm() },
             center.addObserver(forName: NSWindow.didResignKeyNotification, object: parent, queue: nil) { [weak self] _ in self?.disarm() },
             center.addObserver(forName: NSWindow.willCloseNotification, object: parent, queue: nil) { [weak self] _ in self?.finish(.abort) },
+            center.addObserver(forName: NSWindow.didDeminiaturizeNotification, object: parent, queue: nil) { [weak self, weak parent] _ in
+                if parent?.isKeyWindow == true { self?.arm() }
+            },
         ]
         for field in fields where field is NSSecureTextField {
             observers.append(center.addObserver(forName: NSControl.textDidBeginEditingNotification, object: field, queue: nil) { _ in
@@ -333,16 +404,20 @@ final class SignerPromptPage: NSView {
             timeout = timer
             RunLoop.main.add(timer, forMode: .common)
         }
-        if parent.isKeyWindow { arm() }
+        if parent.isKeyWindow {
+            arm()
+        } else {
+            SignerLog.write("A LokiSigner prompt is waiting for its window to be focused.")
+        }
     }
 
     private func arm() {
         disarm()
         window?.makeFirstResponder((fields.first as NSView?) ?? self)
-        let deadline = ProcessInfo.processInfo.systemUptime + 1
-        let timer = Timer(timeInterval: 1, repeats: false) { [weak self] _ in
-            guard let self, window?.isKeyWindow == true, window?.isVisible == true else { return }
-            acceptsInput = deadline
+        hint.stringValue = readyHint
+        let wait = arming.becameKey(at: ProcessInfo.processInfo.systemUptime)
+        let timer = Timer(timeInterval: wait, repeats: false) { [weak self] _ in
+            guard let self, arming.delayElapsed(windowIsKey: window?.isKeyWindow == true, visible: window?.isVisible == true) else { return }
             buttons.forEach { $0.isEnabled = true }
         }
         enable = timer
@@ -351,29 +426,42 @@ final class SignerPromptPage: NSView {
 
     private func disarm() {
         enable?.invalidate()
-        acceptsInput = .infinity
+        arming.resignedKey()
         buttons.forEach { $0.isEnabled = false }
+        hint.stringValue = Self.waitingHint
+    }
+
+    private func focusWindow(_ window: NSWindow) {
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
+        window.makeKeyAndOrderFront(nil)
     }
 
     private func filtered(_ event: NSEvent) -> NSEvent? {
         guard let window, event.window === window else { return event }
         if event.type != .keyDown {
             guard bounds.contains(convert(event.locationInWindow, from: nil)) else { return event }
-            return event.timestamp >= acceptsInput ? event : nil
+            let click = arming.click(at: event.timestamp, windowIsKey: window.isKeyWindow)
+            guard event.type == .leftMouseDown else { return click == .deliver ? event : nil }
+            switch click {
+            case .deliver: return event
+            case .drop: return nil
+            case .focusWindow: focusWindow(window); return nil
+            case .arm: arm(); return nil
+            }
         }
         if event.modifierFlags.contains(.command), event.keyCode == 12 || event.keyCode == 13 {
-            return requiresAcknowledgment ? nil : event // Quit / Close
+            return requiresAcknowledgment ? nil : event
         }
-        if event.keyCode == 53 { // Escape never accepts.
-            if let escape, event.timestamp >= acceptsInput, !event.isARepeat { finish(escape) }
+        if event.keyCode == 53 {
+            if let escape, arming.accepts(event.timestamp), !event.isARepeat { finish(escape) }
             return nil
         }
         let focused = window.firstResponder
         let editing = fields.first { $0 === focused || (focused != nil && $0.currentEditor() === focused) }
         guard editing != nil || focused === self || (focused as? NSView)?.isDescendant(of: self) == true else { return event }
-        guard event.timestamp >= acceptsInput else { return nil }
+        guard arming.accepts(event.timestamp) else { return nil }
         switch event.keyCode {
-        case 36, 76: return nil // Never default to a decision.
+        case 36, 76: return nil
         case 48:
             guard !event.isARepeat else { return nil }
             let controls: [NSView] = fields.map { $0 as NSView } + buttons.map { $0 as NSView } + disclosures(in: self)
@@ -396,11 +484,10 @@ final class SignerPromptPage: NSView {
 
     @objc private func choose(_ sender: NSButton) {
         let now = ProcessInfo.processInfo.systemUptime
-        guard now >= acceptsInput, window?.isKeyWindow == true else { return }
+        guard arming.accepts(now), window?.isKeyWindow == true else { return }
         finish(now >= expiry ? .abort : NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + sender.tag))
     }
 
-    // Recovery words are shown once: require acknowledgment instead of letting navigation discard them.
     func leave() { if escape != nil { finish(.abort) } }
 
     func finish(_ answer: NSApplication.ModalResponse) {
@@ -421,4 +508,41 @@ final class SignerPromptPage: NSView {
 
 private final class PromptDocument: NSStackView {
     override var isFlipped: Bool { true }
+}
+
+/// Copies the numbered words marked concealed and transient, and clears them after 60 s
+/// unless something else was copied meanwhile.
+final class RecoveryWordsCopyButton: NSButton {
+    private static let idle = "Copy words"
+    private let words: String
+    private var lastCopy = -1
+
+    init(_ words: String) {
+        self.words = words
+        super.init(frame: .zero)
+        title = Self.idle
+        bezelStyle = .rounded
+        target = self
+        action = #selector(copyWords)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    @objc private func copyWords() {
+        let board = NSPasteboard.general
+        let item = NSPasteboardItem()
+        item.setString(words, forType: .string)
+        for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
+            item.setString("", forType: NSPasteboard.PasteboardType(marker))
+        }
+        board.clearContents()
+        board.writeObjects([item])
+        let copied = board.changeCount
+        lastCopy = copied
+        title = "Copied — clears in 60 s"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+            if board.changeCount == copied { board.clearContents() }
+            if self?.lastCopy == copied { self?.title = Self.idle }
+        }
+    }
 }

@@ -1,31 +1,7 @@
 #!/usr/bin/env bash
-# Run one self-custody member against a public coordinator, from a packaged binary.
-#
-#   run-member.sh <coordinator-url> <slot>
-#
-# Self-registers to the coordinator (the browser-origin middleware only accepts the
-# coordinator URL the member was launched with), then prints the local pairing link
-# to open in a browser. The binary needs no Rust toolchain.
-#
-# Remote ceremony peers use a free cloudflared quick tunnel to the member's separate,
-# ceremony-only loopback listener. Never tunnel the private member API on PORT.
-#
-# frostd must be reachable on loopback (https off loopback is enforced): forward the
-# shared relay first, e.g.  ssh -N -L 2744:localhost:2744 omarchy
-#
-# Env:
-#   MEMBER_BIN   path to loki_member_app  (default <repo>/core/target/release/loki_member_app)
-#   DATA         member data dir          (default <repo>/loki-state/member-<slot>)
-#   PORT         local member port        (default 3610 + slot)
-#   PEER_PORT    ceremony backend port    (default 4610 + slot)
-#   FROSTD_URL   frostd loopback url       (default http://127.0.0.1:2744)
-#   LWD_URL      lightwalletd base url     (default https://testnet.zec.rocks:443)
-#   NETWORK      vault network             (default testnet)
-#   ADVERTISE_URL  use your own TLS proxy to PEER_PORT (default: own cloudflared tunnel)
-#   NO_TUNNEL=1    skip the per-member tunnel
 set -euo pipefail
 
-if [[ $# != 2 || $1 != http* || ! $2 =~ ^[0-9]+$ ]]; then
+if [[ $# != 2 || $1 != http* || ! $2 =~ ^[1-9][0-9]{0,9}$ ]] || (( $2 > 4294967295 )); then
   echo 'usage: run-member.sh <coordinator-url> <slot>' >&2
   exit 2
 fi
@@ -42,6 +18,12 @@ fi
 data=${DATA:-$repo/loki-state/member-$slot}
 [[ $data == /* ]] || data=$PWD/$data
 while [[ $data == */ && $data != / ]]; do data=${data%/}; done
+# The default ports (3610 + slot, 4610 + slot) fit and never collide only for slots up to
+# 1000; coordinator slots are unbounded, so a larger slot must name its own ports.
+if (( slot > 1000 )) && [[ -z ${PORT:-} || -z ${PEER_PORT:-} ]]; then
+  echo "slot $slot is above 1000: set PORT and PEER_PORT to free, distinct ports" >&2
+  exit 2
+fi
 port=${PORT:-$((3610 + slot))}
 peer_port=${PEER_PORT:-$((4610 + slot))}
 frostd=${FROSTD_URL:-http://127.0.0.1:2744}
@@ -96,10 +78,8 @@ start_member "$port" "$data/member.log" "$data/pids" \
   --registration-slot "$slot" --profile-name "Member $slot" \
   ${advertise:+--peer-port "$peer_port" --advertise-url "$advertise"}
 
-# The member serves locally even when the coordinator refuses or is unreachable; it keeps
-# retrying registration and logs each failure to member.log.
-curl -sf --max-time 10 "$coordinator/api/members" | grep -q "\"slot\": *$slot\|\"slot\":$slot" \
-  || { echo "warning: slot $slot not yet visible in $coordinator/api/members; registration retries, see $data/member.log" >&2; }
+curl -sf --max-time 10 "$coordinator/api/members?slot=$slot" | grep -Eq "\"slot\": *$slot([,} ]|$)" \
+  || { echo "warning: slot $slot not yet registered at $coordinator; registration retries, see $data/member.log" >&2; }
 
 echo "=============================================================="
 echo "member slot $slot running; registering with $coordinator"

@@ -1,5 +1,3 @@
-//! A minimal JSON-RPC client for local regtest and a loopback Testnet node.
-
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
@@ -18,7 +16,6 @@ impl Rpc {
         }
     }
 
-    /// A locally reachable public Testnet node. Refuse other chains before payment work.
     pub fn testnet() -> Result<Self, String> {
         use base64::Engine as _;
         let addr =
@@ -69,6 +66,12 @@ impl Rpc {
         let info = rpc.json("getblockchaininfo", "[]")?;
         let height = info["blocks"].as_u64().unwrap_or(0);
         let headers = info["headers"].as_u64().unwrap_or(0);
+        let next_branch = u32::try_from(height + 1).map(|next| {
+            zcash_protocol::consensus::BranchId::for_height(
+                &zcash_protocol::consensus::TEST_NETWORK,
+                zcash_protocol::consensus::BlockHeight::from_u32(next),
+            )
+        });
         if info["chain"] != "test"
             || height < 4_465_026
             || headers < height
@@ -76,13 +79,14 @@ impl Rpc {
             || info["initial_block_download_complete"] == false
             || !info["consensus"]["nextblock"]
                 .as_str()
-                .is_some_and(|branch| {
+                .zip(next_branch.ok())
+                .is_some_and(|(branch, expected)| {
                     branch
                         .trim_start_matches("0x")
-                        .eq_ignore_ascii_case("77190ad9")
+                        .eq_ignore_ascii_case(&format!("{:08x}", u32::from(expected)))
                 })
         {
-            return Err("Testnet node has not reached the NU7 branch".into());
+            return Err("Testnet node is not on the consensus branch for its next block".into());
         }
         let tree = rpc.json("z_gettreestate", &format!("[\"{height}\"]"))?;
         if tree["ironwood"]["commitments"]["finalState"]
@@ -94,16 +98,10 @@ impl Rpc {
         Ok(rpc)
     }
 
-    /// The regtest node this process should talk to.
-    ///
-    /// `LOKI_RPC` overrides the default so a sandboxed chain can run on its own port and
-    /// cannot be confused with, or collide with, one started by the shell scripts. The
-    /// default is unchanged, so every existing script behaves exactly as before.
     pub fn regtest() -> Self {
         Rpc::new(&std::env::var("LOKI_RPC").unwrap_or_else(|_| "127.0.0.1:18232".to_string()))
     }
 
-    /// Issue a JSON-RPC call and return the `result` value.
     pub fn call(&self, method: &str, params: &str) -> Result<ciborium::value::Value, String> {
         let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
         let req = Zeroizing::new(format!(
@@ -145,11 +143,9 @@ impl Rpc {
                 return Err(format!("{method}: {e}"));
             }
         }
-        // Re-encode through serde_json; callers use the helper accessors below.
         Ok(ciborium::value::Value::Text(v["result"].to_string()))
     }
 
-    /// `method` returning raw `serde_json::Value`, which is what the callers want.
     pub fn json(&self, method: &str, params: &str) -> Result<serde_json::Value, String> {
         match self.call(method, params)? {
             ciborium::value::Value::Text(t) => {

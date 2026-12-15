@@ -1,22 +1,22 @@
 //! Key structures for Orchard.
 
-use alloc::boxed::Box;
+#[allow(unused_imports)]
+use crate::backend::prelude::*;
 use alloc::vec::Vec;
 use corez::io::{self, Read, Write};
 
+use crate::backend::pallas;
+#[cfg(feature = "wallet")]
 use ::zip32::{AccountId, ChildIndex};
+#[cfg(feature = "zip32-addresses")]
 use aes::Aes256;
 use blake2b_simd::{Hash as Blake2bHash, Params};
+#[cfg(feature = "zip32-addresses")]
 use fpe::ff1::{BinaryNumeralString, FF1};
-use group::{
-    Curve, CurveAffine as _, GroupEncoding,
-    ff::{Field, PrimeField},
-};
-use pasta_curves::glv::{Decomposed, Table};
-use pasta_curves::pallas;
 use rand::Rng;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, CtOption};
 use zcash_note_encryption::EphemeralKeyBytes;
+use zeroize::Zeroize;
 
 use crate::{
     address::Address,
@@ -26,12 +26,16 @@ use crate::{
         PreparedNonZeroScalar, PrfExpand, commit_ivk, diversify_hash, extract_p, ka_orchard,
         ka_orchard_prepared, prf_nf, to_base, to_scalar,
     },
-    zip32::{self, ExtendedSpendingKey},
 };
 
-pub use ::zip32::{DiversifierIndex, Scope};
+pub use crate::scope::Scope;
+#[cfg(feature = "wallet")]
+use crate::zip32::{self, ExtendedSpendingKey};
+#[cfg(feature = "wallet")]
+pub use ::zip32::DiversifierIndex;
 
 const KDF_ORCHARD_PERSONALIZATION: &[u8; 16] = b"Zcash_OrchardKDF";
+#[cfg(feature = "wallet")]
 const ZIP32_PURPOSE: u32 = 32;
 
 /// A spending key, from which all key material is derived.
@@ -55,7 +59,6 @@ impl SpendingKey {
     /// derived according to [ZIP 32].
     ///
     /// [ZIP 32]: https://zips.z.cash/zip-0032
-    #[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
     pub(crate) fn random(rng: &mut impl Rng) -> Self {
         loop {
             let mut bytes = [0; 32];
@@ -83,7 +86,9 @@ impl SpendingKey {
         let internal_ivk = KeyAgreementPrivateKey::derive_inner(&fvk.derive_internal());
         CtOption::new(
             sk,
-            !(ask.is_zero() | external_ivk.is_none() | internal_ivk.is_none()),
+            !(subtle::Choice::from(crate::backend::scalar_is_zero(&ask) as u8)
+                | external_ivk.is_none()
+                | internal_ivk.is_none()),
         )
     }
 
@@ -93,6 +98,7 @@ impl SpendingKey {
     }
 
     /// Derives the Orchard spending key for the given seed, coin type, and account.
+    #[cfg(feature = "wallet")]
     pub fn from_zip32_seed(
         seed: &[u8],
         coin_type: u32,
@@ -122,8 +128,12 @@ impl SpendingKey {
 pub struct SpendAuthorizingKey(redpallas::SigningKey<SpendAuth>);
 
 impl SpendAuthorizingKey {
+    /// Canonical encoding of the sign-corrected authorization key.
+    pub(crate) fn to_bytes(&self) -> [u8; 32] {
+        (&self.0).into()
+    }
+
     /// Derives ask from sk. Internal use only, does not enforce all constraints.
-    #[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
     pub(crate) fn derive_inner(sk: &SpendingKey) -> pallas::Scalar {
         to_scalar(PrfExpand::ORCHARD_ASK.with(&sk.0))
     }
@@ -131,8 +141,21 @@ impl SpendAuthorizingKey {
     /// Randomizes this spend authorizing key with the given `randomizer`.
     ///
     /// The resulting key can be used to actually sign a spend.
-    pub fn randomize(&self, randomizer: &pallas::Scalar) -> redpallas::SigningKey<SpendAuth> {
+    pub fn randomize(
+        &self,
+        randomizer: &crate::primitives::redpallas::SpendAuthRandomizer,
+    ) -> redpallas::SigningKey<SpendAuth> {
         self.0.randomize(randomizer)
+    }
+
+    /// Randomizes this key when the randomized verification key `rk` is
+    /// already known. `rk` must equal `ak` randomized by `randomizer`.
+    pub(crate) fn randomize_with_rk(
+        &self,
+        randomizer: &crate::primitives::redpallas::SpendAuthRandomizer,
+        rk: &redpallas::VerificationKey<SpendAuth>,
+    ) -> redpallas::SigningKey<SpendAuth> {
+        self.0.randomize_with_verification_key(randomizer, rk)
     }
 }
 
@@ -140,12 +163,13 @@ impl From<&SpendingKey> for SpendAuthorizingKey {
     fn from(sk: &SpendingKey) -> Self {
         let ask = Self::derive_inner(sk);
         // SpendingKey cannot be constructed such that this assertion would fail.
-        assert!(!bool::from(ask.is_zero()));
+        assert!(!crate::backend::scalar_is_zero(&ask));
         // TODO: Add TryFrom<S::Scalar> for SpendAuthorizingKey.
         let ret = SpendAuthorizingKey(ask.to_repr().try_into().unwrap());
-        // If the last bit of repr_P(ak) is 1, negate ask.
+        // If the last bit of repr_P(ak) is 1, negate ask. Negating the key
+        // also negates its stored ak, so [-ask]G is not recomputed.
         if (<[u8; 32]>::from(SpendValidatingKey::from(&ret).0)[31] >> 7) == 1 {
-            SpendAuthorizingKey((-ask).to_repr().try_into().unwrap())
+            SpendAuthorizingKey(ret.0.negate())
         } else {
             ret
         }
@@ -168,12 +192,6 @@ impl From<&SpendAuthorizingKey> for SpendValidatingKey {
     }
 }
 
-impl From<&SpendValidatingKey> for pallas::Point {
-    fn from(spend_validating_key: &SpendValidatingKey) -> pallas::Point {
-        pallas::Point::from_bytes(&(&spend_validating_key.0).into()).unwrap()
-    }
-}
-
 impl PartialEq for SpendValidatingKey {
     fn eq(&self, other: &Self) -> bool {
         <[u8; 32]>::from(&self.0).eq(&<[u8; 32]>::from(&other.0))
@@ -183,8 +201,33 @@ impl PartialEq for SpendValidatingKey {
 impl Eq for SpendValidatingKey {}
 
 impl SpendValidatingKey {
+    pub(crate) fn to_point(&self) -> pallas::Point {
+        #[cfg(feature = "backend-sensei")]
+        {
+            self.0.native().to_curve()
+        }
+        #[cfg(feature = "backend-halo2")]
+        {
+            pallas::Point::from_bytes(&(&self.0).into()).unwrap()
+        }
+    }
+    #[cfg(feature = "backend-sensei")]
+    pub(crate) fn native(&self) -> sensei::SpendValidatingKey {
+        sensei::SpendValidatingKey::from_native(
+            *self
+                .0
+                .native()
+                .native()
+                .as_affine()
+                .expect("nonidentity spend key"),
+        )
+        .expect("spend key has canonical sign")
+    }
     /// Randomizes this spend validating key with the given `randomizer`.
-    pub fn randomize(&self, randomizer: &pallas::Scalar) -> redpallas::VerificationKey<SpendAuth> {
+    pub fn randomize(
+        &self,
+        randomizer: &crate::primitives::redpallas::SpendAuthRandomizer,
+    ) -> redpallas::VerificationKey<SpendAuth> {
         self.0.randomize(randomizer)
     }
 
@@ -229,12 +272,19 @@ impl SpendValidatingKey {
 /// [`Note`]: crate::note::Note
 /// [orchardkeycomponents]: https://zips.z.cash/protocol/nu5.pdf#orchardkeycomponents
 #[derive(Copy, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-#[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
 pub(crate) struct NullifierDerivingKey(pallas::Base);
+
+/// The zero key, which only overwrites a key being wiped.
+impl Default for NullifierDerivingKey {
+    fn default() -> Self {
+        NullifierDerivingKey(pallas::Base::zero())
+    }
+}
+
+impl zeroize::DefaultIsZeroes for NullifierDerivingKey {}
 
 impl NullifierDerivingKey {
     /// Returns the inner base field element.
-    #[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
     pub(crate) fn inner(&self) -> pallas::Base {
         self.0
     }
@@ -253,7 +303,7 @@ impl NullifierDerivingKey {
 
     /// Converts this nullifier deriving key to its serialized form.
     pub(crate) fn to_bytes(self) -> [u8; 32] {
-        <[u8; 32]>::from(self.0)
+        self.0.to_repr()
     }
 
     pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
@@ -273,8 +323,16 @@ impl NullifierDerivingKey {
 ///
 /// [orchardkeycomponents]: https://zips.z.cash/protocol/nu5.pdf#orchardkeycomponents
 #[derive(Copy, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-#[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
 pub(crate) struct CommitIvkRandomness(pallas::Scalar);
+
+/// Zero randomness, which only overwrites randomness being wiped.
+impl Default for CommitIvkRandomness {
+    fn default() -> Self {
+        CommitIvkRandomness(pallas::Scalar::zero())
+    }
+}
+
+impl zeroize::DefaultIsZeroes for CommitIvkRandomness {}
 
 impl From<&SpendingKey> for CommitIvkRandomness {
     fn from(sk: &SpendingKey) -> Self {
@@ -284,14 +342,8 @@ impl From<&SpendingKey> for CommitIvkRandomness {
 
 impl CommitIvkRandomness {
     /// Returns the inner scalar value.
-    #[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
     pub(crate) fn inner(&self) -> pallas::Scalar {
         self.0
-    }
-
-    /// Converts this nullifier deriving key to its serialized form.
-    pub(crate) fn to_bytes(self) -> [u8; 32] {
-        <[u8; 32]>::from(self.0)
     }
 
     pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
@@ -320,6 +372,15 @@ pub struct FullViewingKey {
     rivk: CommitIvkRandomness,
 }
 
+/// Overwrites $\mathsf{nk}$ and $\mathsf{rivk}$, the components that give the key its
+/// viewing capability; $\mathsf{ak}$ is a public key.
+impl Drop for FullViewingKey {
+    fn drop(&mut self) {
+        self.nk.zeroize();
+        self.rivk.zeroize();
+    }
+}
+
 impl From<&SpendingKey> for FullViewingKey {
     fn from(sk: &SpendingKey) -> Self {
         FullViewingKey {
@@ -330,6 +391,7 @@ impl From<&SpendingKey> for FullViewingKey {
     }
 }
 
+#[cfg(feature = "wallet")]
 impl From<&ExtendedSpendingKey> for FullViewingKey {
     fn from(extsk: &ExtendedSpendingKey) -> Self {
         (&extsk.sk()).into()
@@ -338,19 +400,18 @@ impl From<&ExtendedSpendingKey> for FullViewingKey {
 
 impl From<FullViewingKey> for SpendValidatingKey {
     fn from(fvk: FullViewingKey) -> Self {
-        fvk.ak
+        // `ak` is cloned out because `fvk`'s secret components are wiped when it drops.
+        fvk.ak.clone()
     }
 }
 
 impl FullViewingKey {
     /// Returns the nullifier deriving key for this full viewing key.
-    #[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
     pub(crate) fn nk(&self) -> &NullifierDerivingKey {
         &self.nk
     }
 
     /// Returns either `rivk` or `rivk_internal` based on `scope`.
-    #[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
     pub(crate) fn rivk(&self, scope: Scope) -> CommitIvkRandomness {
         match scope {
             Scope::External => self.rivk,
@@ -379,6 +440,8 @@ impl FullViewingKey {
     }
 
     /// Returns the payment address for this key at the given index.
+    #[cfg(feature = "zip32-addresses")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "zip32-addresses")))]
     pub fn address_at(&self, j: impl Into<DiversifierIndex>, scope: Scope) -> Address {
         self.to_ivk(scope).address_at(j)
     }
@@ -398,7 +461,7 @@ impl FullViewingKey {
     pub fn scope_for_address(&self, address: &Address) -> Option<Scope> {
         [Scope::External, Scope::Internal]
             .into_iter()
-            .find(|scope| self.to_ivk(*scope).diversifier_index(address).is_some())
+            .find(|scope| self.address(address.diversifier(), *scope) == *address)
     }
 
     /// Serializes the full viewing key as specified in [Zcash Protocol Spec § 5.6.4.4: Orchard Raw Full Viewing Keys][orchardrawfullviewingkeys]
@@ -491,6 +554,8 @@ pub(crate) struct DiversifierKey([u8; 32]);
 
 impl DiversifierKey {
     /// Returns the diversifier at the given index.
+    #[cfg(feature = "zip32-addresses")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "zip32-addresses")))]
     pub fn get(&self, j: impl Into<DiversifierIndex>) -> Diversifier {
         let ff = FF1::<Aes256>::new(&self.0, 2).expect("valid radix");
         let enc = ff
@@ -503,6 +568,8 @@ impl DiversifierKey {
     }
 
     /// Returns the diversifier index obtained by decrypting the diversifier.
+    #[cfg(feature = "zip32-addresses")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "zip32-addresses")))]
     pub fn diversifier_index(&self, d: &Diversifier) -> DiversifierIndex {
         let ff = FF1::<Aes256>::new(&self.0, 2).expect("valid radix");
         let dec = ff
@@ -584,7 +651,7 @@ impl KeyAgreementPrivateKey {
     ///
     /// [orchardkeycomponents]: https://zips.z.cash/protocol/protocol.pdf#orchardkeycomponents
     fn derive_inner(fvk: &FullViewingKey) -> CtOption<NonZeroPallasBase> {
-        let ak = extract_p(&pallas::Point::from_bytes(&(&fvk.ak.0).into()).unwrap());
+        let ak = extract_p(&fvk.ak.to_point());
         commit_ivk(&ak, &fvk.nk.0, &fvk.rivk.0)
             // sinsemilla::CommitDomain::short_commit returns a value in range
             // [0..q_P] ∪ {⊥}:
@@ -631,6 +698,14 @@ pub struct IncomingViewingKey {
     ivk: KeyAgreementPrivateKey,
 }
 
+/// Overwrites $\mathsf{dk}$ and $\mathsf{ivk}$.
+impl Drop for IncomingViewingKey {
+    fn drop(&mut self) {
+        self.dk.0.zeroize();
+        self.ivk.0.zeroize();
+    }
+}
+
 impl IncomingViewingKey {
     /// Helper method.
     fn from_fvk(fvk: &FullViewingKey) -> Self {
@@ -665,6 +740,8 @@ impl IncomingViewingKey {
     /// Checks whether the given address was derived from this incoming viewing
     /// key, and returns the diversifier index used to derive the address if
     /// so. Returns `None` if the address was not derived from this key.
+    #[cfg(feature = "zip32-addresses")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "zip32-addresses")))]
     pub fn diversifier_index(&self, addr: &Address) -> Option<DiversifierIndex> {
         let j = self.dk.diversifier_index(&addr.diversifier());
         if &self.address_at(j) == addr {
@@ -675,6 +752,8 @@ impl IncomingViewingKey {
     }
 
     /// Returns the payment address for this key at the given index.
+    #[cfg(feature = "zip32-addresses")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "zip32-addresses")))]
     pub fn address_at(&self, j: impl Into<DiversifierIndex>) -> Address {
         self.address(self.dk.get(j))
     }
@@ -694,17 +773,6 @@ impl IncomingViewingKey {
 #[derive(Clone, Debug)]
 pub struct PreparedIncomingViewingKey(PreparedNonZeroScalar);
 
-#[cfg(feature = "std")]
-impl memuse::DynamicUsage for PreparedIncomingViewingKey {
-    fn dynamic_usage(&self) -> usize {
-        self.0.dynamic_usage()
-    }
-
-    fn dynamic_usage_bounds(&self) -> (usize, Option<usize>) {
-        self.0.dynamic_usage_bounds()
-    }
-}
-
 impl PreparedIncomingViewingKey {
     /// Performs the necessary precomputations to use an `IncomingViewingKey` for note
     /// decryption.
@@ -716,8 +784,7 @@ impl PreparedIncomingViewingKey {
         Self(PreparedNonZeroScalar::new(&ivk.0))
     }
 
-    /// The raw ivk scalar, for the GLV ladder in `pasta_curves::glv` (which
-    /// decomposes the scalar rather than consuming the prepared wNAF form).
+    /// The underlying IVK scalar for internal protocol checks.
     pub(crate) fn raw_scalar(&self) -> pallas::Scalar {
         self.0.raw_scalar()
     }
@@ -734,6 +801,12 @@ impl PreparedIncomingViewingKey {
 /// [orchardkeycomponents]: https://zips.z.cash/protocol/nu5.pdf#orchardkeycomponents
 #[derive(Debug, Clone)]
 pub struct OutgoingViewingKey([u8; 32]);
+
+impl Drop for OutgoingViewingKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl OutgoingViewingKey {
     /// Helper method.
@@ -764,7 +837,6 @@ pub struct DiversifiedTransmissionKey(NonIdentityPallasPoint);
 
 impl DiversifiedTransmissionKey {
     /// Returns the inner `NonIdentityPallasPoint`.
-    #[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
     pub(crate) fn inner(&self) -> NonIdentityPallasPoint {
         self.0
     }
@@ -785,7 +857,6 @@ impl DiversifiedTransmissionKey {
     }
 
     /// $repr_P(self)$
-    #[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
     pub(crate) fn to_bytes(self) -> [u8; 32] {
         self.0.to_bytes()
     }
@@ -859,114 +930,10 @@ impl EphemeralPublicKey {
     }
 }
 
-/// What a prepared ephemeral key carries.
-///
-/// Individually-prepared keys carry a `group::Wnaf` window table, consumed by
-/// the per-item multiplication. Batch-prepared keys carry a GLV odd-multiples
-/// window instead (see `pasta_curves::glv`), which is cheaper to build across a
-/// batch (one shared normalization) and cheaper to multiply against (a
-/// shared-doubling ladder over the endomorphism split). Both produce
-/// identical shared secrets.
-#[derive(Clone, Debug)]
-enum PreparedEpkInner {
-    /// A `group::Wnaf` window table.
-    Wnaf(PreparedNonIdentityBase),
-    /// A GLV Eisenstein digit-orbit window, boxed to keep the enum small
-    /// (1 KiB on the heap: eight orbit points with the x-coordinates stored
-    /// in all three endomorphism rotations).
-    Tabled(Box<Table<pallas::Point>>),
-}
-
-/// An Orchard ephemeral public key that has been precomputed for trial decryption.
-#[derive(Clone, Debug)]
-pub struct PreparedEphemeralPublicKey(PreparedEpkInner);
-
-impl PreparedEphemeralPublicKey {
-    pub(crate) fn new(epk: EphemeralPublicKey) -> Self {
-        PreparedEphemeralPublicKey(PreparedEpkInner::Wnaf(PreparedNonIdentityBase::new(epk.0)))
-    }
-
-    /// Prepares every ephemeral key in a batch by building its GLV window,
-    /// sharing one batch normalization (a single field inversion) across the
-    /// whole set, where individual preparation pays one inversion per key.
-    /// `None` lanes (ephemeral keys that failed to decode) pass through as
-    /// `None`.
-    pub(crate) fn batch_tabled(
-        epks: Vec<Option<EphemeralPublicKey>>,
-    ) -> Vec<Option<PreparedEphemeralPublicKey>> {
-        let live: Vec<pallas::Point> = epks
-            .iter()
-            .filter_map(|e| e.as_ref().map(|e| *e.0))
-            .collect();
-        let mut tables = Table::<pallas::Point>::batch(&live).into_iter();
-        epks.into_iter()
-            .map(|e| {
-                e.map(|_| {
-                    PreparedEphemeralPublicKey(PreparedEpkInner::Tabled(Box::new(
-                        tables.next().expect("one table per live epk"),
-                    )))
-                })
-            })
-            .collect()
-    }
-
-    pub(crate) fn agree(&self, ivk: &PreparedIncomingViewingKey) -> SharedSecret {
-        match &self.0 {
-            PreparedEpkInner::Wnaf(base) => SharedSecret(ka_orchard_prepared(&ivk.0, base)),
-            // The product of a non-zero scalar and a non-identity point in the
-            // prime-order Pallas group is non-identity.
-            PreparedEpkInner::Tabled(table) => SharedSecret(
-                NonIdentityPallasPoint::expect_non_identity(table.mul(&ivk.raw_scalar())),
-            ),
-        }
-    }
-
-    /// The GLV window table, if this key was batch-prepared.
-    fn table(&self) -> Option<&Table<pallas::Point>> {
-        match &self.0 {
-            PreparedEpkInner::Wnaf(_) => None,
-            PreparedEpkInner::Tabled(table) => Some(table),
-        }
-    }
-
-    /// Key agreement between one viewing key — with its GLV decomposition
-    /// precomputed, hoisting the digit recoding out of the per-output loop —
-    /// and a whole batch of prepared ephemeral keys.
-    ///
-    /// All GLV-tabled keys in the batch are multiplied by one synchronized
-    /// ladder ([`Table::mul_decomposed_batch`]): the batch shares the
-    /// viewing key's column schedule, so for large batches every ladder
-    /// column's field inversions are batched across the whole set (and
-    /// smaller batches run the same per-point ladders as before).
-    /// Individually-prepared (wNAF) keys fall back to the per-item
-    /// multiplication; `None` lanes (undecodable ephemeral keys) pass
-    /// through as `None`.
-    pub(crate) fn batch_agree(
-        ivk: &PreparedIncomingViewingKey,
-        decomposed: &Decomposed<pallas::Point>,
-        epks: &[Option<&PreparedEphemeralPublicKey>],
-    ) -> Vec<Option<SharedSecret>> {
-        let tables: Vec<&Table<pallas::Point>> = epks
-            .iter()
-            .filter_map(|epk| epk.and_then(|epk| epk.table()))
-            .collect();
-        let mut products = Table::mul_decomposed_batch(&tables, decomposed).into_iter();
-        epks.iter()
-            .map(|epk| {
-                epk.map(|epk| match &epk.0 {
-                    PreparedEpkInner::Wnaf(base) => SharedSecret(ka_orchard_prepared(&ivk.0, base)),
-                    // The product of a non-zero scalar and a non-identity
-                    // point in the prime-order Pallas group is non-identity.
-                    PreparedEpkInner::Tabled(_) => {
-                        SharedSecret(NonIdentityPallasPoint::expect_non_identity(
-                            products.next().expect("one product per tabled epk"),
-                        ))
-                    }
-                })
-            })
-            .collect()
-    }
-}
+#[cfg_attr(feature = "backend-halo2", path = "keys/halo2.rs")]
+#[cfg_attr(feature = "backend-sensei", path = "keys/sensei.rs")]
+mod prepared;
+pub use prepared::PreparedEphemeralPublicKey;
 
 /// $\mathsf{KA}^\mathsf{Orchard}.\mathsf{SharedSecret} := \mathbb{P}^{\ast}$
 ///
@@ -984,6 +951,22 @@ impl SharedSecret {
     }
 
     /// Only for use in batched note encryption.
+    #[cfg(feature = "backend-sensei")]
+    pub(crate) fn batch_to_affine(
+        shared_secrets: Vec<Option<Self>>,
+    ) -> impl Iterator<Item = Option<pallas::Affine>> {
+        // Filter out the positions for which ephemeral_key was not a valid encoding.
+        let mut secrets_affine = pallas::normalize_batch(
+            shared_secrets
+                .iter()
+                .filter_map(|s| s.as_ref().map(|s| *(s.0))),
+        )
+        .into_iter();
+        shared_secrets
+            .into_iter()
+            .map(move |s| s.and_then(|_| secrets_affine.next()))
+    }
+    #[cfg(feature = "backend-halo2")]
     pub(crate) fn batch_to_affine(
         shared_secrets: Vec<Option<Self>>,
     ) -> impl Iterator<Item = Option<pallas::Affine>> {
@@ -995,7 +978,7 @@ impl SharedSecret {
 
         // Batch-normalize the shared secrets.
         let mut secrets_affine = vec![pallas::Affine::identity(); secrets.len()];
-        group::Curve::batch_normalize(&secrets, &mut secrets_affine);
+        crate::backend::group::Curve::batch_normalize(&secrets, &mut secrets_affine);
 
         // Re-insert the invalid ephemeral_key positions.
         let mut secrets_affine = secrets_affine.into_iter();
@@ -1030,9 +1013,13 @@ impl SharedSecret {
 #[cfg(any(test, feature = "test-dependencies"))]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-dependencies")))]
 pub mod testing {
+    #[allow(unused_imports)]
+    use crate::backend::prelude::*;
     use proptest::prelude::*;
 
-    use super::{DiversifierIndex, DiversifierKey, EphemeralSecretKey, SpendingKey};
+    #[cfg(feature = "wallet")]
+    use super::DiversifierIndex;
+    use super::{DiversifierKey, EphemeralSecretKey, SpendingKey};
 
     prop_compose! {
         /// Generate a uniformly distributed Orchard spending key.
@@ -1071,6 +1058,7 @@ pub mod testing {
         }
     }
 
+    #[cfg(feature = "wallet")]
     prop_compose! {
         /// Generate a uniformly distributed diversifier index.
         pub fn arb_diversifier_index()(
@@ -1083,11 +1071,14 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use ff::PrimeField;
+    #[allow(unused_imports)]
+    use crate::backend::prelude::*;
     use proptest::prelude::*;
 
+    #[cfg(feature = "zip32-addresses")]
+    use super::testing::{arb_diversifier_index, arb_diversifier_key};
     use super::{
-        testing::{arb_diversifier_index, arb_diversifier_key, arb_esk, arb_spending_key},
+        testing::{arb_esk, arb_spending_key},
         *,
     };
     use crate::{
@@ -1095,6 +1086,27 @@ mod tests {
         note::{ExtractedNoteCommitment, NoteVersion, RandomSeed, Rho},
         value::NoteValue,
     };
+
+    /// Wiping a key's secret components overwrites them with values that hold no key
+    /// material, and leaves the non-zero scalar of an IVK in range.
+    #[test]
+    fn wiping_overwrites_viewing_key_secrets() {
+        let fvk = FullViewingKey::from(&SpendingKey::from_bytes([7; 32]).unwrap());
+        let ivk = fvk.to_ivk(Scope::External);
+
+        let mut nk = fvk.nk;
+        nk.zeroize();
+        assert_eq!(nk.inner(), pallas::Base::zero());
+
+        let mut rivk = fvk.rivk;
+        rivk.zeroize();
+        assert_eq!(rivk.inner(), pallas::Scalar::zero());
+
+        let mut scalar = ivk.ivk.0;
+        assert_ne!(scalar, NonZeroPallasScalar::default());
+        scalar.zeroize();
+        assert_eq!(scalar, NonZeroPallasScalar::default());
+    }
 
     #[test]
     fn spend_validating_key_from_bytes() {
@@ -1117,10 +1129,10 @@ mod tests {
         fn key_agreement(
             sk in arb_spending_key(),
             esk in arb_esk(),
-            j in arb_diversifier_index(),
+            d in prop::array::uniform11(any::<u8>()),
         ) {
             let ivk = IncomingViewingKey::from_fvk(&(&sk).into());
-            let addr = ivk.address_at(j);
+            let addr = ivk.address(Diversifier::from_bytes(d));
 
             let epk = esk.derive_public(addr.g_d());
 
@@ -1130,6 +1142,38 @@ mod tests {
         }
     }
 
+    proptest! {
+        #[test]
+        fn scope_for_direct_address(
+            sk in arb_spending_key(),
+            other_sk in arb_spending_key(),
+            d_bytes in prop::array::uniform11(prop::num::u8::ANY),
+        ) {
+            let fvk = FullViewingKey::from(&sk);
+            let other_fvk = FullViewingKey::from(&other_sk);
+            let d = Diversifier::from_bytes(d_bytes);
+            for scope in [Scope::External, Scope::Internal] {
+                let address = fvk.address(d, scope);
+                prop_assert_eq!(fvk.scope_for_address(&address), Some(scope));
+                if other_fvk != fvk {
+                    prop_assert_eq!(other_fvk.scope_for_address(&address), None);
+                }
+                #[cfg(feature = "zip32-addresses")]
+                {
+                    let indexed_scope = [Scope::External, Scope::Internal]
+                        .into_iter()
+                        .find(|s| fvk.to_ivk(*s).diversifier_index(&address).is_some());
+                    prop_assert_eq!(fvk.scope_for_address(&address), indexed_scope);
+                    let foreign_indexed_scope = [Scope::External, Scope::Internal]
+                        .into_iter()
+                        .find(|s| other_fvk.to_ivk(*s).diversifier_index(&address).is_some());
+                    prop_assert_eq!(other_fvk.scope_for_address(&address), foreign_indexed_scope);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "zip32-addresses")]
     proptest! {
         #[test]
         fn diversifier_index(

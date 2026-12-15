@@ -8,16 +8,15 @@ S3 nonce state and the two Gap-C witnesses are unchanged.
 
 ## Co-located development
 
-Use Node.js 24 or newer. For a disposable software-signer stack with grants configured
-automatically, see [`selfcustody-testnet.sh`](../../communication/deploy/README.md).
-For a separate local coordinator, configure the [onboarding grants](#onboarding-grants)
-and start Next in this directory:
+Use Node.js 24 or newer. For a disposable software-signer stack, see
+[`selfcustody-testnet.sh`](../../communication/deploy/README.md). For a separate local
+coordinator, start Next in this directory (see [admission and rate limits](#admission-and-rate-limits)):
 
 ```sh
 LOKI_REGISTRY=/absolute/path/public-roster.json npx next dev --hostname localhost -p 3001
 ```
 
-Open the onboarding link in the wallet to pair a native LokiSigner. For a direct
+To pair a native LokiSigner, type this coordinator's address in LokiSigner. For a direct
 headless start, see the [member binary example](../../communication/deploy/README.md)
 and configure both nonce witness routes. Keep each member's data and local unlock
 file separate. Save recovery words privately when shown.
@@ -90,7 +89,7 @@ web` in `core/loki-signer-wasm`, and `wasm-pack build --target web` in `core/was
    - the browser generates a non-extractable **WebCrypto P-256 device key** (persisted in
      IndexedDB, reused on re-enroll) and the Worker's `authorizeDevice()` signs it with the
      member identity — the same Ed25519/P-256 proof as `core/src/host/registration.rs`;
-   - `POST /api/members/challenge` with the first-time onboarding grant → the browser signs the
+   - `POST /api/members/challenge` → the browser signs the
      registration transcript with the device key and proves possession of the relay key against
      the coordinator's one-use X25519 challenge → `POST /api/members` returns the member and slot.
 3. **Discover** the ceremony params. The public coordinator (this Next app) owns only the roster;
@@ -113,19 +112,28 @@ coordinator + frostd. Payment review/approve are wired through `request()` the s
 
 ## Registry and limits
 
-`/api/members` returns only public roster rows: `{slot, signing_pubkey, relay_pubkey,
-advertise_url, lokisigner_url?}`. The optional signed `lokisigner_url` field tells everyone
-reading `/api/members` that the slot uses LokiSigner and which loopback port it currently
-listens on. It is not a capability. Deploy this coordinator and wallet before updating
+`GET /api/members` does not publish the roster:
+
+- `?signing_pubkey=<lowercase hex>` returns that member's row only:
+  `{slot, signing_pubkey, relay_pubkey, advertise_url, lokisigner_url?}`.
+- `?slot=<n>` returns `{"slots":[{"slot":n}]}` if the slot is registered, else `{"slots":[]}`.
+- No parameter returns the roster only with `Authorization: Bearer $LOKI_ROSTER_TOKEN`
+  (set that variable on the coordinator; unset means nobody can read it), as the first 100 rows
+  in slot order with `next` set when more remain; pass it back as `?after=<next>`. Otherwise it returns
+  `{"slots":[]}` with 200, so reachability probes still work. Both parameters together → 400.
+
+A wallet tab connects to LokiSigner with the **browser connect code** shown by Loki on that Mac
+(LokiSigner: **Status…**; Loki app: **Vault addresses**). The code is base64url JSON
+`{v:1, coordinator, slot, signing_pubkey, relay_pubkey, lokisigner_url}` and holds no secrets.
+The wallet accepts it only for its own origin and a loopback `lokisigner_url`, and only if
+`?signing_pubkey=` returns the same slot, relay key and `lokisigner_url`. The signed
+`lokisigner_url` is not a capability. Deploy this coordinator and wallet before updating
 LokiSigner; see the [version matrix](../../core/signer-app/README.md#build-and-pair). A visited
 website can use the port and the open ceremony routes to learn whether LokiSigner is running,
 subject to local network permission.
 Safari may block the wallet's loopback request; this has not been verified.
 
-Native setup and recovery use `GET /api/members?signing_pubkey=<lowercase hex>` to look up
-at most one public row without downloading the roster.
-
-The coordinator stores the roster, device generations, onboarding history, and challenges in one owner-only
+The coordinator stores the roster, device generations, recent sign-up times, and challenges in one owner-only
 snapshot at `.access.json` (or `LOKI_REGISTRY`). Before upgrading, stop all old coordinator
 workers and back up the registry and any legacy `.devices` sidecar together. Update signer
 clients for the relay proof, and reissue pairing links. Do not run old and new workers on the
@@ -145,27 +153,89 @@ the native app. The coordinator-served JavaScript can still read a grant held by
 device-side consent remains required for signing. Co-location under one OS account is not
 independent custody against that OS operator.
 
-### Onboarding grants
+### Admission and rate limits
 
-The coordinator admits at most 16 active members in slots 1–16. Configure
-`LOKI_ONBOARDING_GRANTS` as a JSON object of SHA-256 digests of the lowercase hex bearer
-strings. A value of `null` lets the coordinator pick the lowest free slot; set an integer
-from 1 to 16 only when the operator wants to pin that grant. For one automatic grant:
+Anyone who knows the coordinator's address can pair a member: there is no operator step.
+A member types the address (for example `loki.megabyte.sh`) in LokiSigner, which asks
+`POST /api/members/pairing` for a `loki://pair` link and continues with the usual review,
+passphrase and Touch ID. The wallet's own pairing-link step still works the same way.
 
-```sh
-grant=$(openssl rand -hex 32)
-digest=$(printf '%s' "$grant" | openssl dgst -sha256 -r)
-export LOKI_ONBOARDING_GRANTS="{\"${digest%% *}\":null}"
-```
+A coordinator slot is a member's number in this directory only. It is not the member's
+number in any vault: each vault numbers its own members 1 to N (at most 16) when it is set
+up, the creator as 1 and each invite carrying its own number, and the roster code every
+member compares covers each vault number together with that member's signing and relay keys.
+So the directory has no member cap by default; slots are positive whole numbers up to
+4294967295. An operator can set `LOKI_MAX_MEMBERS` to cap it: once registered members plus
+slots held by pending new-identity reservations reach the cap, new identities get "no free
+slot" (registered members can still refresh, replace devices and recover).
 
-Share `${grant}` privately with the new member, not the digest. For the wallet, append
-`#onboarding=<grant>` to the wallet URL; the page holds it in memory after reading it.
-For headless onboarding, set `LOKI_ONBOARDING_GRANT` before running `join-loki.sh`.
-Do not put the bearer in a query string, process arguments, or logs. Each grant admits
-one identity. Equivalent requests reuse a live challenge; a grant cannot issue another
-until its two-minute issuance window ends. Pairing has eight reservations separate
-from the 32 registration challenges. Existing members can refresh or replace their
-device without a new grant. If an unfinished pairing expires, obtain a new link.
+A pairing link reserves the lowest free slot (or the slot it names, to finish a pairing that
+never registered) for two minutes, and so does a new identity that enrolls directly (the
+in-browser signer). Together these unfinished new-identity reservations can hold at most
+eight distinct slots; a further request gets "too many pending registrations". At most 32
+registration challenges from identities the registry doesn't know can be pending; each
+registered member can hold one more of its own.
+Funds stay protected without an admission gate: joining a vault still needs the creator's
+private invite and the roster-code comparison.
+
+The limits below apply only to requests that could admit a **new** identity: a pairing link,
+and direct enrollment of an identity the registry doesn't know (claiming a pairing link
+spends the reservation its link was counted for). A registered member's roster refresh at
+unlock, recovery and device replacement are exempt, but only because the request's
+`authorization`, that identity's own signature over its device key, verifies first;
+registering then still needs the device signature and the relay proof.
+
+Registry writes come from two separate budgets. New-identity work (pairing links, enrolling,
+resuming or claiming for an identity the registry doesn't know) uses one. A registered
+member's refresh or replacement, completing an issued proof and operator tools use the other,
+so new-identity traffic can never make an existing member wait for "registration is busy". The
+per-address check and every cheap refusal (a malformed request, no pending
+slot, the sign-up cap, a taken slot, an unknown proof) happen before either budget or the
+registry lock is spent. Those checks use a parsed copy of the registry kept in memory and
+re-read only when the file changes; the locked write checks everything again.
+
+Every request to the direct registration routes (`POST /api/members/challenge` and
+`POST /api/members`), members' included, also counts in a generous per-address attempt limit
+before any registry access. An unlock is two requests and background retries back off from
+five seconds, so only a client hammering the routes reaches it. An identical retry of a
+pending registration gets the same challenge without touching the registry lock; other
+retries of one pending registration are limited to six a minute for that identity.
+
+The coordinator reads these settings from its own process environment. Changing a service's
+environment file or exporting a variable in a shell doesn't reach a running coordinator:
+restart it to apply a change.
+
+| Setting | Default | Limits |
+| --- | --- | --- |
+| `LOKI_MAX_MEMBERS` | unset | Members in the directory. Unset means no cap. New identities are refused at the cap, counting slots their pending reservations hold; registered members are unaffected. Bounds the registry file, which every registration rewrites whole. |
+| `LOKI_SIGNUPS_PER_HOUR` | 6 | New identities registered in a rolling hour, across the coordinator. Stored in the registry. Refreshing or replacing a registered member's device and resuming a pending registration don't count. |
+| `LOKI_IP_PAIRING_PER_MINUTE` | 5 | New-identity requests (above) per client address per minute. |
+| `LOKI_IP_PAIRING_PER_DAY` | 30 | The same requests per client address per rolling day. |
+| `LOKI_IP_REGISTRATION_PER_MINUTE` | 60 | Any direct registration-challenge or proof request per client address per minute, members included. |
+| `LOKI_CLIENT_IP_HEADER` | unset | The one header your proxy sets to the client address, for example `cf-connecting-ip` behind a Cloudflare tunnel. |
+
+The per-address counts live in memory, use the process's monotonic clock (a wall-clock
+step changes nothing) and reset when the coordinator restarts. The hourly sign-up times are
+wall-clock and stored in the registry; a time later than the current clock still counts
+until the clock passes it. They track at
+most 10,000 addresses. When that's full, idle addresses are dropped oldest first (after a
+day for the pairing limits, after a minute for the per-minute registration limit),
+and if none are, new addresses share one overflow bucket with the same limits, so they're
+still admitted. The coordinator reads only the header named by `LOKI_CLIENT_IP_HEADER`,
+takes its first value and accepts it only if it's an IP address. IPv6 addresses are counted
+by their /64 network, and an IPv4-mapped IPv6 address counts as its IPv4 address. It never trusts `X-Forwarded-For` or any other
+client header on its own. Without the setting, or when the header is missing or invalid,
+every request shares one bucket, so the limits still apply to everyone together. Set it
+only when a proxy you run always overwrites that header.
+
+A refused request gets HTTP 429 with a short plain message and a `Retry-After` header: the
+seconds until the exhausted window admits again (up to a day for the daily limit). The coordinator logs one fixed
+line per refusal reason, never the client address. A value that isn't a whole number stops
+admission until it's fixed. These limits slow spam but don't stop it: with the default
+sign-up limit the directory can still grow by up to 6 identities an hour (about 52,000 a
+year). The registry file is read and rewritten whole on every registration, which this rate
+keeps affordable; set `LOKI_MAX_MEMBERS` or lower `LOKI_SIGNUPS_PER_HOUR` if the
+coordinator's disk or memory is small.
 
 To permanently retire a roster identity and release its slot, use the same registry path
 as the coordinator: `LOKI_REGISTRY=/path/to/registry.json node scripts/retire-member.ts <signing_pubkey>`.
@@ -276,9 +346,16 @@ LOKI_FROSTD_URL=http://127.0.0.1:2744 npm run signer   # signer origin  → http
 npm run dev                                           # wallet         → http://localhost:3001
 ```
 
-`next dev` points at `http://localhost:3002` by default. A production build **must** set
-`NEXT_PUBLIC_SIGNER_ORIGIN`. Without it, every signer call fails. There is no mock fallback in a
-browser.
+`next dev` points at `http://localhost:3002` by default. A production deploy **must** set
+`LOKI_SIGNER_ORIGIN` in the coordinator's environment. It is read at request time and rendered into
+the page, so moving the signer needs a restart, not a rebuild. `NEXT_PUBLIC_SIGNER_ORIGIN`, inlined
+at build, is still honoured as a fallback. Without either, every signer call fails. There is no
+mock fallback in a browser.
+
+`serve.mjs` listens on `127.0.0.1` unless `LOKI_SIGNER_HOST` says otherwise, so publish it through a
+reverse proxy or tunnel on the same host. It needs `core/loki-signer-wasm/pkg`; the browser relay
+transport (`core/wasm-transport/pkg`) is served only when it was built, which a deployment with
+only LokiSigner members can skip.
 
 What a deploy must provide on the signer server (`serve.mjs` env):
 
@@ -287,7 +364,7 @@ What a deploy must provide on the signer server (`serve.mjs` env):
 | `LOKI_WALLET_ORIGIN` | the one wallet origin allowed to frame and message the signer (`frame-ancestors`, postMessage check) |
 | `LOKI_FROSTD_URL` | the frostd relay the signer logs in to. It is shown to the member and not settable from the wallet page. One relay only. |
 | `LOKI_RP_ID` | WebAuthn rpId. It **must stay the same across deploys** or passkeys stop unlocking. |
-| `LOKI_NONCE_WITNESSES` | the two nonce-witness routes every signature is claimed at (the native `--nonce-witnesses` file). Both witnesses must [enroll each vault signer](../../communication/deploy/README.md#nonce-witness-enrollment-and-upgrades); `config.json` serves only endpoints and pins. |
+| `LOKI_NONCE_WITNESSES` | the two nonce-witness routes every signature is claimed at (the native `--nonce-witnesses` file). Members [enroll each new vault](../../communication/deploy/README.md#automatic-enrollment) at both witnesses, which must serve with `--open-enrollment` or have their operator enroll it; `config.json` serves only endpoints and pins. |
 | `LOKI_NETWORK` | `testnet` (default) or `regtest`; mainnet is refused at startup. A regtest stack **must** set `regtest`, or LokiSigner is told testnet. |
 | `LOKI_LIGHTWALLETD_URL` | the lightwalletd native members sync from |
 | `LOKI_LIGHTWALLETD_GRPCWEB_URL` | lightwalletd behind gRPC-web + CORS for the signer origin (`communication/deploy/lightwalletd-grpcweb.sh`); the browser signer scans the chain through it for its vault balance and history |
@@ -303,8 +380,7 @@ or inclusion. Use a lightwalletd backed by a node you trust for balances and min
 
 The coordinator (this app) serves the same values to the native signer at
 `GET /api/signer-config`: network, frostd, lightwalletd and the witnesses, read from
-`${NEXT_PUBLIC_SIGNER_ORIGIN}/config.json` on each request (the origin is inlined at build time,
-as for the browser signer). Nothing is copied into the wallet's own configuration. The route answers 502 with an error when the signer origin is unset,
+`${LOKI_SIGNER_ORIGIN}/config.json` on each request. Nothing is copied into the wallet's own configuration. The route answers 502 with an error when the signer origin is unset,
 unreachable, redirects, or serves a configuration it cannot validate, and it never serves
 mainnet. LokiSigner shows these values when it pairs and saves them (see
 `core/signer-app/README.md`).
@@ -330,11 +406,24 @@ only to the signer frame that opened it, whose lock-owning worker verifies the c
 the shares from the wallet's actual storage partition. Use the wallet's recovery flow to restore
 from the saved words and backup.
 
+When joining a vault, use **Open signer tab** for the member list and again for the roster
+code. Check that the tab is on the signer origin at `/approve-roster` before confirming.
+For browser recovery setup, backup downloads, and restores, check the signer origin at
+`/recovery`. Enter recovery words and verify or record the backup fingerprint only in that
+tab. Downloads go directly to the browser, not to the wallet page. Keep the wallet tab open
+while using either flow.
+
 For browser payments, use **Open signer tab** and check that the separate tab's address is on
 the signer origin at `/approve-payment`. Review the request there if prompted. When the
 transaction is ready, open the signer tab to check the transaction details and verify with a passkey or
 passphrase. The wallet's embedded signer cannot approve the terms or collect the signing
 credential for a payment. Keep the wallet tab open while reviewing and signing.
+
+The browser signer asks both witnesses to enroll the vault when setup completes, and again before
+approving a payment until both accept. Any one member's request enrolls every signer, native and
+browser. If a witness still hasn't accepted the vault, approval stops before anything is signed and
+the error says whether enrollment is closed, full or unreachable. A native proposer gets the same
+answer before a payment is drafted.
 
 Before the first payment approval and after a witness identity changes, the signer asks for the
 [independently supplied witness fingerprint](../../core/signer-app/README.md#verify-the-witness-pair)

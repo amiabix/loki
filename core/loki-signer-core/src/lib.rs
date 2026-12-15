@@ -12,7 +12,7 @@
 /// The FROST ciphersuite (reddsa/redpallas), re-exported so non-native transports (the
 /// browser signer) can serialize/deserialize the public signing wire without a direct
 /// reddsa-frost dependency and its version pinning.
-pub use reddsa_frost::frost::redpallas as frost;
+pub use reddsa_frost::redpallas as frost;
 
 pub mod builder;
 pub mod chain_scan;

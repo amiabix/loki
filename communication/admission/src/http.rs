@@ -21,9 +21,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Notify, Semaphore};
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 const BODY_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_REQUESTS: usize = 16;
+const MAX_BODIES_PER_PEER: usize = 4;
 
 #[derive(Clone)]
 struct Service {
@@ -49,8 +52,6 @@ pub fn router(store: Arc<Mutex<AdmissionStore>>) -> Router {
         Arc::new(AtomicBool::new(true)),
     )
 }
-/// As `router`, waking `provision` after accepted mailbox and terminal commands.
-/// `/health` reflects worker readiness.
 pub fn router_with_provisioning(
     store: Arc<Mutex<AdmissionStore>>,
     provision: Arc<Notify>,
@@ -65,8 +66,8 @@ pub fn router_with_provisioning(
     let service = Service {
         store,
         deadline,
-        ingress: PeerGate::new(16, 4),
-        gate: Arc::new(Semaphore::new(16)),
+        ingress: PeerGate::new(MAX_REQUESTS, MAX_BODIES_PER_PEER),
+        gate: Arc::new(Semaphore::new(MAX_REQUESTS)),
         provision,
     };
     Router::new()
@@ -93,6 +94,7 @@ pub fn router_with_provisioning(
         .with_state(service)
 }
 async fn handle(State(service): State<Service>, request: Request) -> Response {
+    let deadline = Instant::now() + service.deadline;
     let (parts, body) = request.into_parts();
     let headers = &parts.headers;
     if parts.uri.query().is_some()
@@ -140,8 +142,8 @@ async fn handle(State(service): State<Service>, request: Request) -> Response {
     let Some(ingress) = service.ingress.try_acquire(&parts.extensions) else {
         return public_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     };
-    let body = match tokio::time::timeout(
-        BODY_TIMEOUT.min(service.deadline),
+    let body = match tokio::time::timeout_at(
+        deadline.min(Instant::now() + BODY_TIMEOUT),
         to_bytes(body, admission::MAX_REQUEST),
     )
     .await
@@ -167,13 +169,17 @@ async fn handle(State(service): State<Service>, request: Request) -> Response {
         return public_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
     };
     let provision = service.provision.clone();
-    let deadline = service.deadline;
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut store = service
             .store
             .lock()
             .map_err(|_| AdmissionError::Unavailable)?;
+        // A queued request must not start a write after its deadline. A write
+        // already in flight may finish; its operation ID makes a retry safe.
+        if Instant::now() >= deadline {
+            return Err(AdmissionError::Unavailable);
+        }
         let result = store.execute(&body, credential.as_ref().map(|c| c.as_slice()), || {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -186,7 +192,7 @@ async fn handle(State(service): State<Service>, request: Request) -> Response {
         }
         result
     });
-    let Ok(result) = tokio::time::timeout(deadline, result).await else {
+    let Ok(result) = tokio::time::timeout_at(deadline, result).await else {
         return public_error(StatusCode::GATEWAY_TIMEOUT, "unavailable");
     };
     match result {

@@ -1,9 +1,20 @@
-//! The member-owned HTTP device (axum). One process per member, started locally by
-//! that member. Profile unlock, custody, ceremony and payment signing stay here; the web
-//! coordinator only publishes public artifacts. This process drives the audited library. All library calls run on `spawn_blocking` because the hosted relay
-//! stack blocks on its own runtime (see `setup_relay::shared_runtime`).
+macro_rules! native_event {
+    ($st:expr, $event:expr) => {{
+        let state: &crate::host::state::AppState = $st;
+        if state.config.native {
+            #[allow(unused_imports)]
+            use crate::host::diagnostics::{DraftRefusal, Event, PaymentFailure};
+            let event: Event = $event;
+            #[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
+            crate::host::native_member::emit_for(state, event);
+            #[cfg(not(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))))]
+            let _ = event;
+        }
+    }};
+}
 
 mod ceremony;
+mod diagnostics;
 mod connect;
 mod custody;
 mod device;
@@ -14,6 +25,8 @@ mod native_member;
 #[cfg(any(test, all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))))]
 mod native_recovery;
 mod nonce_witness;
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+mod profile_lock;
 mod recovery;
 mod registration;
 #[cfg(test)]
@@ -25,12 +38,21 @@ pub use state::Config;
 #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) use connect::{ConnectAttempt, LocalConnect};
 pub use registration::RegistrationConfig;
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(crate) use registration::{pairing_pending, request_pairing, AddressPairing};
 pub use native_config::{Deployment, FetchedConfig, NativeConfig};
 #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
-pub(crate) use native_member::{can_view_addresses as native_can_view_addresses, disconnect_wallet_tabs, run_native,
-    request_stop as native_request_stop, restore_running as native_restore_running, set_aside as native_set_aside,
-    set_log_sink as native_set_log_sink, status as native_status, vault_addresses as native_vault_addresses,
-    wallet_request as native_wallet_request};
+pub(crate) use native_config::SAVED_UNSYNCED as NATIVE_SAVED_UNSYNCED;
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(crate) use native_member::{disconnect_wallet_tabs, run_native, request_stop as native_request_stop, set_aside as native_set_aside, vault_addresses as native_vault_addresses};
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(crate) use native_member::can_view_addresses as native_can_view_addresses;
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(crate) use profile_lock::locked_args as native_locked_args;
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(crate) use native_member::restore_running as native_restore_running;
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(crate) use native_member::{set_log_sink as native_set_log_sink, status as native_status, wallet_request as native_wallet_request};
 #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
 pub(crate) use native_recovery::{clean_staging as native_clean_staging, profile_state as native_profile_state, restore_new as native_restore_new, REFUSED as NATIVE_RESTORE_REFUSED};
 #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
@@ -39,8 +61,6 @@ pub(crate) use state::member_key_message as native_key_message;
 pub use nonce_witness::WitnessConfig;
 pub use recovery::run_recovery_command;
 
-/// Device-local UI notifications; never forwarded to the coordinator or a log.
-/// Only recovery setup uses the result: true means the member confirmed saving the words.
 pub type LocalNotice = std::sync::Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 #[derive(Default)]
@@ -50,7 +70,6 @@ pub struct ApprovalAttempt {
     waiting: std::sync::atomic::AtomicBool,
 }
 
-/// Fixed status codes for the native approval's borrowed cancellation callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum ApprovalEnd {
@@ -81,28 +100,88 @@ impl ApprovalAttempt {
 
 pub enum ApprovalAnswer { Approve, Refuse, Timeout }
 
-/// The member's own decision on one payment, asked on this device (the native app's dialog).
-/// Receives the signer-derived summary as JSON and the lifetime of this approval attempt.
-/// Without one, every payment is refused: HTTP or relay requests never approve on their own.
 pub type LocalApproval = std::sync::Arc<dyn Fn(&str, &ApprovalAttempt) -> ApprovalAnswer + Send + Sync>;
 
-/// The member's answer when LokiSigner asks them to compare a vault's roster code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RosterAnswer {
-    /// "Codes match": every member sees the same code.
     Match,
-    /// "Codes differ": this vault is refused until the app restarts.
     Differ,
-    /// The dialog closed or timed out, or the request could not be shown. A retry may ask again.
     NoAnswer,
 }
 
-/// The member's own comparison of a vault's roster code before key generation, asked on this
-/// device. Receives the summary `/api/agree` derives from the setup document as JSON.
-/// Only [`RosterAnswer::Match`] records agreement; no local answer means no agreement.
 pub type LocalRosterConfirmation = std::sync::Arc<dyn Fn(&str) -> RosterAnswer + Send + Sync>;
 
 fn terminal_roster_confirmation(summary: &str) -> RosterAnswer {
+    let ask = || -> Option<RosterAnswer> {
+        let facts: serde_json::Value = serde_json::from_str(summary).ok()?;
+        let code = facts["roster_code"].as_str()?;
+        let answer = terminal_answer(&format!("\nLokiSigner — compare the roster on every signer's trusted screen or terminal.\n{summary}\nType the exact roster code if all codes match, or 'differ' if they do not:"))?;
+        match answer.as_str() {
+            text if text == code => Some(RosterAnswer::Match),
+            "differ" => Some(RosterAnswer::Differ),
+            _ => None,
+        }
+    };
+    ask().unwrap_or(RosterAnswer::NoAnswer)
+}
+
+/// Asked once per request from another member, or about this member's own published request
+/// (`yours`): approve, decline, or (`Timeout`) leave it pending.
+pub type LocalProposal = std::sync::Arc<dyn Fn(&str) -> ApprovalAnswer + Send + Sync>;
+
+fn terminal_proposal(summary: &str) -> ApprovalAnswer {
+    let Ok(facts) = serde_json::from_str::<serde_json::Value>(summary) else { return ApprovalAnswer::Timeout };
+    let Some(prompt) = proposal_prompt(&facts) else { return ApprovalAnswer::Timeout };
+    terminal_answer(&prompt).and_then(|answer| approval_answer(&answer, &facts)).unwrap_or(ApprovalAnswer::Timeout)
+}
+
+fn proposal_prompt(facts: &serde_json::Value) -> Option<String> {
+    let zat = |name: &str| facts[name].as_u64();
+    let replaces = facts["replaces"].as_str().map_or(String::new(), |attempt| format!("Replaces request: {attempt}\n"));
+    let proposer = facts["proposer"].as_u64()?;
+    let who = if facts["yours"] == true { format!("you proposed this payment as member {proposer}") }
+        else { format!("member {proposer} requests a payment") };
+    Some(format!(
+        "\nLokiSigner — {who}.\nVault: {}\nRecipient: {}\nAmount: {} zatoshis\nFee: {} zatoshis\nChange: {} zatoshis\nMemo: {:?}\nApprovals: {} of {} needed\n{replaces}Type the amount in zatoshis exactly as shown to approve, 'refuse' to decline, or nothing to decide later:",
+        facts["vault_name"].as_str()?, facts["recipient"].as_str()?,
+        zat("amount_zat")?, zat("fee_zat")?, zat("change_zat")?, facts["memo"].as_str()?,
+        facts["approvals"].as_u64()?, facts["threshold"].as_u64()?,
+    ))
+}
+
+fn terminal_approval(summary: &str, _: &ApprovalAttempt) -> ApprovalAnswer {
+    let Ok(facts) = serde_json::from_str::<serde_json::Value>(summary) else { return ApprovalAnswer::Refuse };
+    let Some(prompt) = approval_prompt(&facts) else { return ApprovalAnswer::Refuse };
+    terminal_answer(&prompt).map_or(ApprovalAnswer::Timeout, |answer| approval_answer(&answer, &facts).unwrap_or(ApprovalAnswer::Refuse))
+}
+
+fn approval_prompt(facts: &serde_json::Value) -> Option<String> {
+    let zat = |name: &str| facts[name].as_u64();
+    let vault = facts["vault_name"].as_str().or(facts["vault"].as_str())?;
+    let recipient = match facts["orchard_receiver"].as_str() {
+        Some(orchard) => format!("{} (pays its Orchard receiver {orchard}, checked)", facts["recipient"].as_str()?),
+        None => facts["recipient"].as_str()?.to_owned(),
+    };
+    Some(format!(
+        "\nLokiSigner — approve this payment?\nVault: {vault}\nRecipient: {}\nAmount: {} zatoshis\nFee: {} zatoshis ({})\nChange: {} zatoshis\nMemo: {:?}\nNetwork: {}\nType the amount in zatoshis exactly as shown to approve, or 'refuse':",
+        recipient, zat("amount_zat")?, zat("fee_zat")?,
+        if facts["fee_verified"] == true { "verified" } else { "NOT verified" },
+        zat("change_zat")?, facts["memo"].as_str()?, facts["network"].as_str()?,
+    ))
+}
+
+/// Only the exact amount in zatoshis approves and only `refuse` refuses; anything else is no answer.
+fn approval_answer(answer: &str, facts: &serde_json::Value) -> Option<ApprovalAnswer> {
+    match facts["amount_zat"].as_u64() {
+        Some(amount) if answer == amount.to_string() => Some(ApprovalAnswer::Approve),
+        _ if answer == "refuse" => Some(ApprovalAnswer::Refuse),
+        _ => None,
+    }
+}
+
+/// Asks on the controlling terminal while this process is in its foreground, in line mode.
+/// `None` without such a terminal, after 120 seconds, or when the process leaves the foreground.
+fn terminal_answer(prompt: &str) -> Option<String> {
     #[cfg(unix)]
     {
         use rustix::{
@@ -110,43 +189,29 @@ fn terminal_roster_confirmation(summary: &str) -> RosterAnswer {
             termios::{tcflush, tcgetattr, tcgetpgrp, LocalModes, QueueSelector},
         };
         use std::io::{BufRead, Read, Write};
-        let ask = || -> Option<RosterAnswer> {
-            let facts: serde_json::Value = serde_json::from_str(summary).ok()?;
-            let code = facts["roster_code"].as_str()?;
-            let mut tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
-            if tcgetpgrp(&tty).ok()? != getpgrp()
-                || !tcgetattr(&tty).ok()?.local_modes.contains(LocalModes::ICANON) { return None; }
-            tcflush(&tty, QueueSelector::IFlush).ok()?;
-            writeln!(tty, "\nLokiSigner — compare the roster on every signer's trusted screen or terminal.\n{summary}\nType the exact roster code if all codes match, or 'differ' if they do not:").ok()?;
-            let mut fds = [PollFd::new(&tty, PollFlags::IN)];
-            if poll(&mut fds, Some(&Timespec { tv_sec: 120, tv_nsec: 0 })).ok()? == 0 ||
-                !fds[0].revents().contains(PollFlags::IN) || tcgetpgrp(&tty).ok()? != getpgrp() {
-                return None;
-            }
-            let mut answer = String::new();
-            std::io::BufReader::new(tty.take(64)).read_line(&mut answer).ok()?;
-            if !answer.ends_with('\n') { return None; }
-            match answer.trim() {
-                text if text == code => Some(RosterAnswer::Match),
-                "differ" => Some(RosterAnswer::Differ),
-                _ => None,
-            }
-        };
-        ask().unwrap_or(RosterAnswer::NoAnswer)
+        static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one_prompt_at_a_time = ASKING.lock().ok()?;
+        let mut tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+        if tcgetpgrp(&tty).ok()? != getpgrp()
+            || !tcgetattr(&tty).ok()?.local_modes.contains(LocalModes::ICANON) { return None; }
+        tcflush(&tty, QueueSelector::IFlush).ok()?;
+        writeln!(tty, "{prompt}").ok()?;
+        let mut fds = [PollFd::new(&tty, PollFlags::IN)];
+        if poll(&mut fds, Some(&Timespec { tv_sec: 120, tv_nsec: 0 })).ok()? == 0 ||
+            !fds[0].revents().contains(PollFlags::IN) || tcgetpgrp(&tty).ok()? != getpgrp() {
+            return None;
+        }
+        let mut answer = String::new();
+        std::io::BufReader::new(tty.take(64)).read_line(&mut answer).ok()?;
+        if !answer.ends_with('\n') { return None; }
+        Some(answer.trim().to_owned())
     }
     #[cfg(not(unix))]
-    { let _ = summary; RosterAnswer::NoAnswer }
+    { let _ = prompt; None }
 }
 
-/// What a native window shows in place of a vault name it will not show.
 pub(crate) const HIDDEN_VAULT_NAME: &str = "Name hidden (unsupported characters)";
 
-/// The creator's vault name as LokiSigner shows it, in the roster dialog and in
-/// "Vault addresses…". A name is shown as written or hidden whole, never cleaned: hidden when
-/// it has no letter, is longer than 80 characters or holds a control character, whitespace other than a
-/// space, a format character (Cf, such as bidi overrides and zero-width joiners), a default
-/// ignorable character (such as variation selectors and U+034F), or a run of more than three
-/// combining marks, which draw outside a one-line box.
 pub(crate) fn vault_label(name: &str) -> &str {
     use icu_properties::{props::{DefaultIgnorableCodePoint, GeneralCategory, GeneralCategoryGroup}, CodePointMapData, CodePointSetData};
     let category = CodePointMapData::<GeneralCategory>::new();
@@ -163,20 +228,26 @@ pub(crate) fn vault_label(name: &str) -> &str {
     if unsupported || !has_letter { HIDDEN_VAULT_NAME } else { name }
 }
 
-/// The signer's [`ApprovalPolicy`](crate::signer::local::ApprovalPolicy): route each request
-/// to the member's local decision, and refuse when no approval channel is attached.
+/// `recipient` is the address of the payment intent the member approved; see [`approval_summary`].
 pub fn approval_policy(
     approval: Option<LocalApproval>,
     network: crate::signer::Network,
     slot: u16,
     attempt: Option<std::sync::Arc<ApprovalAttempt>>,
+    recipient: Option<String>,
 ) -> crate::signer::local::ApprovalPolicy {
     use std::sync::atomic::Ordering;
     let attempt = attempt.unwrap_or_default();
     Box::new(move |request| {
         let approved = approval.as_ref().is_some_and(|approve| {
             if attempt.ended().is_some() { return false; }
-            let summary = approval_summary(request, network, slot, attempt.vault_name.as_deref());
+            let summary = match approval_summary(request, network, slot, attempt.vault_name.as_deref(), recipient.as_deref()) {
+                Ok(summary) => summary,
+                Err(error) => {
+                    eprintln!("payment {}: member {slot} refused to sign: {error}", hex::encode(request.candidate.attempt_id));
+                    return false;
+                }
+            };
             attempt.waiting.store(true, Ordering::Release);
             let answer = approve(&summary, &attempt);
             attempt.waiting.store(false, Ordering::Release);
@@ -204,10 +275,6 @@ pub fn approval_policy(
     })
 }
 
-/// A scripted reviewer in place of the native dialog (`loki_member_app --approve-from <file>`),
-/// for test harnesses. Each request's summary is printed as an `approval-request <json>` line
-/// on stderr; the member approves only when `approve <sighash>` for that request appears in
-/// `file` within `timeout`. `refuse <sighash>`, no answer, or an unreadable summary refuse.
 pub fn file_approval(file: std::path::PathBuf, timeout: std::time::Duration) -> LocalApproval {
     std::sync::Arc::new(move |summary, _| {
         let Some(sighash) = serde_json::from_str::<serde_json::Value>(summary)
@@ -232,17 +299,21 @@ pub fn file_approval(file: std::path::PathBuf, timeout: std::time::Duration) -> 
     })
 }
 
-/// What the member reviews: the payee, amounts and network the signer derived itself from the
-/// PCZT bytes, and the candidate and sighash its consent binds to.
-pub fn approval_summary(request: &crate::signer::local::ApprovalRequest<'_>, network: crate::signer::Network, slot: u16, vault_name: Option<&str>) -> String {
+/// With the approved intent's `recipient`, shows that address once the transaction's own output
+/// is checked to pay its Orchard receiver (also shown, as `orchard_receiver`); a mismatch is an error.
+pub fn approval_summary(
+    request: &crate::signer::local::ApprovalRequest<'_>, network: crate::signer::Network, slot: u16,
+    vault_name: Option<&str>, recipient: Option<&str>,
+) -> Result<String, String> {
     use zcash_protocol::consensus::NetworkType;
     let (label, kind) = match network {
         crate::signer::Network::Regtest => ("regtest", NetworkType::Regtest),
         crate::signer::Network::Testnet => ("testnet", NetworkType::Test),
     };
     let view = request.view;
+    let receiver = crate::vault::unified_receiver(view.to, kind);
     let mut summary = serde_json::json!({
-        "recipient": crate::vault::unified_receiver(view.to, kind),
+        "recipient": receiver,
         "amount_zat": view.amount_zat,
         "fee_zat": view.fee_zat,
         "fee_verified": view.fee_verified,
@@ -260,11 +331,16 @@ pub fn approval_summary(request: &crate::signer::local::ApprovalRequest<'_>, net
         summary["vault_name"] = vault_label(name).into();
         summary["expiry_height"] = view.expiry_height.into();
     }
-    summary.to_string()
+    if let Some(intent) = recipient {
+        if crate::vault::orchard_receiver_from_ua(intent, kind)?.to_raw_address_bytes() != view.to {
+            return Err(format!("the transaction pays {receiver}, not the Orchard receiver of the approved recipient {intent}"));
+        }
+        summary["recipient"] = intent.into();
+        summary["orchard_receiver"] = receiver.into();
+    }
+    Ok(summary.to_string())
 }
 
-/// Parse member-app CLI args into a `Config`. Shared by the `loki_member_app` bin and the native
-/// signer app's FFI `serve` entry point, so both build the member identically.
 pub fn config_from_args(args: &[String]) -> Result<Config, String> {
     parse_config(args, false)
 }
@@ -336,20 +412,22 @@ fn parse_config(args: &[String], native: bool) -> Result<Config, String> {
     })
 }
 
-/// Build the axum app and serve on the configured bind IP and port. Blocks.
 pub fn run(config: Config) -> Result<(), String> {
-    run_headless(config, None, false)
+    let confirm = std::sync::Arc::new(terminal_roster_confirmation);
+    run_local_with(config, None, None, None, Some(confirm), None, None, false, None, None, |_| Ok(()))
 }
 
-/// Serve the member CLI. `pairing_stdout` reserves stdout for a bare link on a private pipe.
+/// Without `approval` (the test-only file approval) both a member's answer to a request and the
+/// signer's own approval are asked on the controlling terminal.
 pub fn run_headless(config: Config, approval: Option<LocalApproval>, pairing_stdout: bool) -> Result<(), String> {
     let confirm = std::sync::Arc::new(terminal_roster_confirmation);
-    run_local_with(config, None, None, approval, Some(confirm), None, pairing_stdout, None, None, |_| Ok(()))
+    let (approval, proposals): (LocalApproval, Option<LocalProposal>) = match approval {
+        Some(approval) => (approval, None),
+        None => (std::sync::Arc::new(terminal_approval), Some(std::sync::Arc::new(terminal_proposal))),
+    };
+    run_local_with(config, None, None, Some(approval), Some(confirm), proposals, None, pairing_stdout, None, None, |_| Ok(()))
 }
 
-/// `fetched`: the native app's confirmed configuration snapshot. Fresh settings without
-/// overrides are saved only after unlock. Without a local roster prompt this entry point
-/// cannot agree. LokiSigner starts through `run_native`.
 pub fn run_local(
     config: Config,
     pass: Option<zeroize::Zeroizing<String>>,
@@ -357,7 +435,7 @@ pub fn run_local(
     approval: Option<LocalApproval>,
     fetched: Option<FetchedConfig>,
 ) -> Result<(), String> {
-    run_local_with(config, pass, notice, approval, None, fetched, false, None, None, |_| Ok(()))
+    run_local_with(config, pass, notice, approval, None, None, fetched, false, None, None, |_| Ok(()))
 }
 
 fn run_local_with<G>(
@@ -366,6 +444,7 @@ fn run_local_with<G>(
     notice: Option<LocalNotice>,
     approval: Option<LocalApproval>,
     roster_confirmation: Option<LocalRosterConfirmation>,
+    proposals: Option<LocalProposal>,
     fetched: Option<FetchedConfig>,
     pairing_stdout: bool,
     stopping: Option<tokio::sync::watch::Sender<bool>>,
@@ -380,13 +459,11 @@ fn run_local_with<G>(
         (None, None) => {}
         _ => return Err("--peer-port and --advertise-url must be set together".into()),
     }
-    // rustls has no default provider; install one before any relay/lightwalletd TLS.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    // Peer origins must use TLS off loopback (preserved from main's hardening).
     for url in config.peers.values() {
         crate::transport::require_tls_off_loopback(url)?;
     }
-    let _data_lock = if config.native && cfg!(target_os = "macos") { None } else { Some(recovery::lock_headless_data(&config.data)?) };
+    let _data_lock = if config.native { None } else { Some(recovery::lock_headless_data(&config.data)?) };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -410,14 +487,18 @@ fn run_local_with<G>(
             Ok::<_, &str>(connect::WalletTabs::new(endpoint, registration.coordinator.clone(), ask))
         }).transpose()?;
         let native = stopping.is_some();
-        let state = std::sync::Arc::new(state::AppState { approval, notice: notice.clone(), roster_confirmation,
+        let state = std::sync::Arc::new(state::AppState { approval, notice: notice.clone(), roster_confirmation, proposals,
             fetched_config: fetched, wallet_tabs, stopping: stopping.unwrap_or_else(|| tokio::sync::watch::Sender::new(false)),
             ..state::AppState::new(config) });
         scope = Some(on_start(&state)?);
         let serve = async {
             let ready = registration::start(&state, pass, notice.as_ref()).await?;
             if state.config.native {
-                if let Some(notice) = notice { notice(ready, ""); }
+                if let Some(notice) = notice {
+                    notice(ready, "");
+                    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+                    tokio::spawn(native_config::watch_witnesses(state.clone(), notice));
+                }
             } else if let Some(notice) = notice {
                 notice(ready, &format!("http://{addr}/#{}", state.config.token));
             } else if pairing_stdout {
@@ -453,7 +534,6 @@ fn run_local_with<G>(
             serve.await
         }
     });
-    // Keep the profile claimed until its blocking workers have drained.
     drop(runtime);
     drop(scope);
     result
@@ -475,8 +555,7 @@ mod tests {
         };
         let candidate = CandidateRef { vault_id: [1; 32], payment_id: [2; 32], attempt_id: [3; 32] };
         let request = ApprovalRequest { candidate: &candidate, sighash: [9; 32], view: &view };
-        // No approval channel (headless serve): refused.
-        assert!(!(super::approval_policy(None, Network::Testnet, 2, None))(&request));
+        assert!(!(super::approval_policy(None, Network::Testnet, 2, None, None))(&request));
 
         let asked = Arc::new(Mutex::new(Vec::new()));
         let decision = Arc::new(Mutex::new(false));
@@ -486,7 +565,7 @@ mod tests {
             if *answer.lock().unwrap() { ApprovalAnswer::Approve } else { ApprovalAnswer::Refuse }
         });
         let policy = || super::approval_policy(Some(approve.clone()), Network::Testnet, 2,
-            Some(Arc::new(ApprovalAttempt::named("Household".into()))));
+            Some(Arc::new(ApprovalAttempt::named("Household".into()))), None);
         assert!(!policy()(&request), "the member's refusal refuses");
         *decision.lock().unwrap() = true;
         assert!(policy()(&request), "the member's approval approves");
@@ -510,11 +589,52 @@ mod tests {
         assert_eq!(shown["sighash"], hex::encode([9; 32]));
 
         let hidden: serde_json::Value = serde_json::from_str(&super::approval_summary(
-            &request, Network::Testnet, 2, Some("Household\nExpiry height: 999"))).unwrap();
+            &request, Network::Testnet, 2, Some("Household\nExpiry height: 999"), None).unwrap()).unwrap();
         assert_eq!(hidden["vault_name"], super::HIDDEN_VAULT_NAME);
         let headless: serde_json::Value = serde_json::from_str(&super::approval_summary(
-            &request, Network::Testnet, 2, None)).unwrap();
+            &request, Network::Testnet, 2, None, None).unwrap()).unwrap();
         assert!(headless.get("vault_name").is_none() && headless.get("expiry_height").is_none());
+    }
+
+    #[test]
+    fn signing_shows_the_approved_address_only_when_the_transaction_pays_its_orchard_receiver() {
+        use zcash_address::unified::{Address, Encoding, Receiver, Revision, Uitem};
+        use zcash_protocol::consensus::NetworkType;
+        let address = |seed: u8| {
+            let sk = orchard::keys::SpendingKey::from_bytes([seed; 32]).unwrap();
+            orchard::keys::FullViewingKey::from(&sk).address_at(0u64, orchard::keys::Scope::External).to_raw_address_bytes()
+        };
+        let entered = |orchard| Address::try_from_items(Revision::R0, vec![Uitem::Data(Receiver::Orchard(orchard)), Uitem::Data(Receiver::P2pkh([4; 20]))])
+            .unwrap().encode(&NetworkType::Test);
+        let view = PaymentView {
+            to: address(7), amount_zat: 40_000_000, fee_zat: 15_000, change_zat: 5, memo: vec![],
+            expiry_height: 1_152, network_branch_id: 0x77190ad8, fee_verified: true,
+        };
+        let candidate = CandidateRef { vault_id: [1; 32], payment_id: [2; 32], attempt_id: [3; 32] };
+        let request = ApprovalRequest { candidate: &candidate, sighash: [9; 32], view: &view };
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let approve: super::LocalApproval = Arc::new(move |summary, _| {
+            log.lock().unwrap().push(summary.to_owned());
+            ApprovalAnswer::Approve
+        });
+        let policy = |recipient: String| super::approval_policy(Some(approve.clone()), Network::Testnet, 2, None, Some(recipient));
+
+        let intent = entered(address(7));
+        let orchard_only = crate::vault::unified_receiver(view.to, NetworkType::Test);
+        assert_ne!(intent, orchard_only);
+        assert!(policy(intent.clone())(&request), "the transaction pays the approved address");
+        let shown: serde_json::Value = serde_json::from_str(&asked.lock().unwrap()[0]).unwrap();
+        assert_eq!(shown["recipient"], intent);
+        assert_eq!(shown["orchard_receiver"], orchard_only);
+        let prompt = super::approval_prompt(&shown).unwrap();
+        let line = format!("Recipient: {intent} (pays its Orchard receiver {orchard_only}, checked)");
+        assert!(prompt.lines().any(|shown| shown == line), "{prompt}");
+
+        assert!(!policy(entered(address(8)))(&request), "another Orchard receiver refuses");
+        assert_eq!(asked.lock().unwrap().len(), 1, "a mismatch is never shown for approval");
+        let error = super::approval_summary(&request, Network::Testnet, 2, None, Some(&entered(address(8)))).unwrap_err();
+        assert!(error.contains("not the Orchard receiver of the approved recipient"), "{error}");
     }
 
     #[test]
@@ -528,14 +648,63 @@ mod tests {
             "1234 5678 9012 3456 7890 1234".into(), "１２３４".into(), "1234-5678".into(), "1234\u{05b0}".into(),
             "Rent\nChoose Codes match".to_owned(), "a\u{0085}b".into(), "a\u{2028}b".into(), "a\u{202e}b".into(),
             "a\u{001b}[2Jb".into(), "a\u{200b}b".into(), "a\u{feff}b".into(), "a\tb".into(),
-            // Format and default ignorable characters the review found shown as written.
             "a\u{0600}b".into(), "a\u{13430}b".into(), "a\u{1bca0}b".into(), "a\u{1d173}b".into(),
             "a\u{e0100}b".into(), "a\u{034f}b".into(), "a\u{fe0f}b".into(), "a\u{3164}b".into(),
-            // A base letter with 39 combining marks draws far outside its line.
             format!("a{}", "\u{0301}".repeat(39)), marks(4), "é".repeat(81),
         ] {
             assert_eq!(super::vault_label(&hidden), super::HIDDEN_VAULT_NAME, "{hidden:?}");
         }
+    }
+
+    #[test]
+    fn a_terminal_approval_shows_the_payment_and_approves_only_its_exact_amount() {
+        let facts = serde_json::json!({
+            "recipient": "utest1abc", "amount_zat": 40_000_000u64, "fee_zat": 15_000, "fee_verified": true,
+            "change_zat": 5, "memo": "rent\nAmount: 1 ZEC", "network": "testnet", "vault": "01".repeat(32),
+        });
+        let prompt = super::approval_prompt(&facts).unwrap();
+        for shown in [format!("Vault: {}", "01".repeat(32)).as_str(), "Recipient: utest1abc", "Amount: 40000000 zatoshis",
+            "Fee: 15000 zatoshis (verified)", "Change: 5 zatoshis", "Memo: \"rent\\nAmount: 1 ZEC\"", "Network: testnet"] {
+            assert!(prompt.lines().any(|line| line == shown), "{shown:?} in {prompt}");
+        }
+        let mut named = facts.clone();
+        named["vault_name"] = "Household".into();
+        named["fee_verified"] = false.into();
+        let named = super::approval_prompt(&named).unwrap();
+        assert!(named.contains("Vault: Household\n") && named.contains("(NOT verified)"));
+        assert!(super::approval_prompt(&serde_json::json!({ "sighash": "aa" })).is_none(), "an incomplete summary asks nothing");
+
+        let answer = |text| super::approval_answer(text, &facts);
+        assert!(matches!(answer("40000000"), Some(ApprovalAnswer::Approve)));
+        assert!(matches!(answer("refuse"), Some(ApprovalAnswer::Refuse)));
+        for unanswered in ["", "approve", "yes", "40000001", "4000000", "40,000,000", "0.4", "Refuse"] {
+            assert!(answer(unanswered).is_none(), "{unanswered:?}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_request_shows_its_terms_and_only_an_exact_answer_decides_it() {
+        let facts = serde_json::json!({
+            "vault_name": "Household", "proposer": 1, "recipient": "utest1abc", "amount_zat": 40_000_000u64,
+            "fee_zat": 15_000, "change_zat": 5, "memo": "rent\nAmount: 1 ZEC", "approvals": 1, "threshold": 2, "replaces": null,
+        });
+        let prompt = super::proposal_prompt(&facts).unwrap();
+        for shown in ["LokiSigner — member 1 requests a payment.", "Vault: Household", "Recipient: utest1abc",
+            "Amount: 40000000 zatoshis", "Fee: 15000 zatoshis", "Change: 5 zatoshis", "Memo: \"rent\\nAmount: 1 ZEC\"",
+            "Approvals: 1 of 2 needed"] {
+            assert!(prompt.lines().any(|line| line == shown), "{shown:?} in {prompt}");
+        }
+        assert!(!prompt.contains("Replaces"));
+        let mut replacing = facts.clone();
+        replacing["replaces"] = "ab".repeat(32).into();
+        assert!(super::proposal_prompt(&replacing).unwrap().contains(&format!("\nReplaces request: {}\n", "ab".repeat(32))));
+        let mut yours = facts.clone();
+        yours["yours"] = true.into();
+        let own = super::proposal_prompt(&yours).unwrap();
+        assert!(own.lines().any(|line| line == "LokiSigner — you proposed this payment as member 1."), "{own}");
+        assert!(own.contains("Amount: 40000000 zatoshis\n") && matches!(super::approval_answer("40000000", &yours), Some(ApprovalAnswer::Approve)));
+        assert!(super::proposal_prompt(&serde_json::json!({ "amount_zat": 1 })).is_none(), "an incomplete request asks nothing");
+        assert!(matches!(super::terminal_proposal("not json"), ApprovalAnswer::Timeout), "an unreadable request stays pending");
     }
 
     #[test]

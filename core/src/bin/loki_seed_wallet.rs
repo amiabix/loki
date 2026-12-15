@@ -1,7 +1,3 @@
-//! Reference regtest wallet for proving control of a ZIP 32 Orchard account.
-//! This is a wallet-side adapter, not an API that an arbitrary Zcash wallet exposes.
-// shortcut: custom RedPallas account proof is regtest only; replace with a reviewed wallet signing capability before custody.
-
 use std::{
     env, fs,
     path::Path,
@@ -11,17 +7,14 @@ use std::{
 
 use bip39::{Language, Mnemonic};
 use blake2b_simd::Params;
-use group::ff::Field;
 use loki_poc::{setup_transport::Identity, state::MemberDir};
 use orchard::keys::{SpendAuthorizingKey, SpendingKey};
-use pasta_curves::pallas;
 use rand_zp::rand_core::UnwrapErr;
 use rand_zp::rngs::SysRng;
-use reddsa_frost::{orchard::SpendAuth, Signature, VerificationKey};
+use reddsa::{orchard::SpendAuth, Signature, VerificationKey};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-// The unique canonical encoding of the Pallas identity.
 const PALLAS_IDENTITY: [u8; 32] = [0; 32];
 
 fn now() -> Result<u64, String> {
@@ -76,7 +69,6 @@ fn verify(challenge: &Value, proof: &Value) -> Result<[u8; 32], String> {
     let ak = bytes::<32>(proof, "account_ak")?;
     let key =
         VerificationKey::<SpendAuth>::try_from(ak).map_err(|_| "invalid Orchard account key")?;
-    // RedDSA accepts the identity, but it cannot prove control of an account.
     if ak == PALLAS_IDENTITY {
         return Err("Orchard account key is the identity; see README.md for rebind steps".into());
     }
@@ -120,8 +112,9 @@ fn prove(args: &[String]) -> Result<(), String> {
     let spending =
         SpendingKey::from_zip32_seed(&seed[..], 1, zip32::AccountId::try_from(0).unwrap())
             .map_err(|e| format!("ZIP 32 account: {e:?}"))?;
-    let signer = SpendAuthorizingKey::from(&spending).randomize(&pallas::Scalar::ZERO);
-    let raw_signer = reddsa_frost::SigningKey::<SpendAuth>::try_from(<[u8; 32]>::from(&signer))
+    let signer = SpendAuthorizingKey::from(&spending)
+        .randomize(&orchard::primitives::redpallas::SpendAuthRandomizer::from_bytes([0; 32]).unwrap());
+    let raw_signer = reddsa::SigningKey::<SpendAuth>::try_from(<[u8; 32]>::from(&signer))
         .map_err(|_| "invalid Orchard signing scalar")?;
     let key = VerificationKey::<SpendAuth>::from(&raw_signer);
     let ak: [u8; 32] = key.into();

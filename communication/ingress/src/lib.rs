@@ -19,6 +19,8 @@ use tokio::{
 
 const MAX_CONNECTIONS: usize = 128;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(30);
 
 pub async fn serve(mut listener: TcpListener, app: Router, shutdown: impl Future<Output = ()>) {
     tokio::pin!(shutdown);
@@ -27,7 +29,7 @@ pub async fn serve(mut listener: TcpListener, app: Router, shutdown: impl Future
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
-        .max_header_size(16 * 1024);
+        .max_header_size(MAX_HEADER_BYTES);
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -51,13 +53,12 @@ pub async fn serve(mut listener: TcpListener, app: Router, shutdown: impl Future
     }
     drop(listener);
     drop(stop);
-    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+    let _ = tokio::time::timeout(SHUTDOWN_DRAIN, async {
         while connections.join_next().await.is_some() {}
     })
     .await;
 }
 
-/// Count only outstanding work, by actual socket peer (never forwarded headers).
 #[derive(Clone)]
 pub struct PeerGate {
     total: Arc<Semaphore>,

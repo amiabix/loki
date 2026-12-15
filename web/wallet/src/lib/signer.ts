@@ -1,71 +1,39 @@
 "use client";
 
-// ─────────────────────────────────────────────────────────────────────────────
-// The wallet's seam to the in-browser signer.
-//
-// The signer (the Rust FROST core compiled to wasm, in a Web Worker, its share sealed in
-// OPFS) runs on its OWN origin — core/loki-signer-wasm/serve.mjs — embedded here in an iframe.
-// This page never holds the share, never runs the passkey PRF ceremony and never sees the
-// passphrase: those happen on the signer-origin page, which also shows the roster code and
-// every payment for the member to confirm. This file only exchanges public data with it over
-// postMessage. The in-memory mock below exists for SSR and Node tests only; a browser build
-// never falls back to it.
-// ─────────────────────────────────────────────────────────────────────────────
-
 import type { Payment, PaymentSession } from "./types";
+import { boundedJson } from "./bounded-json.ts";
 
 export class ApiError extends Error {
   status: number;
   constructor(message: string, status: number) { super(message); this.status = status; }
 }
 
-/** Thrown for member paths the in-browser signer does not serve. */
 export class SignerPending extends ApiError {
   constructor(path: string) { super(`the in-browser signer does not serve "${path}"`, 501); }
 }
 
-/** Custody tiers, all backed by the same `SecureElement` trait (definition §2.B). */
 export type CustodyMethod = "platform" | "roaming" | "passphrase";
-/** The custody secret itself (passphrase or passkey) is entered on the signer origin. */
 export interface CreateSignerOpts { name: string; method: CustodyMethod }
 export interface UnlockOpts { method: CustodyMethod }
 export interface SignerSession { slot?: number; profile: { id: string; name: string }; persisted?: boolean | null }
-/** A public-roster member, as the coordinator's `/api/members` returns it. */
 export interface EnrolledMember { slot: number; signing_pubkey: string; relay_pubkey: string; advertise_url: string }
 
-/**
- * The signer contract. `request` is the in-process equivalent of the old member HTTP API,
- * dispatched to the signer origin for the paths it serves (status, lock, join, pending, address,
- * payment-review, payment-approve); other paths throw `SignerPending`.
- */
 export interface SignerModule {
-  /** True once a share is sealed in this browser → Unlock, not Create. */
   hasSigner(): Promise<boolean>;
-  /** Generate + seal a new share under the chosen custody backend (entered on the signer origin). */
   createSigner(opts: CreateSignerOpts): Promise<SignerSession>;
   /** Open the sealed share (Touch/Face ID, security key, phone, or passphrase, on the signer origin). */
   unlock(opts: UnlockOpts): Promise<SignerSession>;
-  /** Drop the in-memory share; the session ends. */
   lock(): Promise<void>;
-  /** Register this signer into this coordinator's public roster (frostd-only, no advertise_url)
-   *  and return the allocated member — its `slot` is the DKG slot. */
   enroll(coordinatorOrigin?: string): Promise<EnrolledMember>;
-  /** In-process member call — the old per-member HTTP, now dispatched to the signer. */
   request<T = unknown>(path: string, body?: unknown): Promise<T>;
 }
 
-/** One vault's setup phase for `status?vault=` (the wallet's setup screen). The browser signer's
- *  `join` resolves only once its vault is active, so any vault it does not report active is
- *  still creating keys. */
 export function browserVaultStatus(vaults: { vault: string; active: boolean }[] | undefined, vault: string): { phase: "active" | "creating_keys" } {
   return { phase: vaults?.some((v) => v.vault === vault && v.active) ? "active" : "creating_keys" };
 }
 
-/** One transaction observed in the configured provider's compact blocks. */
 export type ChainTx = { txid: string; height: number; received_zat: number; change_zat: number; spent_zat: number };
 
-/** The History list from the chain scan: what each transaction did to the vault. A spend shows
- *  its net outflow (amount sent plus fee); the provider reported every entry as mined. */
 export function chainPayments(history: ChainTx[]): Payment[] {
   return history.map((t) => {
     const sent = t.spent_zat > 0;
@@ -75,7 +43,6 @@ export function chainPayments(history: ChainTx[]): Payment[] {
   });
 }
 
-/** A spend reported by the configured provider identifies the attempt only if the signer checked the same txid. */
 export function chainPaymentSession(r: {
   terms: { proposer: number; recipient: string; amount_zat: number; fee_zat: number };
   signers: number[];
@@ -93,55 +60,37 @@ export function chainPaymentSession(r: {
     signatures_received: confirmed,
     txid: confirmed ? r.spent?.txid : null,
     spent_by: confirmed ? null : r.spent?.txid ?? null,
-    // The proposer supplies the signing list; only our own stored decision proves approval here.
     approvals: r.approved === true && r.slot !== undefined ? [r.slot] : [],
     approval_requested: r.approved === true,
     intent: { proposer: r.terms.proposer, signers: r.signers, recipient: r.terms.recipient, amount_zat: r.terms.amount_zat, fee_zat: r.terms.fee_zat, open_approval: true },
   };
 }
 
-// ─── the signer origin (iframe + postMessage) ────────────────────────────────
-
-/** The signer origin, fixed at build (NEXT_PUBLIC_SIGNER_ORIGIN); never overridable from the page.
- *  `next dev` defaults to the local signer server on :3002. A production build without one
- *  fails closed: every signer call rejects. */
 function signerOrigin(): string {
-  const configured = process.env.NEXT_PUBLIC_SIGNER_ORIGIN;
+  const rendered = document.head.querySelector('meta[name="loki-signer-origin"]')?.getAttribute("content");
+  const configured = rendered || process.env.NEXT_PUBLIC_SIGNER_ORIGIN;
   if (configured) return new URL(configured).origin;
   if (process.env.NODE_ENV !== "production") return "http://localhost:3002";
-  throw new ApiError("This build has no signer origin (NEXT_PUBLIC_SIGNER_ORIGIN), so the signer is unavailable", 503);
+  throw new ApiError("This deploy has no signer origin (LOKI_SIGNER_ORIGIN), so the signer is unavailable", 503);
 }
 
-const SEALED = "loki_signer_sealed"; // localStorage: a share exists in this browser (first-paint hint only)
-// Setup and signing can include several minutes of ceremony or user interaction. Chain reads
-// can also take longer on the first scan and resume from their last saved batch.
+const SEALED = "loki_signer_sealed";
+const MAX_PENDING_CALLS = 16;
+const REGISTRATION_REPLY_BYTES = 16 * 1024;
 const LONG_CALLS = new Set(["create", "unlock", "join", "verify-address", "payment-approve", "recovery-setup", "recovery-export", "restore", "remove", "chain", "payment-status"]);
 
-let grant: string | undefined;
-export function onboardingGrant(): string | undefined {
-  const { pathname, search, hash } = window.location;
-  const fragment = new URLSearchParams(hash.slice(1));
-  const supplied = fragment.get("onboarding");
-  if (supplied !== null) {
-    grant = /^[0-9a-f]{64}$/.test(supplied) ? supplied : undefined;
-    fragment.delete("onboarding");
-    window.history.replaceState(window.history.state, "", pathname + search + (fragment.size ? `#${fragment}` : ""));
-  }
-  return grant;
-}
-
-async function postJson<T>(url: string, body: unknown): Promise<T> {
-  const signal = AbortSignal.timeout(30_000);
-  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal });
-  const data = await res.json().catch(() => ({}));
+async function postJson<T>(url: string, body: unknown, signal: AbortSignal): Promise<T> {
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal, redirect: "error" });
+  const data = await boundedJson(res, REGISTRATION_REPLY_BYTES, signal).catch((error) => {
+    if (res.ok) throw error;
+    return {};
+  });
   signal.throwIfAborted();
   if (!res.ok) throw new ApiError(data.error ?? "coordinator request failed", res.status);
   return data as T;
 }
 
 function browserSigner(origin: string): SignerModule {
-  // The signer page shows its own prompts; this frame is revealed (full-window overlay) only
-  // while it asks for the member, on its {cmd:"show"} / {cmd:"hide"}.
   const frame = document.createElement("iframe");
   frame.src = `${origin}/`;
   frame.title = "Loki signer";
@@ -149,20 +98,23 @@ function browserSigner(origin: string): SignerModule {
   Object.assign(frame.style, { position: "fixed", inset: "0", width: "100%", height: "100%", border: "0", zIndex: "1000", display: "none", colorScheme: "normal" });
 
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  const lifetime = new AbortController();
   let seq = 0;
   let failure: ApiError | undefined;
+  let locking: Promise<void> | undefined;
   const { promise: loaded, resolve: ready, reject: notReady } = Promise.withResolvers<void>();
   const startup = setTimeout(() => fail(new ApiError(`The signer at ${origin} did not load. Try again.`, 503)), 15_000);
   loaded.catch(() => {});
   function fail(error: ApiError) {
     if (failure) return;
     failure = error;
+    lifetime.abort(error);
     clearTimeout(startup);
     notReady(error);
     for (const p of pending.values()) { clearTimeout(p.timer); p.reject(error); }
     pending.clear();
     window.removeEventListener("message", receive);
-    frame.remove(); // Stop the old worker and hide any prompt before a retry opens a new signer.
+    frame.remove();
     browser = undefined;
   }
   function receive(e: MessageEvent) {
@@ -183,6 +135,10 @@ function browserSigner(origin: string): SignerModule {
   async function call<T>(op: string, params?: unknown): Promise<T> {
     await loaded;
     if (failure) throw failure;
+    if (op !== "lock") {
+      if (locking) throw new ApiError("Unlock your signer", 401);
+      if (pending.size >= MAX_PENDING_CALLS) throw new ApiError("The browser signer is busy. Try again.", 429);
+    }
     const id = ++seq;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => fail(new ApiError(`The browser signer did not finish ${op}. Unlock it and try again.`, 504)),
@@ -198,41 +154,41 @@ function browserSigner(origin: string): SignerModule {
     hasSigner: async () => checkShare(await call<boolean>("has")),
     createSigner: async ({ name, method }) => opened(await call<SignerSession>("create", { name, method })),
     unlock: async ({ method }) => opened(await call<SignerSession>("unlock", { method })),
-    async lock() { await call("lock"); },
+    lock() {
+      return locking ??= call<void>("lock").finally(() => fail(new ApiError("Unlock your signer", 401)));
+    },
     async enroll(coordinatorOrigin?: string): Promise<EnrolledMember> {
-      // The signer binds its registration transcript to this wallet origin, the coordinator.
       if (coordinatorOrigin && coordinatorOrigin !== window.location.origin) {
         throw new ApiError("The signer registers only with this wallet's coordinator", 400);
       }
       const origin = window.location.origin;
-      const enrollment = await call<Record<string, string>>("enroll-begin");
-      // No advertise_url (frostd-only) and no slot (coordinator allocates).
-      const reply = await postJson<{ challenge: string; replacement_generation?: number; relay_challenge_pubkey: string }>(`${origin}/api/members/challenge`, { ...enrollment, onboarding_grant: onboardingGrant() });
-      const proof = await call<{ signature: string; replacement_authorization?: string; relay_proof: string }>("enroll-sign", reply);
-      const { member } = await postJson<{ member: EnrolledMember }>(`${origin}/api/members`, { ...enrollment, challenge: reply.challenge, ...proof });
-      grant = undefined;
-      return member;
+      // A stuck worker call counts against the same deadline as the HTTP requests.
+      const deadline = setTimeout(() => fail(new ApiError("Signer registration timed out. Unlock it and try again.", 504)), 30_000);
+      try {
+        const enrollment = await call<Record<string, string>>("enroll-begin");
+        const reply = await postJson<{ challenge: string; replacement_generation?: number; relay_challenge_pubkey: string }>(`${origin}/api/members/challenge`, enrollment, lifetime.signal);
+        const proof = await call<{ signature: string; replacement_authorization?: string; relay_proof: string }>("enroll-sign", reply);
+        const { member } = await postJson<{ member: EnrolledMember }>(`${origin}/api/members`, { ...enrollment, challenge: reply.challenge, ...proof }, lifetime.signal);
+        return member;
+      } finally {
+        clearTimeout(deadline);
+      }
     },
     async request<T>(pathAndQuery: string, body?: unknown): Promise<T> {
       const [path, query] = pathAndQuery.split("?");
-      const args = { ...Object.fromEntries(new URLSearchParams(query ?? "")), ...(body as object) } as { vault?: string; attempt?: string };
+      const args = { ...Object.fromEntries(new URLSearchParams(query ?? "")), ...(body as object) } as { vault?: string; attempt?: string; proposer?: string | number };
       if (path === "status") {
         const s = await call<{ profile: { id: string; name: string }; se: string; persisted: boolean | null; relay: string; network: "testnet" | "regtest" }>("status");
-        // The signer's own vaults (OPFS). Refused while a join/payment holds the signer; the
-        // next status poll fills them in.
         const vaults = await call<{ vault: string; active: boolean }[]>("vaults").catch(() => undefined);
         if (failure) throw failure;
         if (args.vault) return browserVaultStatus(vaults, args.vault) as T;
         return { phase: "home", network: s.network, secure_element: s.se, profile: s.profile, persisted: s.persisted, relay: s.relay, vaults } as T;
       }
       if (path === "lock") { await this.lock(); return {} as T; }
-      // Join a vault (enroll → roster → agree → session → DKG). The member confirms every member
-      // and the roster code on the signer page; the relay is the signer origin's own config.
       if (path === "join") return call<T>("join", body);
-      // Payments other members proposed: list them, read one's announced terms, and approve it.
-      // Approving opens the signer page, which checks the transaction against those terms and
-      // asks the member to confirm with a fresh passkey assertion (or the passphrase).
-      const payment = { vaultHex: args.vault, attemptHex: args.attempt };
+      const { proposer } = args;
+      const payment = { vaultHex: args.vault, attemptHex: args.attempt,
+        proposer: typeof proposer === "string" && /^[1-9]\d*$/.test(proposer) ? Number(proposer) : proposer };
       if (path === "pending") return { pending: await call("pending", payment) } as T;
       if (path === "payment-review" || path === "payment-approve") return call<T>(path, payment);
       if (path === "address") return { address: await call<string>("address", payment) } as T;
@@ -247,8 +203,6 @@ function browserSigner(origin: string): SignerModule {
         const status = await call<Parameters<typeof chainPaymentSession>[0] & { chain_trust: "provider_reported" }>("payment-status", payment);
         return { ...chainPaymentSession(status), chain_trust: status.chain_trust } as T;
       }
-      // Recovery words are shown, typed and checked on the signer page; only the opaque
-      // backup ciphertext ({backup} from recovery-export) and public results come back.
       if (path === "recovery-setup" || path === "recovery-export" || path === "recovery-status") return call<T>(path, body);
       if (path === "restore") { const r = await call<T>(path, body); try { localStorage.setItem(SEALED, "1"); } catch {} return r; }
       if (path === "manage-custody") {
@@ -261,15 +215,10 @@ function browserSigner(origin: string): SignerModule {
   };
 }
 
-// ─── mock implementation (SSR / Node tests only) ─────────────────────────────
+const SESSION = "loki_signer_session";
 
-const SESSION = "loki_signer_session"; // sessionStorage: the unlocked session
-
-/** Synchronous best-guess "a share is sealed here" for the first paint; hasSigner() confirms. */
 export function hasSignerHint(): boolean { try { return localStorage.getItem(SEALED) !== null; } catch { return false; } }
 
-/** The signer's answer to "is a share sealed here?". This (wallet) origin remembers that one was:
- *  if the signer origin's storage was since cleared (evicted), say so rather than offer Create. */
 export function checkShare(has: boolean): boolean {
   if (!has && hasSignerHint()) {
     throw new ApiError("Your signer's share is missing from this browser: its storage was cleared. Restore it from your 24 recovery words and a vault's recovery backup file.", 404);
@@ -309,8 +258,6 @@ const mockSigner: SignerModule = {
   async enroll(): Promise<EnrolledMember> { throw new SignerPending("enroll"); },
   async request<T>(path: string): Promise<T> {
     const s = session();
-    // Status is the only member call the onboarding lifecycle needs; serve it so a
-    // fresh signer reaches Home.
     if (path === "status") {
       if (!s) throw new ApiError("Unlock your signer", 401);
       return { phase: "home", network: "testnet", secure_element: s.se, profile: s.profile, vaults: [] } as T;
@@ -320,11 +267,6 @@ const mockSigner: SignerModule = {
     throw new SignerPending(path);
   },
 };
-
-// ─── dispatcher ──────────────────────────────────────────────────────────────
-// A real browser (a DOM) always gets the signer origin; only SSR and Node tests, which have no
-// DOM and no browser storage, get the mock. No probe, no silent fallback: if the signer origin
-// is missing or unreachable, signer calls fail.
 
 let browser: SignerModule | undefined;
 function impl(): SignerModule {

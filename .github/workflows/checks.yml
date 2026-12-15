@@ -23,7 +23,7 @@ jobs:
         run: |
           git ls-files -z | while IFS= read -r -d '' path; do
             case "${path##*/}" in
-              passphrase|*.passphrase|*.pass|profile.sealed|identity.sealed|share.sealed|vault.card|wallet.sqlite|wallet.sqlite-wal|wallet.sqlite-shm|wallet.sqlite-journal|.unlock-*)
+              passphrase|*.passphrase|*.pass|profile.sealed|identity.sealed|share.sealed|vault.sealed|vault.card|wallet.sqlite|wallet.sqlite-wal|wallet.sqlite-shm|wallet.sqlite-journal|.unlock-*)
                 printf 'Member secrets must not be committed: %q\n' "$path" >&2
                 exit 1
                 ;;
@@ -31,7 +31,7 @@ jobs:
           done
       - name: Check secret ignore patterns
         run: |
-          for candidate in member/passphrase member/operator.passphrase member/profile/profile.sealed member/card/vault.card member/wallet.sqlite member/wallet.sqlite-wal member/wallet.sqlite-shm member/wallet.sqlite-journal member/.unlock-test loki-state/member-1/pids loki-member-1/member.log custom/local.pass custom/member-1.pass custom/identity.sealed custom/share.sealed; do
+          for candidate in member/passphrase member/operator.passphrase member/profile/profile.sealed member/card/vault.card member/wallet.sqlite member/wallet.sqlite-wal member/wallet.sqlite-shm member/wallet.sqlite-journal member/.unlock-test loki-state/member-1/pids loki-member-1/member.log custom/local.pass custom/member-1.pass custom/identity.sealed custom/share.sealed custom/vault.sealed; do
             if ! git check-ignore -q --no-index "$candidate"; then
               printf 'Expected Git to ignore %s\n' "$candidate" >&2
               exit 1
@@ -59,38 +59,38 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.95.0 --profile minimal --target wasm32-unknown-unknown
+        run: rustup toolchain install 1.97.0 --profile minimal --target wasm32-unknown-unknown
       # The frostd tests need a live relay on loopback; this is the ZF frostd revision the
       # testnet host runs.
       - name: Start frostd
         run: |
-          cargo +1.95.0 install --locked --git https://github.com/ZcashFoundation/frost-tools --rev 53df99c2bd61f7cb60a0d1f634822a76be3799cf frostd
+          cargo +1.97.0 install --locked --git https://github.com/ZcashFoundation/frost-tools --rev 53df99c2bd61f7cb60a0d1f634822a76be3799cf frostd
           frostd -n -p 2744 > "$RUNNER_TEMP/frostd.log" 2>&1 &
       - name: Test core
         working-directory: core
         env:
           FROSTD_URL: http://127.0.0.1:2744
-        run: cargo +1.95.0 test --locked
+        run: cargo +1.97.0 test --locked
       - name: Test loki-signer-core
         working-directory: core
-        run: cargo +1.95.0 test --locked -p loki-signer-core
+        run: cargo +1.97.0 test --locked -p loki-signer-core
       - name: Build wasm signer
         working-directory: core
         env:
           RUSTFLAGS: --cfg getrandom_backend="wasm_js"
-        run: cargo +1.95.0 build --locked -p loki-signer-wasm --target wasm32-unknown-unknown
+        run: cargo +1.97.0 build --locked -p loki-signer-wasm --target wasm32-unknown-unknown
       - name: Build wasm transport
         working-directory: core/wasm-transport
         env:
           RUSTFLAGS: --cfg getrandom_backend="wasm_js"
-        run: cargo +1.95.0 build --locked --target wasm32-unknown-unknown
+        run: cargo +1.97.0 build --locked --target wasm32-unknown-unknown
 
   macos-signer:
     name: LokiSigner (macOS arm64)
     runs-on: macos-26
     timeout-minutes: 45
     env:
-      RUSTUP_TOOLCHAIN: 1.95.0
+      RUSTUP_TOOLCHAIN: 1.97.0
       DEVELOPER_DIR: /Applications/Xcode_26.1.1.app/Contents/Developer
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -159,3 +159,19 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npx tsc --noEmit
       - run: node --experimental-strip-types --test tests/*.test.mjs scripts/wallet-ui.test.mjs
+      - run: npx next build
+
+  flutter:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: 3.50.1
+      - run: flutter test

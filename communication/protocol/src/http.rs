@@ -135,7 +135,6 @@ pub fn decode_creation_result(encoded: &[u8], created: bool) -> WireResult<(Id32
     let value = decode_metadata(encoded)?;
     let f = array(&value, 5)?;
     version(&f[0])?;
-    // The HTTP status supplies creation versus retry; the CBOR array has no boolean.
     Ok((
         id32(&f[1])?,
         CreationResult {
@@ -170,6 +169,7 @@ pub enum ErrorCode {
     AdmissionLimit = 8,
     StorageUnavailable = 9,
     QuotaExhausted = 10,
+    NotEnrolled = 11,
 }
 impl TryFrom<u64> for ErrorCode {
     type Error = WireError;
@@ -185,6 +185,7 @@ impl TryFrom<u64> for ErrorCode {
             8 => Self::AdmissionLimit,
             9 => Self::StorageUnavailable,
             10 => Self::QuotaExhausted,
+            11 => Self::NotEnrolled,
             _ => return Err(WireError::Schema),
         })
     }
@@ -194,6 +195,7 @@ impl ErrorCode {
         match self {
             Self::MalformedRequest => 400,
             Self::InvalidCapability => 401,
+            Self::NotEnrolled => 403,
             Self::ObjectNotFound => 404,
             Self::Conflict | Self::CursorAhead => 409,
             Self::ObjectTooLarge => 413,
@@ -330,14 +332,6 @@ pub fn encode_namespace_control(
         uint(expires),
         uint(action as u64),
     ])
-}
-pub fn decode_setup_control(encoded: &[u8]) -> WireResult<(Vec<u8>, u64, bool)> {
-    let (creation, expires, action) = decode_namespace_control(encoded)?;
-    match action {
-        NamespaceAction::ReserveSetup => Ok((creation, expires, false)),
-        NamespaceAction::RetireSetup => Ok((creation, expires, true)),
-        _ => Err(WireError::Schema),
-    }
 }
 pub fn decode_namespace_control(encoded: &[u8]) -> WireResult<(Vec<u8>, u64, NamespaceAction)> {
     let value = decode_metadata(encoded)?;

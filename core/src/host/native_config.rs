@@ -1,15 +1,3 @@
-//! The configuration LokiSigner, the native member app, runs with on a normal launch: network,
-//! frostd, lightwalletd and the two nonce witnesses. The coordinator whose origin the member
-//! confirmed chooses them. It serves the browser signer's own values at `/api/signer-config`.
-//! LokiSigner asks only after the member confirmed that origin, shows the values before it
-//! pairs or unlocks, and saves them owner-only in the data directory, pinned to that
-//! coordinator, once the profile has unlocked. An explicit launch flag overrides its field for
-//! that launch only, and then nothing is saved. Only the native path (`loki_member_app_pair`)
-//! uses this; the headless `loki_member_app` and `LokiSigner serve` keep their flags and defaults.
-//!
-//! Nothing the coordinator sends is echoed in an error: the member reads these errors in
-//! LokiSigner's own dialogs.
-
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -18,16 +6,11 @@ use zeroize::Zeroizing;
 use super::nonce_witness::{self, WitnessConfig};
 use super::{Config, RegistrationConfig};
 
-/// One complete configuration generation, including the pinned coordinator origin.
 const SAVED: &str = "signer-config.json";
-/// Read only for profiles with the old split configuration.
 const LEGACY_WITNESSES: &str = "nonce-witnesses.json";
 const FETCH_LIMIT: usize = 65_536;
-/// The flags that override a coordinator's value for one field.
 const OVERRIDES: [&str; 4] = ["--network", "--frostd-url", "--lightwalletd-url", "--nonce-witnesses"];
 
-/// The deployment's signer configuration, as `GET <coordinator>/api/signer-config` serves it.
-/// Untrusted until [`Deployment::check`] passes.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Deployment {
@@ -56,15 +39,20 @@ enum Saved {
         witness_fingerprint: Option<String>,
     },
     Legacy { origin: String, network: String, frostd_url: String, lightwalletd_url: Option<String> },
+    Witnesses { origin: String, nonce_witnesses: [WitnessConfig; 2], witness_fingerprint: String },
 }
 
 struct SavedDeployment {
     origin: String,
     deployment: Option<Deployment>,
     witness_fingerprint: Option<String>,
+    witnesses: Option<[WitnessConfig; 2]>,
+    obsolete: bool,
 }
 
-/// What LokiSigner shows the member before it pairs or unlocks, and then runs with unchanged.
+pub(super) const PIN_CONFLICT: &str = "the saved nonce witnesses changed after this configuration was shown";
+pub(crate) const SAVED_UNSYNCED: &str = "the signer configuration was replaced, but LokiSigner couldn't confirm it is stored durably";
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeConfig {
@@ -73,40 +61,74 @@ pub struct NativeConfig {
     pub network: String,
     pub frostd_url: String,
     pub lightwalletd_url: Option<String>,
-    /// The two witness endpoints, for the member to read.
     pub nonce_witnesses: [String; 2],
-    /// Include the full selected pair in the preview/apply comparison, not just its endpoints.
     witness_config: [WitnessConfig; 2],
     pub witness_fingerprint: String,
-    pub confirm_witness_fingerprint: bool,
-    /// Fetched from `coordinator` for this launch.
+    pub witness_change: Option<WitnessChange>,
+    saved_witness_fingerprint: Option<String>,
+    pin_witnesses: Option<[WitnessConfig; 2]>,
+    pub next_witness_fingerprint: Option<String>,
     pub fetched: Option<Deployment>,
-    /// Whether the approved configuration is saved once the profile unlocks: not when a launch
-    /// flag overrides any field, because the member was then shown something else.
     pub save: bool,
 }
 
-/// The configuration approved for this launch. Witnesses are used from memory, including when
-/// selected from disk. A fresh fetch or newly confirmed saved pair is saved after unlock when
-/// there are no overrides.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WitnessChange {
+    pub saved: Option<String>,
+    pub offered: String,
+}
+
 pub struct FetchedConfig {
     origin: String,
     deployment: Deployment,
     save: bool,
+    snapshot: Option<String>,
+    changed: bool,
+    pin_witnesses: Option<[WitnessConfig; 2]>,
+    launch_witnesses: bool,
+    staged: bool,
+    #[cfg_attr(not(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop")))), allow(dead_code))]
+    watch: bool,
 }
 
 impl FetchedConfig {
     pub(super) fn witnesses(&self) -> [WitnessConfig; 2] { self.deployment.nonce_witnesses.clone() }
 
-    /// Called once the profile has unlocked, after the paired coordinator is saved.
+    pub(super) fn approved_change(&self) -> bool { self.changed }
+
+    pub(super) fn staged(&self) -> bool { self.staged }
+
+    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+    pub(crate) fn mark_staged(&mut self) { self.staged = true; }
+
     pub(super) fn save_unlocked(&self, data: &Path) -> Result<(), String> {
-        if self.save { save(data, &self.origin, &self.deployment) } else { Ok(()) }
+        if self.save { return self.commit(data, Pin::Full(&self.deployment)); }
+        match (&self.pin_witnesses, self.changed) {
+            (Some(pin), true) => self.commit(data, Pin::Witnesses(pin)),
+            _ => Ok(()),
+        }
+    }
+
+    fn commit(&self, dir: &Path, pin: Pin) -> Result<(), String> {
+        commit(dir, &self.origin, self.snapshot.as_deref(), pin, self.changed, self.launch_witnesses)
+    }
+
+    pub(super) fn save_first_use(&self, data: &Path) -> Result<(), String> {
+        self.save_first_use_in(data)
+    }
+
+    pub(super) fn save_first_use_in(&self, dir: &Path) -> Result<(), String> {
+        let pin = match &self.pin_witnesses {
+            _ if self.save => Pin::Full(&self.deployment),
+            Some(pin) => Pin::Witnesses(pin),
+            None => return Err("the coordinator supplied no nonce witness pair to pin".into()),
+        };
+        self.commit(dir, pin)
     }
 }
 
 impl NativeConfig {
-    /// The configuration a native launch with these arguments and pairing link would use.
-    /// Fetches from the coordinator for a pairing link or when the saved settings need replacing.
     pub fn preview(args: &[String], pairing_url: Option<&str>) -> Result<Self, String> {
         Self::resolve(args, pairing_url, fetch)
     }
@@ -137,8 +159,9 @@ impl NativeConfig {
 
     #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
     fn resolve_restore(args: &[String], origin: String, deployment: Deployment) -> Result<Self, String> {
-        // The coordinator slot is unknown until we open the backup and find its identity.
-        Self::merge(args, Some((origin, 0)), Some(deployment.clone()), Some(deployment), super::native_config_from_args(args)?.development_http, None)
+        let config = super::native_config_from_args(args)?;
+        let paired = paired_coordinator(&config.data, config.development_http)?.is_some();
+        Self::merge(args, Some((origin, 0)), Some(deployment.clone()), Some(deployment), config.development_http, None, paired, None)
     }
 
     #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
@@ -146,29 +169,25 @@ impl NativeConfig {
         let origin = Self::recovery_origin(args, origin)?;
         let deployment = self.fetched.clone().ok_or("missing restored profile configuration")?;
         let resolved = Self::resolve_restore(args, origin, deployment)?;
-        self.apply_resolved(config, resolved)
+        self.apply_resolved(config, resolved, args)
     }
 
-    /// The coordinator and slot a pairing link names, checked without any network request, for
-    /// the member to confirm before LokiSigner asks that coordinator for anything.
     pub fn pairing_target(args: &[String], pairing_url: &str) -> Result<(String, u32), String> {
         let config = super::native_config_from_args(args)?;
         Self::target(&config, Some(pairing_url))?.ok_or_else(|| "invalid pairing link".into())
     }
 
-    /// Run with the configuration the member saw: resolve it again from the same launch, using
-    /// the shown fetch instead of a second one. Runtime witnesses use the checked snapshot, so
-    /// subsequent file changes cannot mix them with the other settings.
     pub fn apply(self, config: &mut Config, args: &[String], pairing_url: Option<&str>) -> Result<Option<FetchedConfig>, String> {
         let shown = self.fetched.clone();
         let resolved = Self::resolve(args, pairing_url, |_| shown.ok_or_else(|| "the confirmed configuration is missing".to_string()))?;
-        self.apply_resolved(config, resolved)
+        self.apply_resolved(config, resolved, args)
     }
 
-    fn apply_resolved(self, config: &mut Config, resolved: Self) -> Result<Option<FetchedConfig>, String> {
+    fn apply_resolved(self, config: &mut Config, resolved: Self, args: &[String]) -> Result<Option<FetchedConfig>, String> {
         if resolved != self {
             return Err("the configuration changed after it was shown; open LokiSigner again".into());
         }
+        let (snapshot, changed, pin_witnesses) = (self.saved_witness_fingerprint, self.witness_change.is_some(), self.pin_witnesses);
         let deployment = Deployment {
             network: self.network, frostd_url: self.frostd_url, lightwalletd_url: self.lightwalletd_url,
             nonce_witnesses: self.witness_config,
@@ -177,21 +196,63 @@ impl NativeConfig {
         config.network = deployment.network.clone();
         config.frostd_url = deployment.frostd_url.clone();
         config.lightwalletd = deployment.lightwalletd_url.clone();
-        Ok(Some(FetchedConfig { origin: self.coordinator, deployment, save: self.save }))
+        let watch = OVERRIDES.iter().all(|name| value(args, name).is_none());
+        Ok(Some(FetchedConfig { origin: self.coordinator, deployment, save: self.save, snapshot, changed, pin_witnesses,
+            launch_witnesses: value(args, "--nonce-witnesses").is_some(), staged: false, watch }))
     }
 
     #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
     pub(crate) fn verify_witness_confirmation(&self, confirmation: Option<&str>) -> Result<(), String> {
-        if self.confirm_witness_fingerprint
-            && !confirmation.is_some_and(|code| code.eq_ignore_ascii_case(&self.witness_fingerprint))
+        let Some(change) = &self.witness_change else { return Ok(()) };
+        if change.offered != self.witness_fingerprint
+            || !confirmation.is_some_and(|code| code.eq_ignore_ascii_case(&change.offered))
         {
-            return Err("the independently verified nonce witness fingerprint does not match".into());
+            return Err("the new nonce witnesses were not approved".into());
         }
+        eprintln!("[verbose] nonce witnesses: member trusted the new pair {} (was {})", short(&change.offered),
+            change.saved.as_deref().map_or_else(|| "none saved".to_owned(), short));
+        super::native_member::emit(super::diagnostics::Event::WitnessChangeTrusted);
         Ok(())
     }
 
-    /// The pairing link's coordinator and slot, or the paired ones for an unlock. A link for a
-    /// coordinator or slot other than the paired one is refused.
+    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+    pub(crate) fn trust_witnesses(args: &[String], offered: &str) -> Result<(), String> {
+        let config = super::native_config_from_args(args)?;
+        let (data, development_http) = (&config.data, config.development_http);
+        let member = super::native_member::running_state(data).ok_or("LokiSigner was locked, so it saved nothing")?;
+        let running = member.fetched_config.as_ref().filter(|fetched| fetched.watch)
+            .ok_or("launch flags override this configuration, so LokiSigner saved nothing")?;
+        let coordinator = running.origin.clone();
+        let served = fetch(&coordinator)?;
+        served.check(development_http).map_err(|e| format!("signer configuration from {coordinator}: {e}"))?;
+        let fingerprint = nonce_witness::fingerprint(&served.nonce_witnesses);
+        if !fingerprint.eq_ignore_ascii_case(offered) {
+            eprintln!("[verbose] nonce witnesses: the coordinator now serves {}, not the approved {}", short(&fingerprint), short(offered));
+            return Err("the coordinator changed its nonce witnesses again. LokiSigner saved nothing; check with the coordinator's operator".into());
+        }
+        super::native_member::while_running(&member, || {
+            if paired_coordinator(data, development_http)?.is_none_or(|(paired, _)| paired != coordinator) {
+                return Err("this profile is no longer paired with that coordinator".into());
+            }
+            let current = nonce_witness::fingerprint(&running.deployment.nonce_witnesses);
+            match read_saved(data)? {
+                Some(Saved::Generation { origin, deployment, witness_fingerprint: Some(pin) })
+                    if origin == coordinator && deployment == running.deployment && pin == current => {},
+                _ => return Err("the saved configuration changed since this unlock. Lock and unlock LokiSigner, then review the change again".into()),
+            }
+            save(data, &coordinator, &Deployment { nonce_witnesses: served.nonce_witnesses, ..running.deployment.clone() })
+        }).map_err(|e| { eprintln!("[verbose] nonce witnesses: not saved: {e}"); e })?;
+        eprintln!("[verbose] nonce witnesses: member trusted the new pair {}; it applies at the next unlock", short(&fingerprint));
+        super::native_member::emit(super::diagnostics::Event::WitnessChangeTrusted);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+    pub(crate) fn keep_witnesses() {
+        eprintln!("[verbose] nonce witnesses: member kept the current pair");
+        super::native_member::emit(super::diagnostics::Event::WitnessChangeKept);
+    }
+
     fn target(config: &Config, pairing_url: Option<&str>) -> Result<Option<(String, u32)>, String> {
         let paired = paired_coordinator(&config.data, config.development_http)?;
         let Some(link) = pairing_url else { return Ok(paired) };
@@ -212,24 +273,28 @@ impl NativeConfig {
             if origin != coordinator { return Err(format!("the saved configuration belongs to {origin}, not {coordinator}")); }
         }
         let approved_fingerprint = saved.as_ref().and_then(|saved| saved.witness_fingerprint.as_deref());
+        let paired = paired_coordinator(data, development_http)?.is_some();
         let flag = |name: &str| value(args, name);
-        let flags_complete = ["--network", "--frostd-url", "--nonce-witnesses"].iter().all(|name| flag(name).is_some())
+        let endpoint_flags = flag("--network").is_some() && flag("--frostd-url").is_some()
             && (flag("--network").as_deref() == Some("regtest") || flag("--lightwalletd-url").is_some());
-        // Refresh obsolete settings only from the pinned coordinator, even with complete flags.
-        // Otherwise, an unlock uses saved settings, and a pairing link always fetches.
+        let flags_complete = endpoint_flags && flag("--nonce-witnesses").is_some();
         let fetched = match (&target, &saved) {
-            (Some((coordinator, _)), Some(SavedDeployment { deployment: None, .. })) => Some(fetch(coordinator)
+            (Some((coordinator, _)), Some(SavedDeployment { obsolete: true, .. })) => Some(fetch(coordinator)
                 .map_err(|_| "saved-endpoints-refresh-failed")?),
             (Some((coordinator, _)), _) if pairing_url.is_some() => Some(fetch(coordinator)?),
             (_, Some(SavedDeployment { deployment: Some(saved), .. })) =>
-                return Self::merge(args, target, Some(saved.clone()), None, development_http, approved_fingerprint),
-            (Some((coordinator, _)), None) if !flags_complete => Some(fetch(coordinator)?),
+                return Self::merge(args, target, Some(saved.clone()), None, development_http, approved_fingerprint, paired, None),
+            (Some((coordinator, _)), Some(SavedDeployment { witnesses: Some(pinned), .. })) => {
+                let fetched = if endpoint_flags { None } else { Some(fetch(coordinator)?) };
+                return Self::merge(args, target, fetched.clone(), fetched, development_http, approved_fingerprint, paired, Some(pinned.clone()));
+            }
+            (Some((coordinator, _)), _) if !flags_complete => Some(fetch(coordinator)?),
             _ => None,
         };
-        Self::merge(args, target, fetched.clone(), fetched, development_http, approved_fingerprint)
+        Self::merge(args, target, fetched.clone(), fetched, development_http, approved_fingerprint, paired, None)
     }
 
-    fn merge(args: &[String], target: Option<(String, u32)>, deployment: Option<Deployment>, fetched: Option<Deployment>, development_http: bool, approved_fingerprint: Option<&str>) -> Result<Self, String> {
+    fn merge(args: &[String], target: Option<(String, u32)>, deployment: Option<Deployment>, fetched: Option<Deployment>, development_http: bool, approved_fingerprint: Option<&str>, paired: bool, pinned: Option<[WitnessConfig; 2]>) -> Result<Self, String> {
         if let (Some(deployment), Some((coordinator, _))) = (&deployment, &target) {
             deployment.check(development_http).map_err(|e| format!("signer configuration from {coordinator}: {e}"))?;
         }
@@ -245,7 +310,11 @@ impl NativeConfig {
                 nonce_witness::check(&witnesses, development_http)?;
                 Some(witnesses)
             }
-            None => deployment.as_ref().map(|d| d.nonce_witnesses.clone()),
+            None => pinned.clone().or_else(|| deployment.as_ref().map(|d| d.nonce_witnesses.clone())),
+        };
+        let pin_witnesses = match flag("--nonce-witnesses") {
+            Some(_) => pinned.or_else(|| deployment.as_ref().map(|d| d.nonce_witnesses.clone())),
+            None => witness_config.clone(),
         };
         let mut missing = Vec::new();
         if network.is_none() { missing.push("network"); }
@@ -263,8 +332,17 @@ impl NativeConfig {
         let (coordinator, slot) = target.ok_or("this signer is not paired yet: open a pairing link from the wallet")?;
         let witness_config = witness_config.expect("missing configuration fields were checked");
         let witness_fingerprint = nonce_witness::fingerprint(&witness_config);
-        let confirm_witness_fingerprint = flag("--nonce-witnesses").is_none()
-            && approved_fingerprint != Some(witness_fingerprint.as_str());
+        let witness_change = (flag("--nonce-witnesses").is_none()
+            && approved_fingerprint != Some(witness_fingerprint.as_str())
+            && (paired || approved_fingerprint.is_some()))
+            .then(|| WitnessChange { saved: approved_fingerprint.map(str::to_owned), offered: witness_fingerprint.clone() });
+        let unsaved = approved_fingerprint != Some(witness_fingerprint.as_str());
+        let next_witness_fingerprint = match (&witness_change, approved_fingerprint) {
+            (Some(change), _) => Some(change.offered.clone()),
+            (None, Some(pin)) => Some(pin.to_owned()),
+            (None, None) if !paired => pin_witnesses.as_ref().map(nonce_witness::fingerprint),
+            (None, None) => None,
+        };
         Ok(Self {
             coordinator, slot,
             network: network.unwrap_or_default(),
@@ -273,14 +351,16 @@ impl NativeConfig {
             nonce_witnesses: witness_config.each_ref().map(|w| w.endpoint.clone()),
             witness_config,
             witness_fingerprint,
-            confirm_witness_fingerprint,
-            save: (fetched.is_some() || confirm_witness_fingerprint) && OVERRIDES.iter().all(|name| flag(name).is_none()),
+            witness_change,
+            saved_witness_fingerprint: approved_fingerprint.map(str::to_owned),
+            pin_witnesses,
+            next_witness_fingerprint,
+            save: (fetched.is_some() || unsaved) && OVERRIDES.iter().all(|name| flag(name).is_none()),
             fetched,
         })
     }
 }
 
-/// A flag's value, read the way `config_from_args` reads it.
 fn value(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
@@ -290,15 +370,11 @@ fn endpoint(url: &str, development_http: bool, what: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Remote endpoints need TLS; loopback plaintext only in an explicit development launch. The
-/// URL is shown to the member, so whitespace, control characters and non-ASCII are refused
-/// (`Url::parse` would silently drop tabs and newlines), and the error never repeats it.
 fn endpoint_has_path(url: &str, development_http: bool, what: &str) -> Result<bool, String> {
     let refused = || format!("the {what} is not a plain HTTPS URL; loopback HTTP requires --development-http");
     if !url.is_ascii() || url.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) { return Err(refused()); }
     let parsed = reqwest::Url::parse(url).map_err(|_| refused())?;
     let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    // Check the spelling shown to the member: URL parsing can normalize a path to `/`.
     let authority_and_path = url[parsed.scheme().len()..].strip_prefix("://").ok_or_else(&refused)?;
     if !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some()
         || !(parsed.scheme() == "https" || (development_http && loopback && parsed.scheme() == "http")) {
@@ -322,7 +398,6 @@ fn read_saved(data: &Path) -> Result<Option<Saved>, String> {
     serde_json::from_slice(&raw).map(Some).map_err(|e| format!("saved signer configuration: {e}"))
 }
 
-/// Keep the origin pin even when legacy paths make the saved deployment unusable.
 fn load(data: &Path, development_http: bool) -> Result<Option<SavedDeployment>, String> {
     let Some(saved) = read_saved(data)? else { return Ok(None) };
     let (origin, network, frostd_url, lightwalletd_url, witnesses, witness_fingerprint) = match saved {
@@ -330,6 +405,14 @@ fn load(data: &Path, development_http: bool) -> Result<Option<SavedDeployment>, 
             (origin, deployment.network, deployment.frostd_url, deployment.lightwalletd_url, Some(deployment.nonce_witnesses), witness_fingerprint),
         Saved::Legacy { origin, network, frostd_url, lightwalletd_url } =>
             (origin, network, frostd_url, lightwalletd_url, None, None),
+        Saved::Witnesses { origin, nonce_witnesses, witness_fingerprint } => {
+            nonce_witness::check(&nonce_witnesses, development_http).map_err(|e| format!("saved signer configuration: {e}"))?;
+            if nonce_witness::fingerprint(&nonce_witnesses) != witness_fingerprint {
+                return Err("saved signer configuration: the witness pin does not match its pair".into());
+            }
+            return Ok(Some(SavedDeployment { origin, deployment: None, witness_fingerprint: Some(witness_fingerprint),
+                witnesses: Some(nonce_witnesses), obsolete: false }));
+        }
     };
     let has_path = |url, what| endpoint_has_path(url, development_http, what).map_err(|e| format!("saved signer configuration: {e}"));
     let frostd_path = has_path(&frostd_url, "frostd URL")?;
@@ -337,7 +420,7 @@ fn load(data: &Path, development_http: bool) -> Result<Option<SavedDeployment>, 
         Some(url) => has_path(url, "lightwalletd URL")?,
         None => false,
     };
-    if frostd_path || lightwalletd_path { return Ok(Some(SavedDeployment { origin, deployment: None, witness_fingerprint })); }
+    if frostd_path || lightwalletd_path { return Ok(Some(SavedDeployment { origin, deployment: None, witness_fingerprint, witnesses: None, obsolete: true })); }
     let deployment = Deployment {
         network, frostd_url, lightwalletd_url,
         nonce_witnesses: match witnesses {
@@ -346,32 +429,68 @@ fn load(data: &Path, development_http: bool) -> Result<Option<SavedDeployment>, 
         },
     };
     deployment.check(development_http).map_err(|e| format!("saved signer configuration: {e}"))?;
-    Ok(Some(SavedDeployment { origin, deployment: Some(deployment), witness_fingerprint }))
+    Ok(Some(SavedDeployment { origin, deployment: Some(deployment), witness_fingerprint, witnesses: None, obsolete: false }))
 }
 
-/// Save a configuration for `origin`. It must be the coordinator this profile is paired with,
-/// or, before pairing completes, the one whose configuration is already saved.
 fn save(data: &Path, origin: &str, deployment: &Deployment) -> Result<(), String> {
+    save_record(data, origin, &Saved::Generation {
+        origin: origin.into(), deployment: deployment.clone(),
+        witness_fingerprint: Some(nonce_witness::fingerprint(&deployment.nonce_witnesses)),
+    })
+}
+
+fn save_record(data: &Path, origin: &str, saved: &Saved) -> Result<(), String> {
     let pinned = match paired_coordinator(data, true)? {
         Some((paired, _)) => Some(paired),
         None => read_saved(data)?.map(|saved| match saved {
-            Saved::Generation { origin, .. } | Saved::Legacy { origin, .. } => origin,
+            Saved::Generation { origin, .. } | Saved::Legacy { origin, .. } | Saved::Witnesses { origin, .. } => origin,
         }),
     };
     if pinned.as_deref().is_some_and(|pinned| pinned != origin) {
         return Err("this profile's configuration belongs to another coordinator".into());
     }
     let dir = crate::state::MemberDir::create(data, "").map_err(|e| e.to_string())?;
-    let saved = Saved::Generation {
-        origin: origin.into(), deployment: deployment.clone(),
-        witness_fingerprint: Some(nonce_witness::fingerprint(&deployment.nonce_witnesses)),
-    };
-    let bytes = Zeroizing::new(serde_json::to_vec(&saved).map_err(|e| e.to_string())?);
-    write_private(dir.path(), &bytes).map_err(|e| format!("{SAVED}: {e}"))
+    let bytes = Zeroizing::new(serde_json::to_vec(saved).map_err(|e| e.to_string())?);
+    write_private(dir.path(), &bytes)
 }
 
-/// Publish the complete owner-only record with one rename, then sync the directory entry.
-fn write_private(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
+enum Pin<'a> {
+    Full(&'a Deployment),
+    Witnesses(&'a [WitnessConfig; 2]),
+}
+
+fn commit(dir: &Path, origin: &str, snapshot: Option<&str>, pin: Pin, approved: bool, launch_witnesses: bool) -> Result<(), String> {
+    let witnesses = match &pin { Pin::Full(deployment) => &deployment.nonce_witnesses, Pin::Witnesses(witnesses) => *witnesses };
+    let fingerprint = nonce_witness::fingerprint(witnesses);
+    let (current_pin, current_deployment) = match read_saved(dir)? {
+        Some(Saved::Generation { deployment, witness_fingerprint, .. }) => (witness_fingerprint, Some(deployment)),
+        Some(Saved::Witnesses { witness_fingerprint, .. }) => (Some(witness_fingerprint), None),
+        Some(Saved::Legacy { .. }) | None => (None, None),
+    };
+    match current_pin.as_deref() {
+        None => {},
+        Some(current) if current == fingerprint => {},
+        Some(current) if approved && snapshot == Some(current) => {},
+        Some(_) if launch_witnesses => return Ok(()),
+        Some(_) => return Err(PIN_CONFLICT.into()),
+    }
+    match (pin, current_deployment) {
+        (Pin::Full(deployment), _) => save(dir, origin, deployment),
+        (Pin::Witnesses(witnesses), Some(saved)) => save(dir, origin, &Deployment { nonce_witnesses: witnesses.clone(), ..saved }),
+        (Pin::Witnesses(witnesses), None) => save_record(dir, origin, &Saved::Witnesses {
+            origin: origin.into(), nonce_witnesses: witnesses.clone(), witness_fingerprint: fingerprint,
+        }),
+    }
+}
+
+fn write_private(dir: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_private_record(dir, bytes).map_err(|e| format!("{SAVED}: {e}"))?;
+    #[cfg(unix)]
+    if std::fs::File::open(dir).and_then(|dir| dir.sync_all()).is_err() { return Err(SAVED_UNSYNCED.into()); }
+    Ok(())
+}
+
+fn write_private_record(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::{fs, io::Write};
     let tmp = dir.join(format!("{SAVED}.{}.tmp", uuid::Uuid::new_v4()));
     let mut options = fs::OpenOptions::new();
@@ -384,18 +503,48 @@ fn write_private(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(tmp);
         return Err(e);
     }
-    #[cfg(unix)]
-    fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
-/// `GET <origin>/api/signer-config`, following no redirect, with a timeout and a size limit.
-/// The caller checks what it returns. Errors name only the origin and the HTTP status: the
-/// reply's own text never reaches the member.
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+pub(super) async fn watch_witnesses(st: super::state::Shared, notice: super::LocalNotice) {
+    let Some(running) = st.fetched_config.as_ref().filter(|fetched| fetched.watch) else { return };
+    let current = nonce_witness::fingerprint(&running.deployment.nonce_witnesses);
+    let served = match fetch_async(&running.origin).await {
+        Ok(served) => served,
+        Err(e) => { eprintln!("[verbose] nonce witnesses: could not check the coordinator: {e}"); return; }
+    };
+    if let Err(e) = served.check(st.config.development_http) {
+        eprintln!("[verbose] nonce witnesses: the coordinator's configuration is invalid: {e}");
+        return;
+    }
+    let offered = nonce_witness::fingerprint(&served.nonce_witnesses);
+    if offered == current {
+        eprintln!("[verbose] nonce witnesses: unchanged ({})", short(&current));
+        return;
+    }
+    if st.is_stopping() { return; }
+    eprintln!("[verbose] nonce witnesses: the coordinator now serves {} instead of {}", short(&offered), short(&current));
+    native_event!(&st, Event::WitnessChangeNoticed);
+    notice("witness-change", &serde_json::json!({ "saved": current, "offered": offered }).to_string());
+}
+
+#[cfg(all(feature = "relay-communication", any(all(target_os = "macos", feature = "apple-enclave"), all(target_os = "linux", feature = "linux-desktop"))))]
+fn short(fingerprint: &str) -> String {
+    match (fingerprint.get(..8), fingerprint.get(fingerprint.len().saturating_sub(8)..)) {
+        (Some(head), Some(tail)) if fingerprint.len() > 16 => format!("{head}…{tail}"),
+        _ => fingerprint.to_owned(),
+    }
+}
+
 fn fetch(origin: &str) -> Result<Deployment, String> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-    runtime.block_on(async {
+    runtime.block_on(fetch_async(origin))
+}
+
+async fn fetch_async(origin: &str) -> Result<Deployment, String> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    {
         let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(15)).build().map_err(|e| e.to_string())?;
         let failed = |e: reqwest::Error| if e.is_timeout() { format!("{origin} did not answer in time") } else { format!("could not reach {origin}") };
@@ -410,7 +559,7 @@ fn fetch(origin: &str) -> Result<Deployment, String> {
             return Err(format!("{origin} did not serve a signer configuration (HTTP {})", status.as_u16()));
         }
         serde_json::from_slice(&body).map_err(|_| format!("invalid signer configuration from {origin}"))
-    })
+    }
 }
 
 #[cfg(test)]
@@ -449,8 +598,6 @@ mod tests {
         std::fs::write(data.join("paired-coordinator.json"), json!({ "origin": origin, "slot": slot }).to_string()).unwrap();
     }
 
-    /// Confirm a pairing link as the native dialog does: preview with `served`, apply, then save
-    /// as `registration::start` does once the profile has unlocked.
     fn confirm(data: &Path, origin: &str, served: Value) -> Config {
         let (args, link) = (args(data, &[]), link(origin, 7));
         let shown = NativeConfig::resolve(&args, Some(&link), |_| Ok(deployment(served))).unwrap();
@@ -468,8 +615,6 @@ mod tests {
 
     fn ok(body: Value) -> Option<(u16, String)> { Some((200, body.to_string())) }
 
-    /// A local coordinator serving `/api/signer-config`: the status and body in `reply`, or, when
-    /// it is `None`, a redirect to a path that serves a valid configuration.
     fn mock_coordinator() -> (String, Reply) {
         use axum::{http::StatusCode, response::{IntoResponse, Redirect}, routing::get, Json, Router};
         let reply: Reply = Arc::new(Mutex::new(None));
@@ -550,8 +695,6 @@ mod tests {
         assert!(!data.exists());
     }
 
-    /// The member reads these errors in LokiSigner's own alert, so nothing the coordinator sends
-    /// may appear in them: not an error body, not a field name, not a value.
     #[test]
     fn nothing_the_coordinator_sends_reaches_an_error() {
         let (origin, reply) = mock_coordinator();
@@ -576,8 +719,6 @@ mod tests {
         assert!(!data.exists());
     }
 
-    /// `Url::parse` drops tabs and newlines, so a URL that parses can still show the member
-    /// extra lines. Every endpoint shown must be exactly what it looks like.
     #[test]
     fn endpoints_with_hidden_characters_are_refused_without_being_repeated() {
         for url in ["https://frostd.example/\nCoordinator: https://wallet.good.example", "https://frostd.example/\tCoordinator: wallet.good",
@@ -594,7 +735,6 @@ mod tests {
         let data = temp("shown");
         let link = link("https://coordinator.example", 7);
         let fetch = |_: &str| -> Result<Deployment, String> { Ok(deployment(served())) };
-        // A configuration changed after it was shown is refused.
         let plain = args(&data, &[]);
         for change in [|c: &mut NativeConfig| c.frostd_url = "https://elsewhere.example".into(),
             |c: &mut NativeConfig| c.network = "regtest".into(), |c: &mut NativeConfig| c.save = !c.save] {
@@ -604,8 +744,6 @@ mod tests {
             let error = shown.apply(&mut config, &plain, Some(&link)).err().expect("a changed configuration is refused");
             assert!(error.contains("changed after it was shown"), "{error}");
         }
-        // A flag overrides its field for this launch only: the member saw the flag's value, so
-        // the coordinator's configuration is not saved.
         let flagged = args(&data, &["--frostd-url", "https://mine.example"]);
         let shown = NativeConfig::resolve(&flagged, Some(&link), fetch).unwrap();
         assert_eq!(shown.frostd_url, "https://mine.example");
@@ -618,8 +756,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
-    /// A wrong passphrase, or a first pairing that never unlocks, leaves nothing saved: the
-    /// configuration is written where the paired coordinator is, after the profile unlocks.
     #[tokio::test]
     async fn the_configuration_is_saved_only_once_the_profile_unlocks() {
         let data = temp("unlock");
@@ -635,7 +771,6 @@ mod tests {
         };
         let notice: super::super::LocalNotice = Arc::new(|_, _| true);
         let wrong = state();
-        // This launch signs with the fetched witnesses from memory, before anything is saved.
         let opened = wrong.clone();
         assert!(tokio::task::spawn_blocking(move || super::super::nonce_witness::RelayWitness::for_member(&opened, "test").is_ok()).await.unwrap());
         assert!(super::super::registration::start(&wrong, Some(Zeroizing::new("wrong passphrase".into())), Some(&notice)).await.is_err());
@@ -655,10 +790,15 @@ mod tests {
         let args = args(&data, &[]);
         let pass = "local unlock for unsaved configuration";
         crate::profile::create(&data, pass, "Member").unwrap();
+        let mut obsolete = deployment(served());
+        obsolete.frostd_url = "https://frostd.example/rpc".into();
+        std::fs::write(data.join(SAVED), serde_json::to_vec(&Saved::Generation { origin: origin.into(),
+            witness_fingerprint: Some(nonce_witness::fingerprint(&obsolete.nonce_witnesses)), deployment: obsolete }).unwrap()).unwrap();
         let shown = NativeConfig::resolve(&args, None, |_| Ok(deployment(served()))).unwrap();
         let mut config = super::super::native_config_from_args(&args).unwrap();
         let fetched_config = shown.apply(&mut config, &args, None).unwrap();
-        std::fs::create_dir(data.join(SAVED)).unwrap(); // Block the atomic rename.
+        std::fs::remove_file(data.join(SAVED)).unwrap();
+        std::fs::create_dir(data.join(SAVED)).unwrap();
         assert!(fetched_config.as_ref().unwrap().save_unlocked(&data).is_err());
         config.registration = Some(RegistrationConfig::resume(&data, false).unwrap());
         let state = Arc::new(super::super::state::AppState { fetched_config, ..super::super::state::AppState::new(config) });
@@ -685,7 +825,6 @@ mod tests {
             assert_eq!(std::fs::metadata(data.join(SAVED)).unwrap().permissions().mode() & 0o777, 0o600);
         }
 
-        // A plain unlock takes the saved values, including both witnesses, without fetching.
         let no_fetch = |_: &str| -> Result<Deployment, String> { panic!("an unlock with a saved configuration fetched") };
         let plain = args(&data, &[]);
         let shown = NativeConfig::resolve(&plain, None, no_fetch).unwrap();
@@ -696,7 +835,6 @@ mod tests {
         use crate::signing_session::NonceWitness;
         assert_eq!(witness.pins(), [([1; 32], [2; 32], [3; 32]), ([5; 32], [6; 32], [7; 32])]);
 
-        // A flag overrides its field only.
         let unlock = args(&data, &["--frostd-url", "https://mine.example"]);
         let shown = NativeConfig::resolve(&unlock, None, no_fetch).unwrap();
         assert_eq!(shown.frostd_url, "https://mine.example");
@@ -708,7 +846,6 @@ mod tests {
         let regtest = args(&data, &["--network", "regtest"]);
         assert_eq!(NativeConfig::resolve(&regtest, None, no_fetch).unwrap().network, "regtest");
 
-        // A new link for the same coordinator and slot refreshes it once the member confirms.
         let mut refreshed = served();
         refreshed["frostdUrl"] = json!("https://frostd2.example");
         confirm(&data, "https://coordinator.example", refreshed);
@@ -789,14 +926,12 @@ mod tests {
             let error = NativeConfig::resolve(&args(&data, &[]), Some(&link), fetch).err().unwrap();
             assert_eq!(error, "different-pairing");
         }
-        // A configuration claiming to be from another coordinator is refused when applied.
         let mut forged = NativeConfig::resolve(&args(&data, &[]), None, fetch).unwrap();
         forged.coordinator = "https://other.example".into();
         forged.fetched = Some(deployment(other.clone()));
         let mut config = super::super::config_from_args(&args(&data, &[])).unwrap();
         assert!(forged.apply(&mut config, &args(&data, &[]), None).is_err());
         assert!(save(&data, "https://other.example", &deployment(other.clone())).is_err());
-        // Before pairing completes, the saved configuration's origin pins it.
         std::fs::remove_file(data.join("paired-coordinator.json")).unwrap();
         let error = NativeConfig::resolve(&args(&data, &[]), Some(&link("https://other.example", 7)), fetch).err().unwrap();
         assert!(error.contains("belongs to https://coordinator.example"), "{error}");
@@ -812,13 +947,11 @@ mod tests {
         for field in ["network", "frostd URL", "lightwalletd URL", "nonce witnesses"] {
             assert!(error.contains(field), "{field}: {error}");
         }
-        // A testnet coordinator without a lightwalletd: only that is missing.
         let mut served = served();
         served["lightwalletdUrl"] = Value::Null;
         let error = NativeConfig::resolve(&args(&data, &[]), Some(&link("https://coordinator.example", 7)), |_| Ok(deployment(served.clone())))
             .err().unwrap();
         assert!(error.contains("missing its lightwalletd URL: the coordinator https://coordinator.example"), "{error}");
-        // Every field from flags, but no pairing: the signer says it is not paired.
         let witnesses = data.join("w.json");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(&witnesses, serde_json::to_vec(&served["nonceWitnesses"]).unwrap()).unwrap();

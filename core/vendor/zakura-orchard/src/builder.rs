@@ -1,32 +1,36 @@
 //! Logic for building Orchard components of transactions.
 
+#[allow(unused_imports)]
+use crate::backend::prelude::*;
+#[cfg(feature = "wallet")]
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 use core::iter;
 
-use ff::Field;
-use pasta_curves::pallas;
+use crate::backend::pallas;
 use rand::{CryptoRng, Rng, prelude::SliceRandom};
 use zcash_note_encryption::ENC_CIPHERTEXT_SIZE;
 
 use crate::{
-    Proof,
+    Proof, ProtocolVersion, ValuePool,
     address::Address,
-    bundle::{Authorization, Authorized, Bundle, BundleVersion, Flags, TxVersion},
+    bundle::{
+        Authorization, Authorized, Bundle, BundleVersion, DigestMismatch, Flags, SignatureDigests,
+        TxVersion,
+    },
     keys::{
-        FullViewingKey, OutgoingViewingKey, Scope, SpendAuthorizingKey, SpendValidatingKey,
-        SpendingKey,
+        Diversifier, FullViewingKey, OutgoingViewingKey, Scope, SpendAuthorizingKey,
+        SpendValidatingKey, SpendingKey,
     },
     note::{ExtractedNoteCommitment, Note, NoteVersion, Nullifier, Rho, TransmittedNoteCiphertext},
     note_encryption::OrchardNoteEncryption,
     primitives::redpallas::{self, Binding, SpendAuth},
-    rng_compat::RngCore06,
     tree::{Anchor, MerklePath},
     value::{self, BalanceError, NoteValue, ValueCommitTrapdoor, ValueCommitment, ValueSum},
 };
 
-#[cfg(feature = "circuit")]
+#[cfg(feature = "prover")]
 use {
     crate::{
         action::Action,
@@ -36,6 +40,16 @@ use {
 };
 
 const DEFAULT_MIN_ACTIONS: u8 = 2;
+
+fn require_proving(version: BundleVersion) -> Result<(), BuildError> {
+    if version.protocol_version().supports_proving() {
+        Ok(())
+    } else {
+        Err(BuildError::UnsupportedProtocolVersion(
+            version.protocol_version(),
+        ))
+    }
+}
 
 /// An enumeration of rules for Orchard bundle construction.
 ///
@@ -164,17 +178,33 @@ impl BundleType {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum BuildError {
+    /// New bundles cannot be constructed under this historical protocol version.
+    UnsupportedProtocolVersion(ProtocolVersion),
     /// Spends are disabled for the provided bundle type.
     SpendsDisabled,
     /// Outputs are disabled for the provided bundle type.
     OutputsDisabled,
     /// The anchor provided to this builder doesn't match the Merkle path used to add a spend.
     AnchorMismatch,
+    /// The per-signature digests describe a bundle with another number of actions.
+    SignatureDigestCount {
+        /// The number of actions in the bundle.
+        expected: usize,
+        /// The number of spend authorization digests supplied.
+        actual: usize,
+    },
+    /// The per-signature digests commit to a different value pool.
+    SignatureDigestPool {
+        /// The bundle's value pool.
+        expected: ValuePool,
+        /// The pool committed to by the digests.
+        actual: ValuePool,
+    },
     /// A bundle could not be built because required signatures were missing.
     MissingSignatures,
     /// An error occurred in the process of producing a proof for a bundle.
-    #[cfg(feature = "circuit")]
-    Proof(halo2_proofs::plonk::Error),
+    #[cfg(feature = "prover")]
+    Proof(crate::circuit::ProofError),
     /// An overflow error occurred while attempting to construct the value
     /// for a bundle.
     ValueSum(value::BalanceError),
@@ -196,9 +226,9 @@ pub enum BuildError {
     /// A coinbase bundle was requested with flags that enable spends.
     CoinbaseSpendsEnabled,
     /// The bundle's anchor is deferred to proving time, but the requested operation
-    /// needs it now: an in-memory build ([`Builder::build`]) proves immediately, which
+    /// needs it now: an in-memory build (`Builder::build`) proves immediately, which
     /// requires the real anchor and witnesses; a deferred-anchor bundle can only be
-    /// built for a PCZT ([`Builder::build_for_pczt`]).
+    /// built for a PCZT (`Builder::build_for_pczt`).
     AnchorRequired,
     /// Anchors can be deferred only for bundles of transaction formats whose txid
     /// digest — and hence every signature — excludes the bundle anchor (the V6 formats;
@@ -210,14 +240,24 @@ impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use BuildError::*;
         match self {
-            MissingSignatures => f.write_str("Required signatures were missing during build"),
-            #[cfg(feature = "circuit")]
-            Proof(halo2_proofs::plonk::Error::InvalidInstances) => f.write_str(
-                "Could not create proof: provided instances do not match the circuit, or \
-                     the cross-address restriction is not supported by the proving key's \
-                     circuit version",
+            UnsupportedProtocolVersion(version) => write!(
+                f,
+                "Orchard bundle construction is not supported for {version:?}"
             ),
-            #[cfg(feature = "circuit")]
+            BuildError::SignatureDigestPool { expected, actual } => write!(
+                f,
+                "the bundle is in {expected:?}, but the signature digests are for {actual:?}"
+            ),
+            BuildError::SignatureDigestCount { expected, actual } => write!(
+                f,
+                "The bundle has {expected} actions, but {actual} spend authorization digests were supplied"
+            ),
+            MissingSignatures => f.write_str("Required signatures were missing during build"),
+            #[cfg(feature = "prover")]
+            Proof(crate::circuit::ProofError::InvalidInput) => {
+                f.write_str("Could not create proof: provided instances do not match the circuits")
+            }
+            #[cfg(feature = "prover")]
             Proof(e) => write!(f, "Could not create proof: {e}"),
             ValueSum(_) => f.write_str("Overflow occurred during value construction"),
             InvalidExternalSignature => f.write_str("External signature was invalid"),
@@ -261,9 +301,9 @@ impl fmt::Display for BuildError {
 #[cfg(feature = "std")]
 impl std::error::Error for BuildError {}
 
-#[cfg(feature = "circuit")]
-impl From<halo2_proofs::plonk::Error> for BuildError {
-    fn from(e: halo2_proofs::plonk::Error) -> Self {
+#[cfg(feature = "prover")]
+impl From<crate::circuit::ProofError> for BuildError {
+    fn from(e: crate::circuit::ProofError) -> Self {
         BuildError::Proof(e)
     }
 }
@@ -345,7 +385,7 @@ impl fmt::Display for OutputError {
 #[cfg(feature = "std")]
 impl std::error::Error for OutputError {}
 
-/// Information about a specific note to be spent in an [`Action`].
+/// Information about a specific note to be spent in an [`Action`](crate::Action).
 #[derive(Debug)]
 pub struct SpendInfo {
     pub(crate) dummy_sk: Option<SpendingKey>,
@@ -488,20 +528,22 @@ impl SpendInfo {
     ) -> (
         Nullifier,
         SpendValidatingKey,
-        pallas::Scalar,
+        redpallas::SpendAuthRandomizer,
         redpallas::VerificationKey<SpendAuth>,
     ) {
         let nf_old = self.note.nullifier(&self.fvk);
         let ak: SpendValidatingKey = self.fvk.clone().into();
         // LOKI PATCH (B2): honour a caller-selected alpha; otherwise behave as upstream.
-        let alpha = self
-            .alpha
-            .unwrap_or_else(|| pallas::Scalar::random(&mut rng));
+        let alpha = redpallas::SpendAuthRandomizer::from_scalar(
+            self.alpha
+                .unwrap_or_else(|| pallas::Scalar::random(&mut rng)),
+        );
         let rk = ak.randomize(&alpha);
 
         (nf_old, ak, alpha, rk)
     }
 
+    #[cfg(feature = "wallet")]
     fn into_pczt(self, rng: impl Rng) -> crate::pczt::Spend {
         let (nf_old, _, alpha, rk) = self.build(rng);
 
@@ -524,7 +566,7 @@ impl SpendInfo {
     }
 }
 
-/// Information about a specific output to receive funds in an [`Action`].
+/// Information about a specific output to receive funds in an [`Action`](crate::Action).
 ///
 /// This carries a plain output to an arbitrary recipient. For wallet-controlled change,
 /// which additionally records the owning full viewing key, see [`ChangeInfo`].
@@ -596,7 +638,10 @@ impl OutputInfo {
     /// [orcharddummynotes]: https://zips.z.cash/protocol/nu5.pdf#orcharddummynotes
     pub fn dummy(note_version: NoteVersion, rng: &mut impl Rng) -> Self {
         let fvk: FullViewingKey = (&SpendingKey::random(rng)).into();
-        let recipient = fvk.address_at(0u32, Scope::External);
+        // Dummy outputs do not need a reproducible ZIP 32 address index.
+        let mut diversifier_bytes: [u8; 11] = Default::default();
+        rng.fill_bytes(&mut diversifier_bytes);
+        let recipient = fvk.address(Diversifier::from_bytes(diversifier_bytes), Scope::External);
 
         Self::new(None, recipient, NoteValue::ZERO, note_version, [0u8; 512])
     }
@@ -639,16 +684,13 @@ impl OutputInfo {
         let encrypted_note = TransmittedNoteCiphertext {
             epk_bytes: encryptor.epk().to_bytes().0,
             enc_ciphertext,
-            out_ciphertext: encryptor.encrypt_outgoing_plaintext(
-                cv_net,
-                &cmx,
-                &mut RngCore06::new(&mut rng),
-            ),
+            out_ciphertext: encryptor.encrypt_outgoing_plaintext(cv_net, &cmx, &mut rng),
         };
 
         (note, cmx, encrypted_note)
     }
 
+    #[cfg(feature = "wallet")]
     fn into_pczt(
         self,
         cv_net: &ValueCommitment,
@@ -723,7 +765,7 @@ impl ChangeInfo {
     }
 }
 
-/// Information about a specific [`Action`] we plan to build.
+/// Information about a specific [`Action`](crate::Action) we plan to build.
 #[derive(Debug)]
 struct ActionInfo {
     spend: SpendInfo,
@@ -749,15 +791,11 @@ impl ActionInfo {
     ///
     /// Defined in [Zcash Protocol Spec § 4.7.3: Sending Notes (Orchard)][orchardsend].
     ///
-    /// The circuit version must be consistent between actions in a bundle.
+    /// All actions use the current proving circuit.
     ///
     /// [orchardsend]: https://zips.z.cash/protocol/nu5.pdf#orchardsend
-    #[cfg(feature = "circuit")]
-    fn build(
-        self,
-        mut rng: impl Rng,
-        circuit_version: OrchardCircuitVersion,
-    ) -> (Action<SigningMetadata>, Circuit) {
+    #[cfg(feature = "prover")]
+    fn build(self, mut rng: impl Rng) -> (Action<SigningMetadata>, Circuit) {
         let v_net = self.value_sum();
         let cv_net = ValueCommitment::derive(v_net, self.rcv.clone());
 
@@ -767,29 +805,26 @@ impl ActionInfo {
         (
             Action::from_parts(
                 nf_old,
-                rk,
+                rk.clone(),
                 cmx,
                 encrypted_note,
                 cv_net,
                 SigningMetadata {
                     dummy_ask: self.spend.dummy_sk.as_ref().map(SpendAuthorizingKey::from),
-                    parts: SigningParts { ak, alpha },
+                    ak,
+                    alpha,
+                    rk,
                 },
             )
             .expect(
                 "rk is non-identity (α was generated randomly) and epk is a \
                  valid non-identity point by construction",
             ),
-            Circuit::from_action_context_unchecked(
-                self.spend,
-                note,
-                alpha,
-                self.rcv,
-                circuit_version,
-            ),
+            Circuit::from_action_context_unchecked(self.spend, note, alpha, self.rcv),
         )
     }
 
+    #[cfg(feature = "wallet")]
     fn build_for_pczt(self, mut rng: impl Rng) -> crate::pczt::Action {
         let v_net = self.value_sum();
         let cv_net = ValueCommitment::derive(v_net, self.rcv.clone());
@@ -808,23 +843,16 @@ impl ActionInfo {
 
 /// Type alias for an in-progress bundle that has no proofs or signatures.
 ///
-/// This is returned by [`Builder::build`].
-#[cfg(feature = "circuit")]
+/// This is returned by `Builder::build`.
+#[cfg(feature = "prover")]
 pub type UnauthorizedBundle<V> = Bundle<InProgress<Unproven, Unauthorized>, V>;
 
-#[cfg(all(test, feature = "circuit"))]
-impl crate::BenchmarkCircuitWitnesses for UnauthorizedBundle<i64> {
-    fn benchmark_circuits(&self) -> &[Circuit] {
-        &self.authorization().proof.circuits
-    }
-}
-
-/// Metadata about a bundle created by [`bundle`] or [`Builder::build`] that is not necessarily
+/// Metadata about a bundle created by `bundle` or `Builder::build` that is not necessarily
 /// recoverable from the bundle itself.
 ///
-/// This includes information about how [`Action`]s within the bundle are ordered (after
+/// This includes information about how [`Action`](crate::Action)s within the bundle are ordered (after
 /// padding and randomization) relative to the order in which spends and outputs were provided
-/// (to [`bundle`]), or the order in which [`Builder`] mutations were performed.
+/// (to `bundle`), or the order in which [`Builder`] mutations were performed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleMetadata {
     spend_indices: Vec<usize>,
@@ -844,7 +872,7 @@ impl BundleMetadata {
         Self::new(0, 0)
     }
 
-    /// Returns the index within the bundle of the [`Action`] corresponding to the `n`-th
+    /// Returns the index within the bundle of the [`Action`](crate::Action) corresponding to the `n`-th
     /// spend specified in bundle construction. If a [`Builder`] was used, this refers to
     /// the spend added by the `n`-th call to [`Builder::add_spend`].
     ///
@@ -858,12 +886,12 @@ impl BundleMetadata {
         self.spend_indices.get(n).copied()
     }
 
-    /// Returns the index within the bundle of the [`Action`] corresponding to the `n`-th
+    /// Returns the index within the bundle of the [`Action`](crate::Action) corresponding to the `n`-th
     /// requested output. Requested outputs are numbered as:
     /// * all plain outputs (in the order they were added with [`Builder::add_output`], or their
-    ///   order in the `outputs` vector passed to [`bundle`]);
+    ///   order in the `outputs` vector passed to `bundle`);
     /// * followed by all wallet-controlled change outputs (in the order they were added with
-    ///   [`Builder::add_change_output`], or their order in the `changes` vector passed to [`bundle`]).
+    ///   [`Builder::add_change_output`], or their order in the `changes` vector passed to `bundle`).
     ///
     /// For the purpose of improving indistinguishability, actions are padded and note
     /// positions are randomized when building bundles. This means that the bundle
@@ -905,7 +933,7 @@ impl Builder {
     /// given `flags`.
     ///
     /// `bundle_version` is the [`ValuePool`](crate::ValuePool) (Orchard or Ironwood) and
-    /// [`ProtocolVersion`](crate::ProtocolVersion) of the bundles created by this builder. It
+    /// [`ProtocolVersion`] of the bundles created by this builder. It
     /// influences the circuit version, the flag-byte format, and the cross-address policy, and is
     /// threaded into building, committing, and parsing. See [`BundleVersion`].
     ///
@@ -913,6 +941,8 @@ impl Builder {
     /// that a caller may restrict further.
     ///
     /// # Errors
+    ///
+    /// Returns [`BuildError::UnsupportedProtocolVersion`] for historical bundle versions.
     ///
     /// Returns [`BuildError::UnrepresentableFlags`] if `flags` cannot be encoded under
     /// `bundle_version`, or [`BuildError::CoinbaseSpendsEnabled`] if `bundle_type` is
@@ -923,6 +953,7 @@ impl Builder {
         flags: Flags,
         anchor: Anchor,
     ) -> Result<Self, BuildError> {
+        require_proving(bundle_version)?;
         if flags.to_byte(bundle_version).is_none() {
             return Err(BuildError::UnrepresentableFlags);
         }
@@ -944,12 +975,12 @@ impl Builder {
     /// spend's Merkle witness — is DEFERRED to proving time, per [ZIP 374].
     ///
     /// The bundle's `anchor` field carries the empty-tree root purely as a placeholder
-    /// ([`crate::pczt::Bundle::anchor_deferred`] reports the deferral, so a PCZT
+    /// (`crate::pczt::Bundle::anchor_deferred` reports the deferral, so a PCZT
     /// serializer emits the anchor as ABSENT), and spends are added WITHOUT witnesses via
     /// [`Self::add_spend_unwitnessed`]; the real anchor and witnesses are installed
     /// through the PCZT Updater role after signing and before proving, where the
     /// witness-to-anchor consistency check that an anchored builder performs per spend is
-    /// instead performed by the PCZT Prover role. Only [`Self::build_for_pczt`] can build
+    /// instead performed by the PCZT Prover role. Only `Self::build_for_pczt` can build
     /// the bundle: an in-memory build proves immediately, which needs the real anchor.
     ///
     /// `tx_version` is the version of the transaction the bundle will be carried by. It
@@ -971,6 +1002,7 @@ impl Builder {
         flags: Flags,
         tx_version: TxVersion,
     ) -> Result<Self, BuildError> {
+        require_proving(bundle_version)?;
         if bundle_version
             .value_pool()
             .commitment_format(tx_version)
@@ -984,12 +1016,24 @@ impl Builder {
     }
 
     /// Returns the bundle type this builder was constructed with.
-    ///
-    /// Lets callers that must predict the builder's action count (e.g. fee
-    /// calculation) read back the exact [`BundleType`] the bundle will be built
-    /// with, so the two cannot drift.
     pub fn bundle_type(&self) -> BundleType {
         self.bundle_type
+    }
+
+    /// Returns the padded number of actions for the spends, outputs, and change added so far.
+    pub fn num_actions(&self) -> Result<usize, &'static str> {
+        let outputs = self
+            .outputs
+            .len()
+            .checked_add(self.changes.len())
+            .ok_or("num_outputs + num_changes overflowed")?;
+        self.bundle_type
+            .num_actions(self.flags, self.spends.len(), outputs)
+    }
+
+    /// Returns the bundle version used to construct notes and actions.
+    pub fn bundle_version(&self) -> BundleVersion {
+        self.bundle_version
     }
 
     /// Returns the note version associated with this builder's bundle version.
@@ -999,7 +1043,7 @@ impl Builder {
 
     /// Adds a note to be spent in this transaction.
     ///
-    /// - `note` is a spendable note, obtained by trial-decrypting an [`Action`]
+    /// - `note` is a spendable note, obtained by trial-decrypting an [`Action`](crate::Action)
     ///   under the bundle's version.
     /// - `merkle_path` can be obtained using the [`incrementalmerkletree`] crate
     ///   instantiated with [`MerkleHashOrchard`].
@@ -1228,7 +1272,7 @@ impl Builder {
     /// [`Bundle::create_proof`] and [`Bundle::apply_signatures`] respectively. The proof must be
     /// created with a [`ProvingKey`] for the circuit version consistent with the builder's
     /// bundle version.
-    #[cfg(feature = "circuit")]
+    #[cfg(feature = "prover")]
     pub fn build<V: TryFrom<i64>>(
         self,
         rng: impl Rng,
@@ -1253,6 +1297,7 @@ impl Builder {
 
     /// Builds a bundle containing the given spent notes and outputs along with their
     /// metadata, for inclusion in a PCZT.
+    #[cfg(feature = "wallet")]
     pub fn build_for_pczt(
         self,
         rng: impl Rng,
@@ -1308,11 +1353,14 @@ impl Builder {
 ///
 /// # Errors
 ///
+/// Returns [`BuildError::UnsupportedProtocolVersion`] for historical bundle versions,
+/// including when no spends or outputs are supplied.
+///
 /// Returns [`BuildError::UnrepresentableFlags`] if `flags` cannot be encoded under
 /// `bundle_version`, or [`BuildError::CoinbaseSpendsEnabled`] if `bundle_type` is
 /// [`BundleType::Coinbase`] but `flags` enable spends.
 #[allow(clippy::too_many_arguments)]
-#[cfg(feature = "circuit")]
+#[cfg(feature = "prover")]
 pub fn bundle<V: TryFrom<i64>>(
     rng: impl Rng,
     bundle_type: BundleType,
@@ -1346,7 +1394,7 @@ pub fn bundle<V: TryFrom<i64>>(
     )
 }
 
-#[cfg(feature = "circuit")]
+#[cfg(feature = "prover")]
 fn finish_unauthorized_bundle<V: TryFrom<i64>, R: Rng>(
     pre_actions: Vec<ActionInfo>,
     flags: Flags,
@@ -1356,6 +1404,7 @@ fn finish_unauthorized_bundle<V: TryFrom<i64>, R: Rng>(
     anchor: Anchor,
     bundle_version: BundleVersion,
 ) -> Result<Option<(UnauthorizedBundle<V>, BundleMetadata)>, BuildError> {
+    require_proving(bundle_version)?;
     let circuit_version = bundle_version.circuit_version();
     let result_value_balance: V = i64::try_from(value_balance)
         .map_err(BuildError::ValueSum)
@@ -1371,14 +1420,12 @@ fn finish_unauthorized_bundle<V: TryFrom<i64>, R: Rng>(
         .into_bsk();
 
     // Create the actions.
-    let (actions, circuits): (Vec<_>, Vec<_>) = pre_actions
-        .into_iter()
-        .map(|a| a.build(&mut rng, circuit_version))
-        .unzip();
+    let (actions, circuits): (Vec<_>, Vec<_>) =
+        pre_actions.into_iter().map(|a| a.build(&mut rng)).unzip();
 
     // Verify that bsk and bvk are consistent.
     let bvk = (actions.iter().map(|a| a.cv_net()).sum::<ValueCommitment>()
-        - ValueCommitment::derive(value_balance, ValueCommitTrapdoor::zero()))
+        - ValueCommitment::derive_public(value_balance))
     .into_bvk();
     assert_eq!(redpallas::VerificationKey::from(&bsk), bvk);
 
@@ -1415,11 +1462,12 @@ fn build_bundle<B, R: Rng>(
     changes: Vec<ChangeInfo>,
     finisher: impl FnOnce(Vec<ActionInfo>, Flags, ValueSum, BundleMetadata, R) -> Result<B, BuildError>,
 ) -> Result<B, BuildError> {
+    require_proving(bundle_version)?;
     // Every build path funnels through here (the free `bundle` function, `Builder::build`, and
     // `Builder::build_for_pczt`), so validate the version-dependent invariants here rather than
-    // trusting each caller: the flags must be encodable under the bundle version, and a coinbase
-    // bundle must not enable spends. `Builder::new` also enforces both up front, for fail-fast
-    // construction.
+    // trusting each caller: proving must be supported, flags must be encodable under the
+    // bundle version, and a coinbase bundle must not enable spends. `Builder::new` also
+    // enforces these up front.
     if flags.to_byte(bundle_version).is_none() {
         return Err(BuildError::UnrepresentableFlags);
     }
@@ -1647,20 +1695,20 @@ impl<P: fmt::Debug, S: InProgressSignatures> Authorization for InProgress<P, S> 
 /// Marker for a bundle without a proof.
 ///
 /// This struct contains the private data needed to create a [`Proof`] for a [`Bundle`].
-#[cfg(feature = "circuit")]
+#[cfg(feature = "prover")]
 #[derive(Clone, Debug)]
 pub struct Unproven {
     circuits: Vec<Circuit>,
     circuit_version: OrchardCircuitVersion,
 }
 
-#[cfg(feature = "circuit")]
+#[cfg(feature = "prover")]
 impl<S: InProgressSignatures> InProgress<Unproven, S> {
     /// Creates the proof for this bundle.
     ///
     /// # Errors
     ///
-    /// Returns [`halo2_proofs::plonk::Error::InvalidInstances`] if any provided
+    /// Returns [`crate::circuit::ProofError::InvalidInput`] if any provided
     /// instance has `disableCrossAddress = 1` and `pk` is not an
     /// [`OrchardCircuitVersion::PostNu6_3`] proving key.
     ///
@@ -1671,12 +1719,12 @@ impl<S: InProgressSignatures> InProgress<Unproven, S> {
         pk: &ProvingKey,
         instances: &[Instance],
         rng: impl Rng,
-    ) -> Result<Proof, halo2_proofs::plonk::Error> {
+    ) -> Result<Proof, crate::circuit::ProofError> {
         Proof::create(pk, &self.proof.circuits, instances, rng)
     }
 }
 
-#[cfg(feature = "circuit")]
+#[cfg(feature = "prover")]
 impl<S: InProgressSignatures, V> Bundle<InProgress<Unproven, S>, V> {
     /// The circuit version this bundle's actions were built for, and that its proof must
     /// therefore be created against (with a matching [`ProvingKey`]).
@@ -1688,13 +1736,10 @@ impl<S: InProgressSignatures, V> Bundle<InProgress<Unproven, S>, V> {
     ///
     /// # Errors
     ///
-    /// Returns [`BuildError::Proof`] containing
-    /// [`halo2_proofs::plonk::Error::InvalidInstances`] if this bundle disables
-    /// cross-address transfers and `pk` is not an
-    /// [`OrchardCircuitVersion::PostNu6_3`] proving key.
-    ///
-    /// Also returns an error if `pk` does not match this bundle's
-    /// [`circuit_version`](Self::circuit_version), or if proof creation fails.
+    /// Returns [`BuildError::Proof`] if proof creation fails. Historical circuits or
+    /// proving keys, and keys that do not match this bundle's
+    /// [`circuit_version`](Self::circuit_version), are rejected with
+    /// [`crate::circuit::ProofError::InvalidInput`].
     pub fn create_proof(
         self,
         pk: &ProvingKey,
@@ -1719,14 +1764,38 @@ impl<S: InProgressSignatures, V> Bundle<InProgress<Unproven, S>, V> {
     }
 }
 
-/// The parts needed to sign an [`Action`].
+/// The parts needed to sign an [`Action`](crate::Action), including the digest its spend
+/// authorization signature signs.
 #[derive(Clone, Debug)]
 pub struct SigningParts {
     /// The spend validating key for this action. Used to match spend authorizing keys to
     /// actions they can create signatures for.
     ak: SpendValidatingKey,
     /// The randomization needed to derive the actual signing key for this note.
-    alpha: pallas::Scalar,
+    alpha: crate::primitives::redpallas::SpendAuthRandomizer,
+    /// The randomized verification key `ak + [alpha]G`, as stored in the action.
+    rk: redpallas::VerificationKey<SpendAuth>,
+    /// The digest that this action's spend authorization signature signs.
+    sighash: [u8; 32],
+}
+
+impl SigningParts {
+    /// Signs this action's digest with `ask`, which must be the spend authorizing key of
+    /// the note the action spends.
+    fn sign(
+        &self,
+        rng: impl CryptoRng,
+        ask: &SpendAuthorizingKey,
+    ) -> redpallas::Signature<SpendAuth> {
+        ask.randomize_with_rk(&self.alpha, &self.rk)
+            .sign(rng, &self.sighash)
+    }
+
+    /// Returns whether `signature` is this action's spend authorization signature: a
+    /// signature over this action's digest that verifies under its `rk`.
+    fn accepts(&self, signature: &redpallas::Signature<SpendAuth>) -> bool {
+        self.rk.verify(&self.sighash[..], signature).is_ok()
+    }
 }
 
 /// Marker for an unauthorized bundle with no signatures.
@@ -1739,7 +1808,7 @@ impl InProgressSignatures for Unauthorized {
     type SpendAuth = SigningMetadata;
 }
 
-/// Container for metadata needed to sign an [`Action`].
+/// Container for metadata needed to sign an [`Action`](crate::Action).
 #[derive(Clone, Debug)]
 pub struct SigningMetadata {
     /// If this action is spending a dummy note, this field holds that note's spend
@@ -1748,28 +1817,36 @@ pub struct SigningMetadata {
     /// These keys are used automatically in [`Bundle<Unauthorized>::prepare`] or
     /// [`Bundle<Unauthorized>::apply_signatures`] to sign dummy spends.
     dummy_ask: Option<SpendAuthorizingKey>,
-    parts: SigningParts,
+    /// The spend validating key for this action.
+    ak: SpendValidatingKey,
+    /// The randomization needed to derive the actual signing key for this note.
+    alpha: crate::primitives::redpallas::SpendAuthRandomizer,
+    /// The randomized verification key `ak + [alpha]G`, as stored in the action.
+    rk: redpallas::VerificationKey<SpendAuth>,
 }
 
 /// Marker for a partially-authorized bundle, in the process of being signed.
 #[derive(Debug)]
 pub struct PartiallyAuthorized {
     binding_signature: redpallas::Signature<Binding>,
-    sighash: [u8; 32],
 }
 
 impl InProgressSignatures for PartiallyAuthorized {
     type SpendAuth = MaybeSigned;
 }
 
-/// A heisen[`Signature`] for a particular [`Action`].
+/// A heisen[`Signature`] for a particular [`Action`](crate::Action).
 ///
 /// [`Signature`]: redpallas::Signature
 #[derive(Debug)]
+// One short-lived value per action while signing; carrying `rk` in
+// `SigningParts` avoids recomputing it, and boxing would change the public
+// variant type.
+#[allow(clippy::large_enum_variant)]
 pub enum MaybeSigned {
-    /// The information needed to sign this [`Action`].
+    /// The information needed to sign this [`Action`](crate::Action).
     SigningMetadata(SigningParts),
-    /// The signature for this [`Action`].
+    /// The signature for this [`Action`](crate::Action).
     Signature(redpallas::Signature<SpendAuth>),
 }
 
@@ -1783,31 +1860,66 @@ impl MaybeSigned {
 }
 
 impl<P: fmt::Debug, V> Bundle<InProgress<P, Unauthorized>, V> {
-    /// Loads the sighash into this bundle, preparing it for signing.
+    /// Loads the signature digests into this bundle, preparing it for signing.
     ///
-    /// This API ensures that all signatures are created over the same sighash.
+    /// `sighashes` supplies the digest each signature signs: a `[u8; 32]` for a bundle
+    /// of a v5 or v6 transaction, whose signatures share one digest, or
+    /// [`SignatureDigests::per_signature`] for a bundle of a v7 transaction.
+    ///
+    /// Returns [`BuildError::SignatureDigestPool`] for digests tagged with a different pool.
+    /// Returns [`BuildError::SignatureDigestCount`] if per-signature digests describe a
+    /// bundle with another number of actions.
     pub fn prepare<R: Rng + CryptoRng>(
         self,
         mut rng: R,
-        sighash: [u8; 32],
-    ) -> Bundle<InProgress<P, PartiallyAuthorized>, V> {
-        self.map_authorization(
-            &mut rng,
-            |rng, _, SigningMetadata { dummy_ask, parts }| {
+        sighashes: impl Into<SignatureDigests>,
+    ) -> Result<Bundle<InProgress<P, PartiallyAuthorized>, V>, BuildError> {
+        let digests = sighashes
+            .into()
+            .for_bundle(self.bundle_version().value_pool(), self.actions().len())
+            .map_err(|e| match e {
+                DigestMismatch::Count { expected, actual } => {
+                    BuildError::SignatureDigestCount { expected, actual }
+                }
+                DigestMismatch::Pool { expected, actual } => {
+                    BuildError::SignatureDigestPool { expected, actual }
+                }
+            })?;
+        let binding_sighash = digests.binding;
+        // `map_authorization` visits the actions in order, so each action takes the next
+        // digest. From here on an unsigned action carries its own digest.
+        let mut context = (&mut rng, digests.spend_auth.into_iter());
+        Ok(self.map_authorization(
+            &mut context,
+            |(rng, sighashes),
+             _,
+             SigningMetadata {
+                 dummy_ask,
+                 ak,
+                 alpha,
+                 rk,
+             }| {
+                let parts = SigningParts {
+                    ak,
+                    alpha,
+                    rk,
+                    sighash: sighashes
+                        .next()
+                        .expect("the digests were matched to this bundle's actions"),
+                };
                 // We can create signatures for dummy spends immediately.
-                dummy_ask
-                    .map(|ask| ask.randomize(&parts.alpha).sign(rng, &sighash))
-                    .map(MaybeSigned::Signature)
-                    .unwrap_or(MaybeSigned::SigningMetadata(parts))
+                match dummy_ask {
+                    Some(ask) => MaybeSigned::Signature(parts.sign(&mut **rng, &ask)),
+                    None => MaybeSigned::SigningMetadata(parts),
+                }
             },
-            |rng, auth| InProgress {
+            |(rng, _), auth| InProgress {
                 proof: auth.proof,
                 sigs: PartiallyAuthorized {
-                    binding_signature: auth.sigs.bsk.sign(rng, &sighash),
-                    sighash,
+                    binding_signature: auth.sigs.bsk.sign(&mut **rng, &binding_sighash),
                 },
             },
-        )
+        ))
     }
 }
 
@@ -1816,15 +1928,19 @@ impl<V> Bundle<InProgress<Proof, Unauthorized>, V> {
     ///
     /// This is a helper method that wraps [`Bundle::prepare`], [`Bundle::sign`], and
     /// [`Bundle::finalize`].
+    ///
+    /// Returns [`BuildError::SignatureDigestPool`] for digests tagged with a different pool.
+    /// Returns [`BuildError::SignatureDigestCount`] if per-signature digests describe a
+    /// bundle with another number of actions.
     pub fn apply_signatures<R: Rng + CryptoRng>(
         self,
         mut rng: R,
-        sighash: [u8; 32],
+        sighashes: impl Into<SignatureDigests>,
         signing_keys: &[SpendAuthorizingKey],
     ) -> Result<Bundle<Authorized, V>, BuildError> {
         signing_keys
             .iter()
-            .fold(self.prepare(&mut rng, sighash), |partial, ask| {
+            .fold(self.prepare(&mut rng, sighashes)?, |partial, ask| {
                 partial.sign(&mut rng, ask)
             })
             .finalize()
@@ -1839,11 +1955,9 @@ impl<P: fmt::Debug, V> Bundle<InProgress<P, PartiallyAuthorized>, V> {
         let expected_ak = ask.into();
         self.map_authorization(
             &mut rng,
-            |rng, partial, maybe| match maybe {
+            |rng, _, maybe| match maybe {
                 MaybeSigned::SigningMetadata(parts) if parts.ak == expected_ak => {
-                    MaybeSigned::Signature(
-                        ask.randomize(&parts.alpha).sign(rng, &partial.sigs.sighash),
-                    )
+                    MaybeSigned::Signature(parts.sign(rng, ask))
                 }
                 s => s,
             },
@@ -1871,17 +1985,12 @@ impl<P: fmt::Debug, V> Bundle<InProgress<P, PartiallyAuthorized>, V> {
         let mut signature_valid_for = 0usize;
         let bundle = self.map_authorization(
             &mut signature_valid_for,
-            |valid_for, partial, maybe| match maybe {
-                MaybeSigned::SigningMetadata(parts) => {
-                    let rk = parts.ak.randomize(&parts.alpha);
-                    if rk.verify(&partial.sigs.sighash[..], signature).is_ok() {
-                        *valid_for += 1;
-                        MaybeSigned::Signature(signature.clone())
-                    } else {
-                        // Signature isn't for this input.
-                        MaybeSigned::SigningMetadata(parts)
-                    }
+            |valid_for, _, maybe| match maybe {
+                MaybeSigned::SigningMetadata(parts) if parts.accepts(signature) => {
+                    *valid_for += 1;
+                    MaybeSigned::Signature(signature.clone())
                 }
+                // Already signed, or the signature isn't for this input.
                 s => s,
             },
             |_, partial| partial,
@@ -1952,13 +2061,15 @@ impl OutputView for ChangeInfo {
 }
 
 /// Generators for property testing.
-#[cfg(all(feature = "circuit", any(test, feature = "test-dependencies")))]
+#[cfg(all(feature = "prover", any(test, feature = "test-dependencies")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-dependencies")))]
 pub mod testing {
+    #[allow(unused_imports)]
+    use crate::backend::prelude::*;
     use alloc::vec::Vec;
     use core::fmt::Debug;
 
-    use incrementalmerkletree::{Hashable, Level, frontier::Frontier};
+    use incrementalmerkletree::{Hashable, Level};
     use rand::{CryptoRng, Rng as RandRng, SeedableRng, rngs::StdRng};
 
     use proptest::collection::vec;
@@ -1966,18 +2077,74 @@ pub mod testing {
 
     use crate::{
         Address, NOTE_COMMITMENT_TREE_DEPTH, Note, NoteVersion,
-        address::testing::arb_address,
         bundle::{Authorized, Bundle, BundleVersion, TxVersion},
         circuit::{OrchardCircuitVersion, ProvingKey},
         keys::{
             FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey, testing::arb_spending_key,
         },
-        note::{Nullifier, Rho, testing::arb_note},
+        note::{Nullifier, Rho},
         tree::{Anchor, MerkleHashOrchard, MerklePath},
-        value::{MAX_NOTE_VALUE, NoteValue, testing::arb_positive_note_value},
+        value::{NoteValue, testing::arb_positive_note_value},
     };
 
     use super::{Builder, BundleType};
+
+    /// Reconstructs the historical dummy inputs pinned by the Lean captures.
+    ///
+    /// Keep this fixture independent of production dummy-address sampling so
+    /// changes to the builder do not replace the independently pinned proofs.
+    #[cfg(all(test, feature = "zip32-addresses"))]
+    pub(crate) fn build_pinned_fixture_bundle(
+        rng: &mut rand_chacha::ChaCha20Rng,
+        num_actions: u8,
+    ) -> super::UnauthorizedBundle<i64> {
+        use super::{
+            ActionInfo, BundleMetadata, OutputInfo, SpendInfo, finish_unauthorized_bundle,
+        };
+        use crate::value::ValueSum;
+        use rand::prelude::SliceRandom;
+
+        let bundle_version = BundleVersion::orchard_v3();
+        let note_version = bundle_version.note_version();
+        let mut pairs = (0..num_actions)
+            .map(|_| {
+                let sk = SpendingKey::random(rng);
+                let fvk = FullViewingKey::from(&sk);
+                // Preserve the indexed recipient used by the committed historical proofs.
+                let recipient = fvk.address_at(0u32, Scope::External);
+                let rho = Rho::from_nf_old(Nullifier::dummy(rng));
+                let note = Note::new(recipient, NoteValue::ZERO, rho, note_version, &mut *rng);
+                let spend = SpendInfo {
+                    dummy_sk: Some(sk),
+                    fvk,
+                    scope: Scope::External,
+                    note,
+                    merkle_path: Some(MerklePath::dummy(rng)),
+                    alpha: None,
+                };
+                let output =
+                    OutputInfo::new(None, recipient, NoteValue::ZERO, note_version, [0; 512]);
+                (spend, output)
+            })
+            .collect::<Vec<_>>();
+        pairs.shuffle(rng);
+        let pre_actions = pairs
+            .into_iter()
+            .map(|(spend, output)| ActionInfo::new(spend, output, &mut *rng))
+            .collect();
+        finish_unauthorized_bundle(
+            pre_actions,
+            bundle_version.default_flags(),
+            ValueSum::zero(),
+            BundleMetadata::new(0, 0),
+            rng,
+            Anchor::empty_tree(),
+            bundle_version,
+        )
+        .expect("pinned zero-valued fixture inputs satisfy the bundle invariants")
+        .expect("pinned fixtures contain at least one action")
+        .0
+    }
 
     /// An intermediate type used for construction of arbitrary
     /// bundle values. This type is required because of a limitation
@@ -1996,114 +2163,136 @@ pub mod testing {
         output_amounts: Vec<(Address, NoteValue)>,
     }
 
-    fn fixed_proving_key() -> &'static ProvingKey {
+    fn current_proving_key() -> &'static ProvingKey {
         #[cfg(test)]
         {
-            crate::cached_test_keys(OrchardCircuitVersion::FixedPostNu6_2).proving_key()
+            crate::cached_test_keys(OrchardCircuitVersion::PostNu6_3).proving_key()
         }
-
         #[cfg(not(test))]
         {
             static PROVING_KEY: std::sync::OnceLock<ProvingKey> = std::sync::OnceLock::new();
-            PROVING_KEY.get_or_init(|| ProvingKey::build(OrchardCircuitVersion::FixedPostNu6_2))
+            PROVING_KEY.get_or_init(|| {
+                ProvingKey::build(OrchardCircuitVersion::PostNu6_3)
+                    .expect("current circuit supports proving")
+            })
         }
     }
 
     impl<R: RandRng + CryptoRng> ArbitraryBundleInputs<R> {
-        /// Create a bundle from the set of arbitrary bundle inputs.
         fn into_bundle<V: TryFrom<i64>>(mut self) -> Bundle<Authorized, V> {
             let fvk = FullViewingKey::from(&self.sk);
-            let bundle_version = BundleVersion::orchard_v2();
+            let version = BundleVersion::orchard_v3();
             let mut builder = Builder::new(
                 BundleType::DEFAULT,
-                bundle_version,
-                bundle_version.default_flags(),
+                version,
+                version.default_flags(),
                 self.anchor,
             )
             .unwrap();
-
-            for (note, path) in self.notes.into_iter() {
+            for (note, path) in self.notes {
                 builder.add_spend(fvk.clone(), note, path).unwrap();
             }
-
-            for (addr, value) in self.output_amounts.into_iter() {
-                let scope = fvk.scope_for_address(&addr).unwrap();
-                let ovk = fvk.to_ovk(scope);
-
+            for (addr, value) in self.output_amounts {
                 builder
-                    .add_output(Some(ovk.clone()), addr, value, [0u8; 512])
+                    .add_change_output(
+                        fvk.clone(),
+                        Some(fvk.to_ovk(Scope::Internal)),
+                        addr,
+                        value,
+                        GENERATED_MEMO,
+                    )
                     .unwrap();
             }
-
-            let pk = fixed_proving_key();
             builder
                 .build(&mut self.rng)
                 .unwrap()
                 .unwrap()
                 .0
-                .create_proof(pk, &mut self.rng)
+                .create_proof(current_proving_key(), &mut self.rng)
                 .unwrap()
                 .prepare(&mut self.rng, [0; 32])
+                .unwrap()
                 .sign(&mut self.rng, &SpendAuthorizingKey::from(&self.sk))
                 .finalize()
                 .unwrap()
         }
     }
 
+    /// Upper bound keeps generated bundles and their proofs practical for property tests.
+    const GENERATED_NOTE_LIMIT: usize = 30;
+
+    /// Zero-filled memo used for generated test bundles.
+    const GENERATED_MEMO: [u8; 512] = [0; 512];
+
+    /// Keep this regression small because every generated bundle requires a real proof.
+    #[cfg(all(test, feature = "verifier"))]
+    const PROVING_TEST_CASES: u32 = 2;
+
+    /// Generate up to two spends and changes to exercise shared witnesses and padding.
+    #[cfg(all(test, feature = "verifier"))]
+    const SMALL_GENERATED_NOTE_LIMIT: usize = 3;
+
+    /// Keep each generated total within the signed balance accepted by the builder.
+    /// Individual notes can hold u64 values, but a bundle balance must fit in i64.
+    const GENERATED_BUNDLE_VALUE_LIMIT: u64 = i64::MAX as u64;
+
     prop_compose! {
-        /// Produce a random valid Orchard bundle.
-        fn arb_bundle_inputs(sk: SpendingKey)
-        (
-            n_notes in 1usize..30,
-            n_outputs in 1..30,
+        fn arb_bundle_amounts(note_limit: usize)(
+            values in vec(arb_positive_note_value(GENERATED_BUNDLE_VALUE_LIMIT / note_limit as u64), 1..note_limit),
+            changes in vec(arb_positive_note_value(GENERATED_BUNDLE_VALUE_LIMIT / note_limit as u64), 1..note_limit),
+        ) -> (Vec<NoteValue>, Vec<NoteValue>) {
+            (values, changes)
+        }
+    }
 
-        )
-        (
-            // generate note values that we're certain won't exceed MAX_NOTE_VALUE in total
-            notes in vec(
-                arb_positive_note_value(MAX_NOTE_VALUE / n_notes as u64)
-                    .prop_flat_map(|value| arb_note(value, NoteVersion::V2)),
-                n_notes
-            ),
-            output_amounts in vec(
-                arb_address().prop_flat_map(move |a| {
-                    arb_positive_note_value(MAX_NOTE_VALUE / n_outputs as u64)
-                        .prop_map(move |v| (a, v))
-                }),
-                n_outputs as usize
-            ),
-            rng_seed in prop::array::uniform32(prop::num::u8::ANY)
+    prop_compose! {
+        fn arb_bundle_inputs(sk: SpendingKey, note_limit: usize)(
+            (values, changes) in arb_bundle_amounts(note_limit),
+            seed in any::<[u8; 32]>(),
         ) -> ArbitraryBundleInputs<StdRng> {
-            use crate::constants::MERKLE_DEPTH_ORCHARD;
-            let mut frontier = Frontier::<MerkleHashOrchard, { MERKLE_DEPTH_ORCHARD as u8 }>::empty();
-            let mut notes_and_auth_paths: Vec<(Note, MerklePath)> = Vec::new();
-
-            for note in notes.iter() {
-                let leaf = MerkleHashOrchard::from_cmx(&note.commitment().into());
-                frontier.append(leaf);
-
-                let path = frontier
-                    .witness(|addr| Some(<MerkleHashOrchard as Hashable>::empty_root(addr.level())))
-                    .ok()
-                    .flatten()
-                    .expect("we can always construct a correct Merkle path");
-                notes_and_auth_paths.push((*note, path.into()));
-            }
-
+            let recipient = FullViewingKey::from(&sk).address(crate::keys::Diversifier::from_bytes(Default::default()), Scope::Internal);
+            let (sk, notes, anchor) = shared_anchor_notes(sk, &values, NoteVersion::V2, seed);
             ArbitraryBundleInputs {
-                rng: StdRng::from_seed(rng_seed),
-                sk,
-                anchor: frontier.root().into(),
-                notes: notes_and_auth_paths,
-                output_amounts
+                rng: StdRng::from_seed(seed), sk, anchor, notes,
+                output_amounts: changes.into_iter().map(|value| (recipient, value)).collect(),
             }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn generated_bundle_balances_fit_signed_range(
+            (values, changes) in (2..=GENERATED_NOTE_LIMIT).prop_flat_map(arb_bundle_amounts),
+        ) {
+            let spends: i128 = values.iter().map(|value| i128::from(value.inner())).sum();
+            let outputs: i128 = changes.iter().map(|value| i128::from(value.inner())).sum();
+            prop_assert!(i64::try_from(spends).is_ok(), "generated spend total exceeds the signed balance range");
+            prop_assert!(i64::try_from(outputs).is_ok(), "generated output total exceeds the signed balance range");
+            prop_assert!(i64::try_from(spends - outputs).is_ok(), "generated net balance exceeds the signed balance range");
+        }
+    }
+
+    #[cfg(feature = "verifier")]
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(PROVING_TEST_CASES))]
+        #[test]
+        fn generated_restricted_bundle_proves_and_verifies(
+            inputs in arb_spending_key().prop_flat_map(|sk| arb_bundle_inputs(sk, SMALL_GENERATED_NOTE_LIMIT)),
+            batch_seed in any::<[u8; 32]>(),
+        ) {
+            let bundle = inputs.into_bundle::<i64>();
+            prop_assert_eq!(bundle.bundle_version(), BundleVersion::orchard_v3());
+            prop_assert!(bundle.verify_proof(&current_proving_key().verifying_key()).is_ok());
+            let mut batch = crate::bundle::BatchValidator::new(crate::cached_test_keys(OrchardCircuitVersion::PostNu6_3).verifying_key());
+            prop_assert!(batch.add_bundle(&bundle, [0; 32]).is_ok());
+            prop_assert!(batch.validate(StdRng::from_seed(batch_seed)));
         }
     }
 
     /// Produce an arbitrary valid Orchard bundle using a random spending key.
     pub fn arb_bundle<V: TryFrom<i64> + Debug>() -> impl Strategy<Value = Bundle<Authorized, V>> {
         arb_spending_key()
-            .prop_flat_map(arb_bundle_inputs)
+            .prop_flat_map(|sk| arb_bundle_inputs(sk, GENERATED_NOTE_LIMIT))
             .prop_map(|inputs| inputs.into_bundle::<V>())
     }
 
@@ -2111,7 +2300,7 @@ pub mod testing {
     pub fn arb_bundle_with_key<V: TryFrom<i64> + Debug>(
         k: SpendingKey,
     ) -> impl Strategy<Value = Bundle<Authorized, V>> {
-        arb_bundle_inputs(k).prop_map(|inputs| inputs.into_bundle::<V>())
+        arb_bundle_inputs(k, GENERATED_NOTE_LIMIT).prop_map(|inputs| inputs.into_bundle::<V>())
     }
 
     prop_compose! {
@@ -2131,13 +2320,94 @@ pub mod testing {
         ) -> (SpendingKey, Note, MerklePath, Anchor) {
             let mut rng = StdRng::from_seed(seed);
             let fvk = FullViewingKey::from(&sk);
-            let recipient = fvk.address_at(0u32, Scope::External);
+            let recipient = fvk.address(crate::keys::Diversifier::from_bytes(Default::default()), Scope::External);
             let rho = Rho::from_nf_old(Nullifier::dummy(&mut rng));
             let note = Note::new(recipient, value, rho, note_version, &mut rng);
             let merkle_path = MerklePath::dummy(&mut rng);
             let anchor = merkle_path.root(note.commitment().into());
             (sk, note, merkle_path, anchor)
         }
+    }
+
+    fn shared_anchor_notes(
+        sk: SpendingKey,
+        values: &[NoteValue],
+        note_version: NoteVersion,
+        seed: [u8; 32],
+    ) -> (SpendingKey, Vec<(Note, MerklePath)>, Anchor) {
+        let mut rng = StdRng::from_seed(seed);
+        let fvk = FullViewingKey::from(&sk);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
+
+        // One note per value, in order.
+        let notes: Vec<Note> = values
+            .iter()
+            .map(|&value| {
+                let rho = Rho::from_nf_old(Nullifier::dummy(&mut rng));
+                Note::new(recipient, value, rho, note_version, &mut rng)
+            })
+            .collect();
+
+        // Filled subtree roots per level: `levels[l][p]` is the root of the
+        // subtree at level `l`, position `p`. Level 0 is the leaves; each higher
+        // level combines pairs, using the empty-subtree root for a missing right
+        // sibling. Positions past `levels[l].len()` are empty.
+        let leaves: Vec<MerkleHashOrchard> = notes
+            .iter()
+            .map(|n| MerkleHashOrchard::from_cmx(&n.commitment().into()))
+            .collect();
+        let mut levels: Vec<Vec<MerkleHashOrchard>> =
+            Vec::with_capacity(NOTE_COMMITMENT_TREE_DEPTH + 1);
+        levels.push(leaves);
+        for l in 0..NOTE_COMMITMENT_TREE_DEPTH {
+            let level = Level::from(l as u8);
+            let cur = &levels[l];
+            let mut next = Vec::with_capacity(cur.len().div_ceil(2));
+            let mut p = 0;
+            while p < cur.len() {
+                let left = cur[p];
+                let right = cur
+                    .get(p + 1)
+                    .copied()
+                    .unwrap_or_else(|| MerkleHashOrchard::empty_root(level));
+                next.push(MerkleHashOrchard::combine(level, &left, &right));
+                p += 2;
+            }
+            levels.push(next);
+        }
+
+        // Each leaf's authentication path: the sibling subtree root at every
+        // level (its computed value when filled, else the empty-subtree root).
+        let witnesses: Vec<(Note, MerklePath)> = notes
+            .into_iter()
+            .enumerate()
+            .map(|(i, note)| {
+                let auth_path = core::array::from_fn(|l| {
+                    let level = Level::from(l as u8);
+                    let sibling = (i >> l) ^ 1;
+                    levels[l]
+                        .get(sibling)
+                        .copied()
+                        .unwrap_or_else(|| MerkleHashOrchard::empty_root(level))
+                });
+                (note, MerklePath::from_parts(i as u32, auth_path))
+            })
+            .collect();
+
+        // Every leaf's path yields the same root; assert it so a broken helper
+        // fails loudly rather than silently producing mismatched anchors.
+        let anchor = witnesses[0].1.root(witnesses[0].0.commitment().into());
+        for (note, path) in &witnesses {
+            assert_eq!(
+                path.root(note.commitment().into()),
+                anchor,
+                "shared-anchor witnesses inconsistent",
+            );
+        }
+        (sk, witnesses, anchor)
     }
 
     prop_compose! {
@@ -2160,76 +2430,7 @@ pub mod testing {
                 !values.is_empty(),
                 "arb_shared_anchor_notes requires at least one value",
             );
-            let mut rng = StdRng::from_seed(seed);
-            let fvk = FullViewingKey::from(&sk);
-            let recipient = fvk.address_at(0u32, Scope::External);
-
-            // One note per value, in order.
-            let notes: Vec<Note> = values
-                .iter()
-                .map(|&value| {
-                    let rho = Rho::from_nf_old(Nullifier::dummy(&mut rng));
-                    Note::new(recipient, value, rho, note_version, &mut rng)
-                })
-                .collect();
-
-            // Filled subtree roots per level: `levels[l][p]` is the root of the
-            // subtree at level `l`, position `p`. Level 0 is the leaves; each higher
-            // level combines pairs, using the empty-subtree root for a missing right
-            // sibling. Positions past `levels[l].len()` are empty.
-            let leaves: Vec<MerkleHashOrchard> = notes
-                .iter()
-                .map(|n| MerkleHashOrchard::from_cmx(&n.commitment().into()))
-                .collect();
-            let mut levels: Vec<Vec<MerkleHashOrchard>> =
-                Vec::with_capacity(NOTE_COMMITMENT_TREE_DEPTH + 1);
-            levels.push(leaves);
-            for l in 0..NOTE_COMMITMENT_TREE_DEPTH {
-                let level = Level::from(l as u8);
-                let cur = &levels[l];
-                let mut next = Vec::with_capacity(cur.len().div_ceil(2));
-                let mut p = 0;
-                while p < cur.len() {
-                    let left = cur[p];
-                    let right = cur
-                        .get(p + 1)
-                        .copied()
-                        .unwrap_or_else(|| MerkleHashOrchard::empty_root(level));
-                    next.push(MerkleHashOrchard::combine(level, &left, &right));
-                    p += 2;
-                }
-                levels.push(next);
-            }
-
-            // Each leaf's authentication path: the sibling subtree root at every
-            // level (its computed value when filled, else the empty-subtree root).
-            let witnesses: Vec<(Note, MerklePath)> = notes
-                .into_iter()
-                .enumerate()
-                .map(|(i, note)| {
-                    let auth_path = core::array::from_fn(|l| {
-                        let level = Level::from(l as u8);
-                        let sibling = (i >> l) ^ 1;
-                        levels[l]
-                            .get(sibling)
-                            .copied()
-                            .unwrap_or_else(|| MerkleHashOrchard::empty_root(level))
-                    });
-                    (note, MerklePath::from_parts(i as u32, auth_path))
-                })
-                .collect();
-
-            // Every leaf's path yields the same root; assert it so a broken helper
-            // fails loudly rather than silently producing mismatched anchors.
-            let anchor = witnesses[0].1.root(witnesses[0].0.commitment().into());
-            for (note, path) in &witnesses {
-                assert_eq!(
-                    path.root(note.commitment().into()),
-                    anchor,
-                    "shared-anchor witnesses inconsistent",
-                );
-            }
-            (sk, witnesses, anchor)
+            shared_anchor_notes(sk, &values, note_version, seed)
         }
     }
 
@@ -2253,8 +2454,10 @@ pub mod testing {
     }
 }
 
-#[cfg(all(test, feature = "circuit"))]
+#[cfg(all(test, feature = "prover"))]
 mod tests {
+    #[allow(unused_imports)]
+    use crate::backend::prelude::*;
     use proptest::prelude::*;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
@@ -2265,21 +2468,49 @@ mod tests {
     };
     use crate::{
         Address, Anchor, Note,
-        builder::{BundleType, SpendError},
-        bundle::{Authorized, Bundle, BundleVersion, Flags, TxVersion},
+        builder::BundleType,
+        bundle::{Authorized, Bundle, BundleVersion, Flags, SignatureDigests, TxVersion},
         circuit::OrchardCircuitVersion,
         constants::MERKLE_DEPTH_ORCHARD,
-        keys::{
-            FullViewingKey, PreparedIncomingViewingKey, Scope, SpendAuthorizingKey, SpendingKey,
-        },
+        keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
         note::{NoteVersion, Nullifier, Rho},
-        note_encryption::OrchardDomain,
-        pczt::{ProverError, VerifyError},
         rng_compat::OsRng,
         tree::{MerklePath, empty_roots},
         value::NoteValue,
     };
+    #[cfg(feature = "wallet")]
+    use crate::{
+        builder::SpendError,
+        keys::PreparedIncomingViewingKey,
+        note_encryption::OrchardDomain,
+        pczt::{ProverError, VerifyError},
+    };
+    #[cfg(feature = "wallet")]
     use zcash_note_encryption::try_note_decryption;
+
+    proptest! {
+        #[test]
+        fn historical_bundle_construction_is_rejected(seed in any::<[u8; 32]>()) {
+            for version in [BundleVersion::orchard_insecure_v1(), BundleVersion::orchard_v2()] {
+                let flags = version.default_flags();
+                let anchor = Anchor::empty_tree();
+                let unsupported = |e| matches!(e, BuildError::UnsupportedProtocolVersion(v) if v == version.protocol_version());
+                prop_assert!(unsupported(Builder::new(BundleType::DEFAULT, version, flags, anchor).unwrap_err()));
+                prop_assert!(unsupported(Builder::new_with_anchor_deferred(BundleType::DEFAULT, version, flags, TxVersion::V6).unwrap_err()));
+                prop_assert!(unsupported(bundle::<i64>(StdRng::from_seed(seed), BundleType::DEFAULT, version, flags, anchor, vec![], vec![], vec![]).unwrap_err()));
+
+                // Even an internally assembled builder must not bypass the shared guard.
+                let make_builder = || {
+                    let mut builder = Builder::new(BundleType::DEFAULT, BundleVersion::ironwood_v3(), flags, anchor).unwrap();
+                    builder.bundle_version = version;
+                    builder
+                };
+                prop_assert!(unsupported(make_builder().build::<i64>(StdRng::from_seed(seed)).unwrap_err()));
+                #[cfg(feature = "wallet")]
+                prop_assert!(unsupported(make_builder().build_for_pczt(StdRng::from_seed(seed)).unwrap_err()));
+            }
+        }
+    }
 
     fn note_with_path(
         rng: &mut impl Rng,
@@ -2316,6 +2547,7 @@ mod tests {
 
     proptest! {
         #[test]
+        #[cfg(feature = "wallet")]
         fn deferred_anchor_builds_for_pczt_without_witnesses(
             (sk, note, merkle_path, _anchor) in testing::arb_spendable_note(
                 NoteValue::from_raw(10_000),
@@ -2330,7 +2562,7 @@ mod tests {
             build_seed in any::<[u8; 32]>(),
         ) {
             let fvk = FullViewingKey::from(&sk);
-            let recipient = fvk.address_at(0u32, Scope::External);
+            let recipient = fvk.address(crate::keys::Diversifier::from_bytes(Default::default()), Scope::External);
             let foreign_fvk = FullViewingKey::from(&foreign_sk);
             let bundle_version = BundleVersion::orchard_v3();
 
@@ -2338,8 +2570,8 @@ mod tests {
             prop_assert!(matches!(
                 Builder::new_with_anchor_deferred(
                     BundleType::DEFAULT,
-                    BundleVersion::orchard_v2(),
-                    BundleVersion::orchard_v2().default_flags(),
+                    BundleVersion::orchard_v3(),
+                    BundleVersion::orchard_v3().default_flags(),
                     TxVersion::V5,
                 ),
                 Err(BuildError::AnchorDeferralUnsupported)
@@ -2402,12 +2634,15 @@ mod tests {
     /// An in-memory build proves against its anchor immediately, so a deferred-anchor
     /// bundle refuses it.
     #[test]
-    #[cfg(feature = "circuit")]
+    #[cfg(feature = "prover")]
     fn deferred_anchor_refuses_in_memory_build() {
         let mut rng = OsRng;
         let sk = SpendingKey::random(&mut rng);
         let fvk = FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, Scope::External);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
         let bundle_version = BundleVersion::orchard_v3();
 
         let mut builder = Builder::new_with_anchor_deferred(
@@ -2443,6 +2678,7 @@ mod tests {
         /// The PCZT Updater installs the real anchor and the spend witness that a
         /// deferred-anchor bundle is built without, closing the loop the Prover needs.
         #[test]
+        #[cfg(feature = "wallet")]
         fn deferred_anchor_updater_installs_anchor_and_witness(
             (sk, note, merkle_path, real_anchor) in testing::arb_spendable_note(
                 NoteValue::from_raw(10_000),
@@ -2452,7 +2688,7 @@ mod tests {
             build_seed in any::<[u8; 32]>(),
         ) {
             let fvk = FullViewingKey::from(&sk);
-            let recipient = fvk.address_at(0u32, Scope::External);
+            let recipient = fvk.address(crate::keys::Diversifier::from_bytes(Default::default()), Scope::External);
 
             builder.add_spend_unwitnessed(fvk.clone(), note).unwrap();
             builder
@@ -2499,8 +2735,9 @@ mod tests {
     /// The Prover refuses to prove a bundle whose anchor is still deferred: the real anchor
     /// must first be installed via the Updater (`set_anchor`).
     #[test]
+    #[cfg(feature = "wallet")]
     fn deferred_anchor_prover_rejects_uninstalled_anchor() {
-        let pk = crate::cached_test_keys(OrchardCircuitVersion::FixedPostNu6_2).proving_key();
+        let pk = crate::cached_test_keys(OrchardCircuitVersion::PostNu6_3).proving_key();
         proptest!(|(
             (sk, note, _merkle_path, _anchor) in testing::arb_spendable_note(
                 NoteValue::from_raw(10_000),
@@ -2510,7 +2747,7 @@ mod tests {
             build_seed in any::<[u8; 32]>(),
         )| {
             let fvk = FullViewingKey::from(&sk);
-            let recipient = fvk.address_at(0u32, Scope::External);
+            let recipient = fvk.address(crate::keys::Diversifier::from_bytes(Default::default()), Scope::External);
 
             builder.add_spend_unwitnessed(fvk.clone(), note).unwrap();
             builder
@@ -2635,7 +2872,10 @@ mod tests {
     ) -> Builder {
         let sk = SpendingKey::random(rng);
         let fvk = FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, Scope::External);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
 
         // Coinbase bundles must disable spends; transactional bundles use the version's defaults.
         let flags = if matches!(bundle_type, BundleType::Coinbase) {
@@ -2663,11 +2903,11 @@ mod tests {
 
     #[test]
     fn shielding_bundle() {
-        let pk = crate::cached_test_keys(OrchardCircuitVersion::FixedPostNu6_2).proving_key();
+        let pk = crate::cached_test_keys(OrchardCircuitVersion::PostNu6_3).proving_key();
         let mut rng = OsRng;
 
         let builder =
-            output_only_builder(&mut rng, BundleVersion::orchard_v2(), BundleType::DEFAULT);
+            output_only_builder(&mut rng, BundleVersion::ironwood_v3(), BundleType::DEFAULT);
         let balance: i64 = builder.value_balance().unwrap();
         assert_eq!(balance, -5000);
 
@@ -2679,6 +2919,7 @@ mod tests {
             .create_proof(pk, &mut rng)
             .unwrap()
             .prepare(rng, [0; 32])
+            .unwrap()
             .finalize()
             .unwrap();
         assert_eq!(bundle.value_balance(), &(-5000))
@@ -2778,14 +3019,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "wallet")]
     fn cross_address_disabled_builder_pairs_actions() {
         let mut rng = OsRng;
         let spend_sk = SpendingKey::random(&mut rng);
         let spend_fvk = FullViewingKey::from(&spend_sk);
-        let spend_recipient = spend_fvk.address_at(0u32, Scope::External);
+        let spend_recipient = spend_fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
         let change_sk = SpendingKey::random(&mut rng);
         let change_fvk = FullViewingKey::from(&change_sk);
-        let change_recipient = change_fvk.address_at(0u32, Scope::Internal);
+        let change_recipient = change_fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::Internal,
+        );
         let bundle_version = BundleVersion::orchard_v3();
         let (note, merkle_path, anchor) = note_with_path(
             &mut rng,
@@ -2891,12 +3139,16 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "wallet")]
     fn cross_address_disabled_spend_output_randomization_depends_on_scope() {
         fn spend_paired_output_decrypts(spend_scope: Scope) -> bool {
             let mut rng = OsRng;
             let spend_sk = SpendingKey::random(&mut rng);
             let spend_fvk = FullViewingKey::from(&spend_sk);
-            let spend_recipient = spend_fvk.address_at(0u32, spend_scope);
+            let spend_recipient = spend_fvk.address(
+                crate::keys::Diversifier::from_bytes(Default::default()),
+                spend_scope,
+            );
             let bundle_version = BundleVersion::orchard_v3();
             let (note, merkle_path, anchor) = note_with_path(
                 &mut rng,
@@ -2929,11 +3181,15 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "wallet")]
     fn cross_address_disabled_padding_pairs_dummy_addresses() {
         let mut rng = OsRng;
         let sk = SpendingKey::random(&mut rng);
         let fvk = FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, Scope::Internal);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::Internal,
+        );
         let mut builder = Builder::new(
             transactional(true),
             BundleVersion::orchard_v3(),
@@ -2975,7 +3231,10 @@ mod tests {
         let mut rng = OsRng;
         let sk = SpendingKey::random(&mut rng);
         let fvk = FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, Scope::External);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
         let bundle_version = BundleVersion::orchard_v3();
 
         assert!(matches!(
@@ -3029,7 +3288,10 @@ mod tests {
         let mut rng = OsRng;
         let sk = SpendingKey::random(&mut rng);
         let fvk = FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, Scope::Internal);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::Internal,
+        );
         let bundle_type = transactional(false);
         let bundle_version = BundleVersion::orchard_v3();
         // Under Orchard from NU6.3 onward this is spends-disabled and cross-address-disabled.
@@ -3072,7 +3334,10 @@ mod tests {
         let mut rng = OsRng;
         let sk = SpendingKey::random(&mut rng);
         let fvk = FullViewingKey::from(&sk);
-        let recipient = fvk.address_at(0u32, Scope::External);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
         let bundle_version = BundleVersion::ironwood_v3();
         let mismatched_note_version = NoteVersion::V2;
 
@@ -3161,10 +3426,15 @@ mod tests {
     fn add_change_output_validates_ownership_when_unrestricted() {
         let mut rng = OsRng;
         let fvk = FullViewingKey::from(&SpendingKey::random(&mut rng));
-        let owned = fvk.address_at(0u32, Scope::Internal);
-        let foreign =
-            FullViewingKey::from(&SpendingKey::random(&mut rng)).address_at(0u32, Scope::External);
-        let bundle_version = BundleVersion::orchard_v2();
+        let owned = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::Internal,
+        );
+        let foreign = FullViewingKey::from(&SpendingKey::random(&mut rng)).address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
+        let bundle_version = BundleVersion::ironwood_v3();
         let mut builder = Builder::new(
             BundleType::DEFAULT,
             bundle_version,
@@ -3196,7 +3466,10 @@ mod tests {
     fn add_change_output_rejects_spends_disabled_eagerly() {
         let mut rng = OsRng;
         let fvk = FullViewingKey::from(&SpendingKey::random(&mut rng));
-        let recipient = fvk.address_at(0u32, Scope::Internal);
+        let recipient = fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::Internal,
+        );
 
         // For a cross-address-disabled bundle with spends disabled and outputs enabled,
         // the change output is rejected eagerly.
@@ -3226,15 +3499,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cross_address_disabled_non_pczt_signing_flow() {
-        let mut rng = OsRng;
-        let spend_sk = SpendingKey::random(&mut rng);
-        let spend_fvk = FullViewingKey::from(&spend_sk);
-        let spend_recipient = spend_fvk.address_at(0u32, Scope::External);
-        let change_sk = SpendingKey::random(&mut rng);
-        let change_fvk = FullViewingKey::from(&change_sk);
-        let change_recipient = change_fvk.address_at(0u32, Scope::Internal);
+    /// Builds an unproven bundle of two actions that each need the signature of another
+    /// key: the spend of a note of `spend_sk`, and the spend fabricated for a change
+    /// output of `change_sk`.
+    fn spend_and_change_bundle(
+        mut rng: OsRng,
+        spend_sk: &SpendingKey,
+        change_sk: &SpendingKey,
+    ) -> Bundle<super::InProgress<super::Unproven, super::Unauthorized>, i64> {
+        let spend_fvk = FullViewingKey::from(spend_sk);
+        let spend_recipient = spend_fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
+        let change_fvk = FullViewingKey::from(change_sk);
+        let change_recipient = change_fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::Internal,
+        );
         let bundle_version = BundleVersion::orchard_v3();
         let (note, merkle_path, anchor) = note_with_path(
             &mut rng,
@@ -3253,7 +3535,7 @@ mod tests {
         builder.add_spend(spend_fvk, note, merkle_path).unwrap();
         builder
             .add_change_output(
-                change_fvk.clone(),
+                change_fvk,
                 None,
                 change_recipient,
                 NoteValue::from_raw(5_000),
@@ -3261,7 +3543,152 @@ mod tests {
             )
             .unwrap();
 
-        let bundle = builder.build::<i64>(&mut rng).unwrap().unwrap().0;
+        builder.build::<i64>(&mut rng).unwrap().unwrap().0
+    }
+
+    /// The digest the spend authorization signature at `position` signs in the
+    /// per-signature tests: distinct for every position.
+    fn position_digest(position: usize) -> [u8; 32] {
+        [u8::try_from(position).unwrap() + 1; 32]
+    }
+
+    /// The digest the binding signature signs in the per-signature tests: distinct from
+    /// every [`position_digest`].
+    const BINDING_DIGEST: [u8; 32] = [0xbb; 32];
+
+    /// Per-signature digests for a bundle with `actions` actions.
+    fn position_digests(actions: usize) -> SignatureDigests {
+        SignatureDigests::per_signature((0..actions).map(position_digest).collect(), BINDING_DIGEST)
+    }
+
+    /// A real spend signs the digest for its own position, whether its key signs in `sign`
+    /// or its signature arrives through `append_signatures`, and the binding signature
+    /// signs the binding digest. One bundle is signed twice with the two keys trading
+    /// roles, so both paths sign at both positions wherever the builder's shuffle put the
+    /// spends.
+    #[test]
+    fn real_spends_sign_the_digest_for_their_own_position() {
+        let mut rng = OsRng;
+        let sks = [SpendingKey::random(&mut rng), SpendingKey::random(&mut rng)];
+        let asks = sks.each_ref().map(SpendAuthorizingKey::from);
+
+        type Prepared = Bundle<super::InProgress<super::Unproven, super::PartiallyAuthorized>, i64>;
+        // Built once: the builder shuffles the actions, and both role orders below must
+        // sign the same arrangement.
+        let unauthorized = spend_and_change_bundle(rng, &sks[0], &sks[1]);
+        assert_eq!(unauthorized.actions().len(), asks.len());
+        let prepared = || -> Prepared {
+            unauthorized
+                .clone()
+                .prepare(rng, position_digests(asks.len()))
+                .unwrap()
+        };
+        // The position of the action that `ask` signs, with the parts to sign it.
+        let unsigned = |bundle: &Prepared, ask: &SpendAuthorizingKey| {
+            bundle
+                .actions()
+                .iter()
+                .enumerate()
+                .find_map(|(position, action)| match action.authorization() {
+                    MaybeSigned::SigningMetadata(parts) if parts.ak == ask.into() => {
+                        Some((position, parts.clone()))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        // A signature for the action that `ask` signs, made outside the bundle over the
+        // digest for `position`.
+        let external_signature = |bundle: &Prepared, ask: &SpendAuthorizingKey, position| {
+            let (_, parts) = unsigned(bundle, ask);
+            ask.randomize_with_rk(&parts.alpha, &parts.rk)
+                .sign(rng, &position_digest(position))
+        };
+
+        let mut signed_locally_at = alloc::vec::Vec::new();
+        for (local, external) in [(0, 1), (1, 0)] {
+            // A signature over another position's digest is not accepted.
+            let bundle = prepared();
+            let (local_position, _) = unsigned(&bundle, &asks[local]);
+            signed_locally_at.push(local_position);
+            let misplaced = external_signature(&bundle, &asks[external], local_position);
+            assert!(matches!(
+                bundle
+                    .sign(rng, &asks[local])
+                    .append_signatures(&[misplaced]),
+                Err(BuildError::InvalidExternalSignature)
+            ));
+
+            let bundle = prepared();
+            let (external_position, _) = unsigned(&bundle, &asks[external]);
+            let signature = external_signature(&bundle, &asks[external], external_position);
+            let bundle = bundle
+                .sign(rng, &asks[local])
+                .append_signatures(&[signature])
+                .unwrap();
+            for (position, action) in bundle.actions().iter().enumerate() {
+                let MaybeSigned::Signature(signature) = action.authorization() else {
+                    panic!("action {position} is unsigned");
+                };
+                for other in 0..asks.len() {
+                    assert_eq!(
+                        action
+                            .rk()
+                            .verify(&position_digest(other), signature)
+                            .is_ok(),
+                        other == position,
+                        "action {position} checked against the digest for position {other}"
+                    );
+                }
+            }
+
+            // The binding signature signs the binding digest, not a spend's digest.
+            let bvk = bundle.binding_validating_key();
+            let binding_signature = &bundle.authorization().sigs.binding_signature;
+            assert!(bvk.verify(&BINDING_DIGEST, binding_signature).is_ok());
+            for position in 0..asks.len() {
+                assert!(
+                    bvk.verify(&position_digest(position), binding_signature)
+                        .is_err()
+                );
+            }
+        }
+        // The two keys sit on different actions, so signing inside the bundle with each
+        // key in turn covered both positions.
+        signed_locally_at.sort_unstable();
+        assert_eq!(signed_locally_at, [0, 1]);
+    }
+
+    /// Per-signature digests for a smaller or a larger bundle are rejected before anything
+    /// is signed.
+    #[test]
+    fn prepare_rejects_digests_for_another_number_of_actions() {
+        let mut rng = OsRng;
+        let sks = [SpendingKey::random(&mut rng), SpendingKey::random(&mut rng)];
+        for supplied in [1, 3] {
+            let bundle = spend_and_change_bundle(rng, &sks[0], &sks[1]);
+            let actions = bundle.actions().len();
+            assert_ne!(actions, supplied);
+            assert!(matches!(
+                bundle.prepare(rng, position_digests(supplied)),
+                Err(BuildError::SignatureDigestCount { expected, actual })
+                    if expected == actions && actual == supplied
+            ));
+        }
+    }
+
+    #[test]
+    fn cross_address_disabled_non_pczt_signing_flow() {
+        let mut rng = OsRng;
+        let spend_sk = SpendingKey::random(&mut rng);
+        let change_sk = SpendingKey::random(&mut rng);
+        let change_fvk = FullViewingKey::from(&change_sk);
+        let change_recipient = change_fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::Internal,
+        );
+
+        let bundle = spend_and_change_bundle(rng, &spend_sk, &change_sk);
 
         fn num_unsigned<P: core::fmt::Debug>(
             bundle: &Bundle<super::InProgress<P, super::PartiallyAuthorized>, i64>,
@@ -3274,7 +3701,7 @@ mod tests {
         }
 
         // Both the real spend and the fabricated change spend require real signatures.
-        let bundle = bundle.prepare(rng, [0; 32]);
+        let bundle = bundle.prepare(rng, [0; 32]).unwrap();
         assert_eq!(num_unsigned(&bundle), 2);
 
         let bundle = bundle.sign(rng, &SpendAuthorizingKey::from(&spend_sk));
@@ -3307,7 +3734,8 @@ mod tests {
             .unwrap()
             .unwrap()
             .0
-            .prepare(rng, [0; 32]);
+            .prepare(rng, [0; 32])
+            .unwrap();
         assert_eq!(bundle.actions().len(), 2);
         assert_eq!(num_unsigned(&bundle), 1);
 
@@ -3316,15 +3744,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "wallet")]
     fn restricted_pczt_structural_checks_reject_tampering() {
         let pk = crate::cached_test_keys(OrchardCircuitVersion::PostNu6_3).proving_key();
         let mut rng = OsRng;
         let spend_sk = SpendingKey::random(&mut rng);
         let spend_fvk = FullViewingKey::from(&spend_sk);
-        let spend_recipient = spend_fvk.address_at(0u32, Scope::External);
+        let spend_recipient = spend_fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::External,
+        );
         let change_sk = SpendingKey::random(&mut rng);
         let change_fvk = FullViewingKey::from(&change_sk);
-        let change_recipient = change_fvk.address_at(0u32, Scope::Internal);
+        let change_recipient = change_fvk.address(
+            crate::keys::Diversifier::from_bytes(Default::default()),
+            Scope::Internal,
+        );
         let bundle_version = BundleVersion::orchard_v3();
         let (note, merkle_path, anchor) = note_with_path(
             &mut rng,
@@ -3358,7 +3793,10 @@ mod tests {
         let spend_recipient = pczt_bundle.actions()[0].spend.recipient.unwrap();
         let other_recipient = loop {
             let fvk = FullViewingKey::from(&SpendingKey::random(&mut rng));
-            let recipient = fvk.address_at(0u32, Scope::External);
+            let recipient = fvk.address(
+                crate::keys::Diversifier::from_bytes(Default::default()),
+                Scope::External,
+            );
             if !spend_recipient.same_expanded_receiver(&recipient) {
                 break recipient;
             }
@@ -3376,13 +3814,7 @@ mod tests {
     }
 
     #[test]
-    fn create_proof_supports_cross_address_disabled_only_for_post_nu6_3() {
-        // A cross-address-disabled bundle can only be built under `BundleVersion::orchard_v3()`
-        // (`BundleVersion` owns the cross-address policy), which builds post-NU6.3
-        // circuits. Proving therefore requires a matching post-NU6.3 key; a pre-NU6.3 key
-        // is rejected as a circuit-version mismatch. The lower-level interlock that rejects
-        // a restricted *instance* under an unsupporting key is covered by
-        // `circuit::tests::restricted_statement_requires_supporting_key`.
+    fn create_proof_supports_restricted_current_bundle() {
         let build_restricted = |rng: &mut OsRng| {
             Builder::new(
                 transactional(true),
@@ -3398,16 +3830,16 @@ mod tests {
         };
 
         let mut rng = OsRng;
-        let pk = crate::cached_test_keys(OrchardCircuitVersion::FixedPostNu6_2).proving_key();
-        let bundle = build_restricted(&mut rng);
-        assert!(matches!(
-            bundle.create_proof(pk, &mut rng),
-            Err(BuildError::Proof(halo2_proofs::plonk::Error::Synthesis)),
-        ));
-
         let pk = crate::cached_test_keys(OrchardCircuitVersion::PostNu6_3).proving_key();
         let bundle = build_restricted(&mut rng);
         bundle.create_proof(pk, &mut rng).unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "backend-halo2", feature = "prover"))]
+impl crate::BenchmarkCircuitWitnesses for UnauthorizedBundle<i64> {
+    fn benchmark_circuits(&self) -> &[Circuit] {
+        &self.authorization().proof.circuits
     }
 }
 
@@ -3425,8 +3857,7 @@ mod loki_b2_alpha {
         tree::MerklePath,
         value::NoteValue,
     };
-    use ff::Field;
-    use pasta_curves::pallas;
+    use crate::backend::{pallas, prelude::*};
     use rand::{rand_core::UnwrapErr, rngs::SysRng};
 
     fn fixture() -> (FullViewingKey, Note, MerklePath, UnwrapErr<SysRng>) {
@@ -3462,10 +3893,10 @@ mod loki_b2_alpha {
 
         let (_nf, ak, used_alpha, rk) = spend.build(&mut rng);
 
-        assert_eq!(used_alpha, alpha, "build() must use the alpha we chose");
+        assert_eq!(used_alpha.to_bytes(), alpha.to_repr(), "build() must use the alpha we chose");
         assert_eq!(
             <[u8; 32]>::from(&rk),
-            <[u8; 32]>::from(&ak.randomize(&alpha)),
+            <[u8; 32]>::from(&ak.randomize(&used_alpha)),
             "rk must equal ak randomized by that alpha"
         );
     }

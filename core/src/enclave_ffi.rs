@@ -10,13 +10,11 @@
 #[cfg(target_os = "macos")]
 use crate::signer::{secure_element::SealedShare, secure_element_apple::AppleSecureElement};
 
-/// Returns 0 on success; small nonzero codes mark which step failed.
 #[cfg(target_os = "macos")]
 #[no_mangle]
 pub extern "C" fn loki_signer_enclave_selftest() -> i32 {
     let tag = b"cash.loki.signer.share.v1";
 
-    // Wallet init: open the persistent Enclave KEK and seal the member's share under it.
     let se = match AppleSecureElement::create_persistent(tag, None) {
         Ok(s) => s,
         Err(_) => return 1,
@@ -30,7 +28,6 @@ pub extern "C" fn loki_signer_enclave_selftest() -> i32 {
     drop(sealed);
     drop(se);
 
-    // Next launch: reopen the SAME Enclave key by tag and unseal the share.
     let se2 = match AppleSecureElement::open_persistent(tag, None) {
         Ok(s) => s,
         Err(_) => return 3,
@@ -91,6 +88,17 @@ pub extern "C" fn loki_signer_enclave_dkg_member_selftest() -> i32 {
 #[no_mangle]
 pub extern "C" fn loki_member_app_serve() -> i32 {
     let args: Vec<String> = std::env::args().skip(2).collect();
+    if let Err(e) = crate::host::config_from_args(&args) {
+        eprintln!("serve config: {e}");
+        return 2;
+    }
+    let args = match crate::host::native_locked_args(&args) {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("serve: {e}");
+            return 2;
+        }
+    };
     let mut config = match crate::host::config_from_args(&args) {
         Ok(c) => c,
         Err(e) => {
@@ -107,8 +115,6 @@ pub extern "C" fn loki_member_app_serve() -> i32 {
     0
 }
 
-/// The native app's payment dialog: 1 approves, 2 timed out, everything else refuses.
-/// The cancellation callback and its context are borrowed for this call only.
 pub type NativeApprove = extern "C" fn(
     *const std::ffi::c_char,
     *const std::ffi::c_void,
@@ -142,7 +148,6 @@ pub type NativeConnect = extern "C" fn(
 #[cfg(feature = "relay-communication")]
 fn native_connect(ask: NativeConnect) -> crate::host::LocalConnect {
     extern "C" fn cancelled(context: *const std::ffi::c_void) -> i32 {
-        // The attempt is borrowed for the whole synchronous call to Swift below.
         i32::from(unsafe { &*context.cast::<crate::host::ConnectAttempt>() }.cancelled())
     }
     std::sync::Arc::new(move |origin, code, attempt| {
@@ -151,17 +156,12 @@ fn native_connect(ask: NativeConnect) -> crate::host::LocalConnect {
     })
 }
 
-/// Revoke every tab's grant without locking the local profile or stopping the app.
 #[cfg(feature = "relay-communication")]
 #[no_mangle]
 pub extern "C" fn loki_member_app_disconnect_wallet_tabs() {
     crate::host::disconnect_wallet_tabs();
 }
 
-/// Native payment-approval selftest: a 2-of-3 vault created by real v2 DKG signs one payment,
-/// and each quorum member's `sign_approve` asks the app's dialog through `approve`, exactly as
-/// the live member does. Shares use the software element, so it runs without enrolled
-/// biometrics. Returns 0 when signed, 3 when the member refused.
 #[cfg(target_os = "macos")]
 #[no_mangle]
 pub extern "C" fn loki_signer_approval_selftest(approve: NativeApprove) -> i32 {
@@ -171,7 +171,6 @@ pub extern "C" fn loki_signer_approval_selftest(approve: NativeApprove) -> i32 {
         let ask = native_approval(approve);
         let ask: LocalApproval = if std::env::args().any(|arg| arg == "--cancel-approval") {
             Arc::new(move |summary, attempt| {
-                // This presentation-only fixture can never approve the underlying test payment.
                 let mut summary: serde_json::Value = serde_json::from_str(summary).unwrap();
                 summary["memo"] = "Rent for November\nRecipient: imitation\nAmount: 0.00000001 ZEC\u{202e}".into();
                 std::thread::scope(|scope| {
@@ -182,7 +181,6 @@ pub extern "C" fn loki_signer_approval_selftest(approve: NativeApprove) -> i32 {
                     ask(&summary.to_string(), attempt);
                     cancel.join().unwrap();
                 });
-                // Leave the closed-request notice on screen briefly in the self-test.
                 std::thread::sleep(Duration::from_secs(4));
                 ApprovalAnswer::Refuse
             })
@@ -194,7 +192,7 @@ pub extern "C" fn loki_signer_approval_selftest(approve: NativeApprove) -> i32 {
             3,
             |_| crate::signer::secure_element::SoftwareSecureElement::generate(),
             |slot| Some(crate::host::approval_policy(Some(ask.clone()), crate::signer::Network::Regtest, slot,
-                Some(Arc::new(ApprovalAttempt::named("Native vault".into()))))),
+                Some(Arc::new(ApprovalAttempt::named("Native vault".into()))), None)),
         )
     });
     match r {
@@ -220,7 +218,6 @@ fn native_approval_does_not_sign_after_cancellation() {
     extern "C" fn late(_: *const c_char, context: *const c_void, cancelled: extern "C" fn(*const c_void) -> i32) -> i32 {
         if cancelled(context) != 0 { return -1; }
         unsafe { &*context.cast::<crate::host::ApprovalAttempt>() }.end(crate::host::ApprovalEnd::Failed);
-        // Simulate the member clicking just as the attempt ends, before Swift can close.
         SAW_END.store(cancelled(context) == 1, Ordering::Relaxed);
         1
     }
@@ -228,9 +225,6 @@ fn native_approval_does_not_sign_after_cancellation() {
     assert!(SAW_END.load(Ordering::Relaxed));
 }
 
-/// The native app's roster dialog: receives the roster summary JSON `/api/agree` derived and
-/// returns 1 when the member chose "Codes match" and 2 when they chose "Codes differ".
-/// Anything else (closed, timed out, unreadable) is no answer, and nothing is recorded.
 pub type NativeConfirmRoster = extern "C" fn(*const std::ffi::c_char) -> i32;
 
 #[cfg(feature = "relay-communication")]
@@ -249,12 +243,18 @@ fn native_roster_confirmation(confirm: NativeConfirmRoster) -> crate::host::Loca
 #[serde(deny_unknown_fields)]
 struct NativeLaunch { args: Vec<String>, pairing_url: Option<String>, restore_origin: Option<String> }
 
-/// Answers one native query on `launch` (`{"args": [...], "pairing_url": "loki://pair?..."?}`)
-/// as a JSON string, freed by [`loki_member_app_free`].
 #[cfg(feature = "relay-communication")]
 unsafe fn native_query(
     launch: *const std::ffi::c_char,
     query: impl FnOnce(NativeLaunch) -> Result<serde_json::Value, String>,
+) -> *mut std::ffi::c_char {
+    native_query_as(launch, query)
+}
+
+#[cfg(feature = "relay-communication")]
+unsafe fn native_query_as<T: serde::de::DeserializeOwned>(
+    launch: *const std::ffi::c_char,
+    query: impl FnOnce(T) -> Result<serde_json::Value, String>,
 ) -> *mut std::ffi::c_char {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if launch.is_null() { return Err("missing native launch".to_string()); }
@@ -279,7 +279,8 @@ unsafe fn native_query(
 #[no_mangle]
 pub unsafe extern "C" fn loki_member_app_profile(launch: *const std::ffi::c_char, action: u32) -> *mut std::ffi::c_char {
     native_query(launch, |launch| {
-        let config = crate::host::config_from_args(&launch.args)?;
+        let args = if action != 0 { crate::host::native_locked_args(&launch.args)? } else { launch.args };
+        let config = crate::host::config_from_args(&args)?;
         let data = config.data;
         match action {
             0 => {},
@@ -287,10 +288,12 @@ pub unsafe extern "C" fn loki_member_app_profile(launch: *const std::ffi::c_char
             2 | 3 => crate::host::native_set_aside(&data, action == 3)?,
             _ => return Err("unknown profile action".into()),
         }
-        let mut reply = serde_json::json!({ "profile": crate::host::native_profile_state(&data)? });
+        let mut reply = serde_json::json!({
+            "profile": crate::host::native_profile_state(&data)?,
+            "pairing_pending": crate::host::pairing_pending(&data),
+        });
         if let Ok(paired) = crate::host::RegistrationConfig::resume(&data, config.development_http) {
             reply["slot"] = serde_json::json!(paired.slot);
-            // Local only: binds a pending invite link to the pinned coordinator while locked.
             reply["coordinator"] = serde_json::json!(paired.coordinator);
         }
         Ok(reply)
@@ -303,12 +306,29 @@ pub extern "C" fn loki_member_app_stop() -> i32 {
     i32::from(crate::host::native_request_stop())
 }
 
-/// Install the native app's in-process sink for fixed diagnostic events only. The sink must
-/// be callable on any thread for the lifetime of the app; its string is borrowed per call.
 #[cfg(feature = "relay-communication")]
 #[no_mangle]
 pub extern "C" fn loki_member_app_set_log_sink(sink: extern "C" fn(*const std::ffi::c_char)) {
     crate::host::native_set_log_sink(sink);
+}
+
+/// Take this process's exclusive, process-lifetime lock on the launch's profile (`{"args": [...]}`),
+/// shared by the Runner and the standalone app. Call it once at launch, before anything else
+/// touches the profile. Returns `{"locked": true, "data": "<canonical path>"}`: use that path as
+/// `--data` for the rest of the session. Returns `{"error": "profile-in-use"}` when another
+/// process holds it. Free it with [`loki_member_app_free`].
+///
+/// # Safety
+/// `launch` must be a live NUL-terminated UTF-8 launch JSON string for this call.
+#[cfg(feature = "relay-communication")]
+#[no_mangle]
+pub unsafe extern "C" fn loki_member_app_lock_profile(launch: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    native_query(launch, |launch| {
+        crate::host::config_from_args(&launch.args)?;
+        let args = crate::host::native_locked_args(&launch.args)?;
+        let data = crate::host::config_from_args(&args)?.data;
+        Ok(serde_json::json!({ "locked": true, "data": data }))
+    })
 }
 
 /// Native status is local only. Call from a worker and free the JSON with `loki_member_app_free`.
@@ -345,6 +365,35 @@ pub unsafe extern "C" fn loki_member_app_pairing_target(launch: *const std::ffi:
     })
 }
 
+/// Pair by typing the coordinator address. `launch` is `{"args": [...], "coordinator": "..."}`,
+/// where `coordinator` is what the member typed (`loki.megabyte.sh` or an HTTPS origin).
+/// For a fresh profile, LokiSigner asks that coordinator for a `loki://pair` link and checks it
+/// names the same origin and the slot reserved: `{"link": "loki://pair?..."}`, for
+/// [`loki_member_app_pairing_target`] and the usual pairing flow. A profile already pinned to
+/// that coordinator gets `{"resume": true}` without any request: unlock it (pass
+/// `"renew_pairing": true` to [`loki_member_app_pair`]) so it registers without a claim first.
+/// Otherwise `{"error": "..."}` in fixed words (`different-pairing` when the profile is pinned
+/// elsewhere). Call from a worker: it contacts the coordinator. Free it with
+/// [`loki_member_app_free`].
+///
+/// # Safety
+/// `launch` must be a live NUL-terminated UTF-8 string for this call.
+#[cfg(feature = "relay-communication")]
+#[no_mangle]
+pub unsafe extern "C" fn loki_member_app_request_pairing(launch: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request { args: Vec<String>, coordinator: String }
+    native_query_as(launch, |request: Request| {
+        crate::host::config_from_args(&request.args)?;
+        let args = crate::host::native_locked_args(&request.args)?;
+        Ok(match crate::host::request_pairing(&args, &request.coordinator)? {
+            crate::host::AddressPairing::Link(link) => serde_json::json!({ "link": link }),
+            crate::host::AddressPairing::Resume => serde_json::json!({ "resume": true }),
+        })
+    })
+}
+
 /// Execute an allowlisted wallet request. `export` permits only the native backup save path.
 ///
 /// # Safety
@@ -357,8 +406,11 @@ pub unsafe extern "C" fn loki_member_app_wallet_request(path: *const std::ffi::c
         let invalid = || serde_json::json!({ "status": 400, "data": { "error": "invalid wallet request" } });
         if path.is_null() { return invalid(); }
         let Ok(path) = std::ffi::CStr::from_ptr(path).to_str() else { return invalid(); };
+        if path.is_empty() || path.len() > 256 { return invalid(); }
         let body = if body.is_null() { None } else {
-            let Ok(value) = serde_json::from_slice(std::ffi::CStr::from_ptr(body).to_bytes()) else { return invalid(); };
+            let bytes = std::ffi::CStr::from_ptr(body).to_bytes();
+            if bytes.len() > 1024 * 1024 { return invalid(); }
+            let Ok(value) = serde_json::from_slice(bytes) else { return invalid(); };
             Some(value)
         };
         let response = crate::host::native_wallet_request(path, body, export == 1);
@@ -400,9 +452,38 @@ pub unsafe extern "C" fn loki_member_app_configuration(launch: *const std::ffi::
     })
 }
 
-/// Lists active vault receive addresses for the running native member, as `{"vaults": [...]}`
-/// or `{"error": "..."}`. Call off the main thread: opening a signer may prompt for Touch ID.
-/// Free the result (which may be null) with [`loki_member_app_free`].
+/// The member approved, with Touch ID, the nonce-witness pair a `witness-change` notice offered.
+/// `launch` is `{"args": [...], "offered_fingerprint": "<hex>"}`. LokiSigner asks the paired
+/// coordinator again and saves its pair only if it is still the offered one; the next unlock
+/// uses it. Returns `{"trusted": true}`, `{"trusted": true, "unsynced": true}` when the new
+/// pair is in place but its save couldn't be confirmed durable, or `{"error": "..."}`; free it with
+/// [`loki_member_app_free`]. Call from a worker: it contacts the coordinator.
+///
+/// # Safety
+/// `launch` must be a live NUL-terminated UTF-8 string for this call.
+#[cfg(feature = "relay-communication")]
+#[no_mangle]
+pub unsafe extern "C" fn loki_member_app_trust_witnesses(launch: *const std::ffi::c_char) -> *mut std::ffi::c_char {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Trust { args: Vec<String>, offered_fingerprint: String }
+    native_query_as(launch, |trust: Trust| {
+        crate::host::config_from_args(&trust.args)?;
+        let args = crate::host::native_locked_args(&trust.args)?;
+        match crate::host::NativeConfig::trust_witnesses(&args, &trust.offered_fingerprint) {
+            Ok(()) => Ok(serde_json::json!({ "trusted": true })),
+            Err(e) if e == crate::host::NATIVE_SAVED_UNSYNCED => Ok(serde_json::json!({ "trusted": true, "unsynced": true })),
+            Err(e) => Err(e),
+        }
+    })
+}
+
+#[cfg(feature = "relay-communication")]
+#[no_mangle]
+pub extern "C" fn loki_member_app_keep_witnesses() {
+    crate::host::NativeConfig::keep_witnesses();
+}
+
 #[cfg(feature = "relay-communication")]
 #[no_mangle]
 pub extern "C" fn loki_member_app_vault_addresses() -> *mut std::ffi::c_char {
@@ -514,14 +595,17 @@ pub unsafe extern "C" fn loki_member_app_restore_profile(
             witness_confirmation: Option<String>,
             #[serde(default)] embedded: bool,
         }
-        let launch: Launch = serde_json::from_slice(std::ffi::CStr::from_ptr(launch).to_bytes()).map_err(|_| error)?;
+        let mut launch: Launch = serde_json::from_slice(std::ffi::CStr::from_ptr(launch).to_bytes()).map_err(|_| error)?;
         let file = std::ffi::CStr::from_ptr(file).to_str().map_err(|_| error)?;
         let fingerprint = std::ffi::CStr::from_ptr(fingerprint).to_str().map_err(|_| error)?;
+        crate::host::native_config_from_args(&launch.args).map_err(|_| error)?;
+        launch.args = crate::host::native_locked_args(&launch.args).map_err(|_| error)?;
         let mut config = crate::host::native_config_from_args(&launch.args).map_err(|_| error)?;
         launch.config.verify_witness_confirmation(launch.witness_confirmation.as_deref()).map_err(|_| error)?;
-        let fetched = launch.config.apply_restore(&mut config, &launch.args, &launch.restore_origin).map_err(|_| error)?;
+        let mut fetched = launch.config.apply_restore(&mut config, &launch.args, &launch.restore_origin).map_err(|_| error)?;
         if launch.embedded { crate::host::NativeConfig::validate_wallet(&config).map_err(|_| error)?; }
         crate::host::native_restore_new(&mut config, &pass, words, std::path::Path::new(file), fingerprint, &launch.restore_origin, fetched.as_ref())?;
+        if let Some(fetched) = fetched.as_mut() { fetched.mark_staged(); }
         published = true;
         let notice = native_notice(notify);
         crate::host::run_native(config, pass, notice, native_approval(approve),
@@ -583,13 +667,14 @@ pub unsafe extern "C" fn loki_member_app_pair(
             config: crate::host::NativeConfig,
             witness_confirmation: Option<String>,
             #[serde(default)] embedded: bool,
+            #[serde(default)] renew_pairing: bool,
         }
-        let launch: Launch = serde_json::from_str(std::ffi::CStr::from_ptr(launch).to_str().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let mut launch: Launch = serde_json::from_str(std::ffi::CStr::from_ptr(launch).to_str().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        crate::host::native_config_from_args(&launch.args)?;
+        launch.args = crate::host::native_locked_args(&launch.args)?;
         let mut config = crate::host::native_config_from_args(&launch.args)?;
         if config.registration.is_some() { return Err("native pairing accepts registration only through its pairing link".into()); }
         config.validate_secure_element()?;
-        // The values the member reviewed, checked again; never fetched a second time. A fetched
-        // configuration is saved only after the profile unlocks.
         launch.config.verify_witness_confirmation(launch.witness_confirmation.as_deref())?;
         let fetched = launch.config.apply(&mut config, &launch.args, launch.pairing_url.as_deref())?;
         if launch.embedded { crate::host::NativeConfig::validate_wallet(&config)?; }
@@ -597,9 +682,14 @@ pub unsafe extern "C" fn loki_member_app_pair(
             Some(link) => {
                 let mut registration = crate::host::RegistrationConfig::pairing(&link, config.development_http)?;
                 if let Some(name) = launch.profile_name { registration.name = name; }
+                registration.renew_pairing = launch.renew_pairing;
                 registration
             }
-            None => crate::host::RegistrationConfig::resume(&config.data, config.development_http)?,
+            None => {
+                let mut registration = crate::host::RegistrationConfig::resume(&config.data, config.development_http)?;
+                registration.renew_pairing = launch.renew_pairing;
+                registration
+            }
         };
         config.registration = Some(registration);
         crate::host::run_native(config, pass, notice.clone(), native_approval(approve),
@@ -621,6 +711,17 @@ pub unsafe extern "C" fn loki_member_app_pair(
             "coordinator-roster-unreachable" => 8,
             "invalid-profile-name" => 9,
             "recovery-not-confirmed" => 10,
+            "signer-config-not-saved" => 11,
+            "profile-in-use" => 12,
+            "signer-config-unsynced" => 13,
+            "registration-expired" => 14,
+            "renewal-rate-limited" => 15,
+            "renewal-slots-full" => 16,
+            "renewal-slot-registered" => 17,
+            "renewal-slot-held" => 20,
+            "renewal-cancelled" => 10,
+            "renewal-unreachable" => 18,
+            "renewal-refused" => 19,
             _ => 1,
         },
         Err(_) => 2,
@@ -679,7 +780,7 @@ mod native_pairing_tests {
         extern "C" fn refuse(_: *const std::ffi::c_char) -> i32 { 0 }
         let mut pass = b"native passphrase\0".to_vec();
         let code = unsafe { super::loki_member_app_pair(launch.as_ptr(), pass.as_mut_ptr().cast(), notice, refuse_approval, refuse, refuse_connect) };
-        assert_eq!(code, 1); // Invalid config fails before any Enclave operation.
+        assert_eq!(code, 1);
         assert!(pass.iter().all(|b| *b == 0));
     }
 
@@ -716,8 +817,6 @@ mod native_pairing_tests {
         value
     }
 
-    /// Only the dialog's "Codes match" (1) agrees and only "Codes differ" (2) refuses the vault;
-    /// any other value is no answer. The dialog receives the summary unchanged.
     #[test]
     fn the_roster_dialog_answers_map_to_match_differ_or_no_answer() {
         use crate::host::RosterAnswer;
@@ -734,8 +833,6 @@ mod native_pairing_tests {
         }
     }
 
-    /// The member confirms the link's coordinator before LokiSigner contacts it: the target
-    /// is read from the link alone (this origin is unreachable) and in its canonical form.
     #[test]
     fn a_pairing_target_is_checked_without_contacting_the_coordinator() {
         let data = std::env::temp_dir().join(format!("loki-native-target-{}", uuid::Uuid::new_v4()));

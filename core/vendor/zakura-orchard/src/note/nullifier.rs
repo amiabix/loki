@@ -6,34 +6,26 @@
 //! commitment, in a way that keeps them unlinkable without the viewing key
 //! but uniquely tied to the note.
 
-use group::{Group, ff::PrimeField};
-use memuse::DynamicUsage;
-use pasta_curves::{arithmetic::CurveExt, pallas};
+use crate::backend::pallas;
+#[allow(unused_imports)]
+use crate::backend::prelude::*;
 use rand::Rng;
 use subtle::{ConstantTimeEq, CtOption};
 
 use super::NoteCommitment;
-use crate::{
-    keys::NullifierDerivingKey,
-    spec::{extract_p, mod_r_p},
-};
+use crate::{keys::NullifierDerivingKey, spec::extract_p};
 
 /// A unique nullifier for a note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Nullifier(pallas::Base);
 
-// We know that `pallas::Base` doesn't allocate internally.
-memuse::impl_no_dynamic_usage!(Nullifier);
-
 impl Nullifier {
     /// Constructs a `Nullifier` from the given Pallas base field element.
-    #[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
     pub(crate) fn from_inner(inner: pallas::Base) -> Self {
         Self(inner)
     }
 
     /// Returns the inner Pallas base field element.
-    #[cfg_attr(feature = "unstable-voting-circuits", visibility::make(pub))]
     pub(crate) fn inner(&self) -> pallas::Base {
         self.0
     }
@@ -69,15 +61,43 @@ impl Nullifier {
     /// Defined in [Zcash Protocol Spec § 4.16: Note Commitments and Nullifiers][commitmentsandnullifiers].
     ///
     /// [commitmentsandnullifiers]: https://zips.z.cash/protocol/nu5.pdf#commitmentsandnullifiers
+    #[cfg(feature = "backend-sensei")]
     pub(super) fn derive(
         nk: &NullifierDerivingKey,
         rho: pallas::Base,
         psi: pallas::Base,
         cm: NoteCommitment,
     ) -> Self {
-        let k = pallas::Point::hash_to_curve("z.cash:Orchard")(b"K");
+        Nullifier(sensei::primitives::protocol::nullifier(
+            nk.inner(),
+            rho,
+            psi,
+            cm.0,
+        ))
+    }
+    #[cfg(feature = "backend-halo2")]
+    pub(super) fn derive(
+        nk: &NullifierDerivingKey,
+        rho: pallas::Base,
+        psi: pallas::Base,
+        cm: NoteCommitment,
+    ) -> Self {
+        use crate::backend::pasta_curves::glv::Table;
 
-        Nullifier(extract_p(&(k * mod_r_p(nk.prf_nf(rho) + psi) + cm.0)))
+        // GLV window for K^Orchard = GroupHash("z.cash:Orchard", "K"), pinned
+        // by the `nullifier_k::generator` test. The multiplication is
+        // variable-time.
+        static K_TABLE: crate::once::OnceTable<Table<pallas::Point>> =
+            crate::once::OnceTable::new();
+        let k = K_TABLE.get_or_init(|| {
+            Table::new(&pallas::Point::from(
+                crate::constants::fixed_bases::nullifier_k::generator(),
+            ))
+        });
+
+        Nullifier(extract_p(
+            &(k.mul(&crate::spec::mod_r_p(nk.prf_nf(rho) + psi)) + cm.0),
+        ))
     }
 }
 
@@ -91,8 +111,9 @@ impl ConstantTimeEq for Nullifier {
 #[cfg(any(test, feature = "test-dependencies"))]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-dependencies")))]
 pub mod testing {
-    use group::{Group, ff::FromUniformBytes};
-    use pasta_curves::pallas;
+    use crate::backend::pallas;
+    #[allow(unused_imports)]
+    use crate::backend::prelude::*;
     use proptest::collection::vec;
     use proptest::prelude::*;
 

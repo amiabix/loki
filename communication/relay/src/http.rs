@@ -1,5 +1,5 @@
 use crate::{
-    store::{HashPresence, PutClass},
+    store::HashPresence,
     Capability, DbHandle, RelayError, RelayResult, Role,
 };
 use axum::{
@@ -23,8 +23,10 @@ use loki_relay_protocol::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
+    net::IpAddr,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const REQUEST_CONCURRENCY: usize = 32;
@@ -32,6 +34,9 @@ const FRESH_REQUEST_LIMIT: usize = 30;
 const RESERVED_REQUESTS: usize = 2;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const UNAUTHENTICATED_BODY_TIMEOUT: Duration = Duration::from_secs(3);
+const ENROLL_WINDOW: Duration = Duration::from_secs(3600);
+const ENROLL_PER_WINDOW: u32 = 60;
+const ENROLL_PER_SOURCE: u32 = 6;
 const RETRY_AFTER: HeaderValue = HeaderValue::from_static("1");
 
 #[derive(Clone, Copy)]
@@ -40,11 +45,78 @@ enum AdmissionMark {
     Denied,
 }
 
+/// How a witness that takes vault enrollments over HTTP tells its callers apart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenEnrollment {
+    /// Every caller shares one budget.
+    Direct,
+    /// The only caller is a trusted local proxy, which sets or appends the client's address as
+    /// the rightmost X-Forwarded-For entry.
+    Proxied,
+}
+
+impl OpenEnrollment {
+    /// The caller's budget key: its IPv4 address or IPv6 /48.
+    fn source(self, headers: &HeaderMap) -> RelayResult<Option<Vec<u8>>> {
+        if self == Self::Direct {
+            return Ok(None);
+        }
+        let raw = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.rsplit(',').next())
+            .ok_or(RelayError::MalformedRequest)?;
+        let address: IpAddr = raw.trim().parse().map_err(|_| RelayError::MalformedRequest)?;
+        Ok(Some(match address.to_canonical() {
+            IpAddr::V4(ip) => ip.octets().to_vec(),
+            IpAddr::V6(ip) => ip.octets()[..6].to_vec(),
+        }))
+    }
+}
+
+struct EnrollWindow {
+    started: Instant,
+    total: u32,
+    sources: HashMap<Vec<u8>, u32>,
+}
+
+impl EnrollWindow {
+    /// Counts one new enrollment against the hourly limits.
+    fn admit(&mut self, source: Option<&Vec<u8>>) -> bool {
+        if self.started.elapsed() >= ENROLL_WINDOW {
+            *self = Self { started: Instant::now(), total: 0, sources: HashMap::new() };
+        }
+        if self.total >= ENROLL_PER_WINDOW {
+            return false;
+        }
+        if let Some(source) = source {
+            let used = self.sources.entry(source.clone()).or_default();
+            if *used >= ENROLL_PER_SOURCE {
+                return false;
+            }
+            *used += 1;
+        }
+        self.total += 1;
+        true
+    }
+}
+
+#[derive(Clone)]
+struct Enrolling {
+    gate: Gate,
+    open: Option<OpenEnrollment>,
+    bodies: PeerGate,
+    window: Arc<Mutex<EnrollWindow>>,
+}
+
 #[derive(Clone)]
 struct Gate {
     inner: Arc<Mutex<GateCounts>>,
     screening: PeerGate,
     rejected_body: PeerGate,
+    duplicate_body: PeerGate,
     witness_body: PeerGate,
     identity: PeerGate,
     db: DbHandle,
@@ -76,6 +148,7 @@ impl Gate {
             inner: Arc::new(Mutex::new(GateCounts { total: 0, fresh: 0 })),
             screening: PeerGate::new(64, REQUEST_CONCURRENCY),
             rejected_body: PeerGate::new(16, 4),
+            duplicate_body: PeerGate::new(8, 2),
             witness_body: PeerGate::new(16, 4),
             identity: PeerGate::new(16, 8),
             db,
@@ -86,7 +159,6 @@ impl Gate {
         counts.total < REQUEST_CONCURRENCY && counts.fresh < FRESH_REQUEST_LIMIT
     }
 
-    /// One of 30 fresh slots. Never the leftover reserved progress slots.
     fn try_acquire_fresh(&self) -> Option<RequestPermit> {
         let mut counts = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         if !Self::fresh_available(&counts) {
@@ -100,7 +172,6 @@ impl Gate {
         })
     }
 
-    /// A read, or a PUT whose committed hash is already present. Not a fresh body.
     fn try_acquire_progress(&self) -> Option<RequestPermit> {
         let mut counts = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         if counts.total >= REQUEST_CONCURRENCY {
@@ -188,7 +259,6 @@ async fn admit_checked(gate: Gate, mut request: Request, next: Next) -> RelayRes
     let presence = match screened {
         Ok(presence) => presence,
         Err(RelayError::Capability) if write => {
-            // Preserve PUT body errors without granting writer capacity.
             let _permit = gate
                 .rejected_body
                 .try_acquire(request.extensions())
@@ -200,15 +270,19 @@ async fn admit_checked(gate: Gate, mut request: Request, next: Next) -> RelayRes
         }
         Err(error) => return Err(error),
     };
+    let fresh = write.then(|| gate.try_acquire_fresh()).flatten();
+    if write && fresh.is_none() && matches!(presence, Some(HashPresence::Committed)) {
+        let _permit = gate
+            .duplicate_body
+            .try_acquire(request.extensions())
+            .ok_or(RelayError::RateLimit)?;
+        request.extensions_mut().insert(AdmissionMark::Reserved);
+        return Ok(next.run(request).await);
+    }
     let _permit = if !write {
         gate.try_acquire_progress()
-    } else if let Some(fresh) = gate.try_acquire_fresh() {
-        Some(fresh)
-    } else if matches!(presence, Some(HashPresence::Committed)) {
-        request.extensions_mut().insert(AdmissionMark::Reserved);
-        gate.try_acquire_progress()
     } else {
-        None
+        fresh
     }
     .ok_or(RelayError::RateLimit)?;
     Ok(next.run(request).await)
@@ -235,9 +309,22 @@ async fn health(request: Request) -> Response {
     }
 }
 
-/// The caller retains the DbWriter owner for the lifetime of this router.
 pub fn router(db: DbHandle) -> Router {
+    router_enrolling(db, None)
+}
+
+pub fn router_enrolling(db: DbHandle, open: Option<OpenEnrollment>) -> Router {
     let gate = Gate::new(db.clone());
+    let enrolling = Enrolling {
+        gate: gate.clone(),
+        open,
+        bodies: PeerGate::new(8, 8),
+        window: Arc::new(Mutex::new(EnrollWindow {
+            started: Instant::now(),
+            total: 0,
+            sources: HashMap::new(),
+        })),
+    };
     Router::new()
         .route(
             "/v1/mailboxes/{mailbox}/objects/{hash}",
@@ -268,6 +355,14 @@ pub fn router(db: DbHandle) -> Router {
                 .fallback(malformed)
                 .route_layer(DefaultBodyLimit::max(nonce::MAX_RECORD))
                 .route_layer(Extension(gate))
+                .route_layer(middleware::from_fn(deadline)),
+        )
+        .route(
+            "/v1/mailboxes/{mailbox}/nonce-vaults/{vault}",
+            put(enroll_route)
+                .fallback(malformed)
+                .route_layer(DefaultBodyLimit::max(nonce::MAX_ENROLLMENT))
+                .route_layer(Extension(enrolling))
                 .route_layer(middleware::from_fn(deadline)),
         )
         .route("/health", get(health).fallback(malformed))
@@ -326,7 +421,6 @@ fn id(raw: &str) -> RelayResult<Id32> {
 }
 
 fn path(uri: &Uri) -> RelayResult<(Id32, Id32)> {
-    // Inspect the raw URI rather than decoded Path extractor values.
     let mut segments = uri.path().split('/');
     let parts = std::array::from_fn::<_, 6, _>(|_| segments.next().unwrap_or(""));
     if uri.query().is_some()
@@ -339,12 +433,12 @@ fn path(uri: &Uri) -> RelayResult<(Id32, Id32)> {
     Ok((id(parts[3])?, id(parts[5])?))
 }
 
-fn nonce_path(uri: &Uri) -> RelayResult<(Id32, Id32)> {
+fn witness_path(uri: &Uri, kind: &str) -> RelayResult<(Id32, Id32)> {
     let parts: Vec<_> = uri.path().split('/').collect();
     if uri.query().is_some()
         || parts.len() != 6
         || parts[..3] != ["", "v1", "mailboxes"]
-        || parts[4] != "nonces"
+        || parts[4] != kind
     {
         return Err(RelayError::MalformedRequest);
     }
@@ -421,7 +515,7 @@ async fn object_route(
 
 async fn nonce_route(Extension(gate): Extension<Gate>, request: Request) -> Response {
     let result: RelayResult<Response> = async {
-        let (mailbox, cid) = nonce_path(request.uri())?;
+        let (mailbox, cid) = witness_path(request.uri(), "nonces")?;
         let headers = request.headers();
         let token = single(headers, "authorization")?
             .and_then(|raw| raw.strip_prefix(nonce::CLAIM_SCHEME))
@@ -429,13 +523,30 @@ async fn nonce_route(Extension(gate): Extension<Gate>, request: Request) -> Resp
         let mut raw = [0; nonce::CLAIM_PROOF_LEN];
         hex::decode_to_slice(token, &mut raw).map_err(|_| RelayError::Capability)?;
         let proof = nonce::ClaimProof::from_bytes(raw);
-        let length = request_headers(headers, request.method())?;
+        let length =
+            request_headers(headers, request.method())?.ok_or(RelayError::MalformedRequest)?;
+        if length > nonce::MAX_RECORD {
+            return Err(RelayError::ObjectTooLarge);
+        }
         let challenge =
             id(single(headers, "x-loki-challenge")?.ok_or(RelayError::MalformedRequest)?)?;
-        if challenge == [0; 32] {
+        if length == 0 || challenge == [0; 32] {
             return Err(RelayError::MalformedRequest);
         }
-        // The signature covers the record, so isolate the read and proof check from the writer.
+        let record_hash =
+            id(single(headers, nonce::RECORD_HASH_HEADER)?.ok_or(RelayError::MalformedRequest)?)?;
+        let screening = gate
+            .screening
+            .try_acquire(request.extensions())
+            .ok_or(RelayError::RateLimit)?;
+        let db = gate.db.clone();
+        let proof = tokio::task::spawn_blocking(move || {
+            let _screening = screening;
+            db.authenticate_nonce(mailbox, cid, challenge, record_hash, &proof)?;
+            Ok::<_, RelayError>(proof)
+        })
+        .await
+        .map_err(|_| RelayError::StorageUnavailable)??;
         let ingress = gate
             .witness_body
             .try_acquire(request.extensions())
@@ -453,20 +564,13 @@ async fn nonce_route(Extension(gate): Extension<Gate>, request: Request) -> Resp
                 RelayError::MalformedRequest
             }
         })?;
-        if wire.is_empty()
-            || wire.len() > nonce::MAX_RECORD
-            || length.is_some_and(|n| n != wire.len())
-        {
+        if length != wire.len() {
             return Err(RelayError::MalformedRequest);
         }
-        let db = gate.db.clone();
-        let (wire, proof) = tokio::task::spawn_blocking(move || {
-            let _ingress = ingress;
-            db.authenticate_nonce(mailbox, cid, challenge, &wire, &proof)?;
-            Ok::<_, RelayError>((wire, proof))
-        })
-        .await
-        .map_err(|_| RelayError::StorageUnavailable)??;
+        if Id32::from(Sha256::digest(&wire)) != record_hash {
+            return Err(RelayError::Capability);
+        }
+        drop(ingress);
         let _permit = gate.try_acquire_fresh().ok_or(RelayError::RateLimit)?;
         let (created, receipt) = gate
             .db
@@ -487,6 +591,75 @@ async fn nonce_route(Extension(gate): Extension<Gate>, request: Request) -> Resp
     result.unwrap_or_else(error_response)
 }
 
+async fn enroll_route(Extension(enrolling): Extension<Enrolling>, request: Request) -> Response {
+    let result: RelayResult<Response> = async {
+        let (mailbox, vault) = witness_path(request.uri(), "nonce-vaults")?;
+        let headers = request.headers();
+        let source = enrolling.open.map(|open| open.source(headers)).transpose();
+        let length =
+            request_headers(headers, request.method())?.ok_or(RelayError::MalformedRequest)?;
+        if length > nonce::MAX_ENROLLMENT {
+            return Err(RelayError::ObjectTooLarge);
+        }
+        let challenge =
+            id(single(headers, "x-loki-challenge")?.ok_or(RelayError::MalformedRequest)?)?;
+        if challenge == [0; 32] {
+            return Err(RelayError::MalformedRequest);
+        }
+        let _body = enrolling
+            .bodies
+            .try_acquire(request.extensions())
+            .ok_or(RelayError::RateLimit)?;
+        let raw = tokio::time::timeout(
+            UNAUTHENTICATED_BODY_TIMEOUT,
+            Bytes::from_request(request, &()),
+        )
+        .await
+        .map_err(|_| RelayError::StorageUnavailable)?
+        .map_err(|_| RelayError::MalformedRequest)?;
+        if raw.len() != length {
+            return Err(RelayError::MalformedRequest);
+        }
+        let enrollment = nonce::Enrollment::from_bytes(&raw)?;
+        if enrollment.roster.id() != vault {
+            return Err(RelayError::MalformedRequest);
+        }
+        let db = enrolling.gate.db.clone();
+        let (enrollment, enrolled) = tokio::task::spawn_blocking(move || {
+            let enrolled = db.authenticate_enrollment(mailbox, challenge, &enrollment)?;
+            Ok::<_, RelayError>((enrollment, enrolled))
+        })
+        .await
+        .map_err(|_| RelayError::StorageUnavailable)??;
+        // A repeat stores nothing, so only a new vault needs admission, and a vault the operator
+        // enrolled is confirmed even where HTTP enrollment is off.
+        let source = if enrolled {
+            None
+        } else {
+            let source = source?.ok_or(RelayError::Capability)?;
+            let mut window = enrolling.window.lock().unwrap_or_else(|error| error.into_inner());
+            if !window.admit(source.as_ref()) {
+                return Err(RelayError::RateLimit);
+            }
+            source
+        };
+        let _permit = enrolling.gate.try_acquire_fresh().ok_or(RelayError::RateLimit)?;
+        let (created, receipt) = enrolling
+            .gate
+            .db
+            .enroll_open(mailbox, challenge, enrollment, source)?
+            .receive()
+            .await?;
+        Ok(binary(
+            if created { StatusCode::CREATED } else { StatusCode::OK },
+            "application/cbor",
+            receipt,
+        ))
+    }
+    .await;
+    result.unwrap_or_else(error_response)
+}
+
 async fn enqueue_put(
     db: DbHandle,
     mailbox: Id32,
@@ -494,21 +667,7 @@ async fn enqueue_put(
     capability: Capability,
     reserved_only: bool,
 ) -> RelayResult<crate::DbReply<crate::StoredResult>> {
-    tokio::task::spawn_blocking(move || {
-        if reserved_only {
-            let admission = db.classify_put(mailbox, object, capability)?;
-            return match admission.class {
-                Ok(PutClass::Fresh) => Err(RelayError::RateLimit),
-                Ok(PutClass::Duplicate(_))
-                | Err(RelayError::Conflict)
-                | Err(RelayError::Capability) => {
-                    db.put(mailbox, admission.object, admission.append)
-                }
-                Err(error) => Err(error),
-            };
-        }
-        db.put(mailbox, object, capability)
-    })
+    tokio::task::spawn_blocking(move || db.put_as(mailbox, object, capability, reserved_only))
     .await
     .map_err(|_| RelayError::StorageUnavailable)?
 }
@@ -545,8 +704,6 @@ async fn object_request(
         if matches!(admission, Some(AdmissionMark::Denied)) {
             return Err(RelayError::Capability);
         }
-        // Classification and queue admission run off the HTTP worker.
-        // The writer repeats validation, current auth, and the commit.
         let saved = enqueue_put(
             db,
             mailbox,
@@ -632,7 +789,6 @@ mod tests {
 const MAX_CONTROL_LEN: usize = 4096;
 
 fn control_path(uri: &Uri) -> RelayResult<(Id32, bool)> {
-    // Control paths must retain their raw spelling, just like object paths.
     let parts: Vec<_> = uri.path().split('/').collect();
     if uri.query().is_some()
         || !(parts.len() == 4 || parts.len() == 5)
@@ -695,7 +851,6 @@ async fn control_request(
 ) -> RelayResult<Response> {
     let (mailbox, rotate) = control_path(&uri)?;
     let capability = capability(&headers)?;
-    // Invalid authority can get a body error, but never enqueue a write.
     let capability = (!matches!(admission, Some(AdmissionMark::Denied)))
         .then_some(capability)
         .ok_or(RelayError::Capability);

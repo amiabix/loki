@@ -1,13 +1,3 @@
-// The signer-origin page. It runs on its own origin (serve.mjs), embedded by the wallet in an
-// iframe, and is the ONLY place the custody secrets are entered: the passkey PRF ceremony, the
-// passphrase, the roster-code comparison and every payment approval happen here, in this
-// origin's JS, never in wallet-page JS. It owns the signer Worker (signer-worker.js).
-//
-// The wallet talks to it only over postMessage, carrying public data: {id, op, params} in,
-// {id, ok, result | error, status} out, plus {cmd: "ready" | "failed" | "show" | "hide"} so the wallet
-// can reveal the iframe while a prompt needs the member. Messages from any origin other than
-// the configured wallet origin, or from any window other than the embedding parent, are dropped.
-
 import { requirePersistentStorage, requireShare } from "./storage-guard.js";
 
 const cfg = await fetch("./config.json", { cache: "no-store" }).then((r) => r.json());
@@ -15,9 +5,11 @@ const wallet = cfg.walletOrigin;
 const rpId = cfg.rpId || location.hostname;
 const custodyPath = "/manage-custody";
 const paymentPath = "/approve-payment";
+const joinPath = "/approve-roster";
+const recoveryPath = "/recovery";
 const receivePath = "/receive-address";
 const framed = window !== top;
-const embedded = framed && ![custodyPath, paymentPath, receivePath].includes(location.pathname);
+const embedded = framed && ![custodyPath, paymentPath, joinPath, recoveryPath, receivePath].includes(location.pathname);
 const $ = (id) => document.getElementById(id);
 $("self-origin").textContent = location.origin;
 $("relay").textContent = `${cfg.frostdUrl || "none configured"} · nonce witnesses: ${cfg.nonceWitnesses?.map((w) => w.endpoint).join(", ") || "none (signing is refused)"}`;
@@ -34,11 +26,10 @@ const owner = embedded && await new Promise((resolve) => {
   if (!navigator.locks) { resolve(false); return; }
   navigator.locks.request("loki-signer", { ifAvailable: true }, (lock) => {
     resolve(!!lock);
-    return lock ? new Promise(() => {}) : undefined; // held until this page unloads
+    return lock ? new Promise(() => {}) : undefined;
   });
 });
 
-// ─── the Worker ──────────────────────────────────────────────────────────────
 let worker, workerFailure, dismissPrompt;
 const pending = new Map();
 let seq = 0;
@@ -74,7 +65,6 @@ async function call(msg) {
   });
 }
 
-// ─── prompts ─────────────────────────────────────────────────────────────────
 function el(tag, props = {}, ...children) {
   const n = Object.assign(document.createElement(tag), props);
   for (const c of children) n.append(c);
@@ -86,9 +76,6 @@ function facts(rows) {
   return dl;
 }
 
-// Show one prompt and resolve with the value of the button the member pressed. A button's
-// `run` (async, called inside the click so WebAuthn keeps its user activation) may throw to
-// keep the prompt open with the error shown, or return the value to resolve with.
 function prompt(title, body, buttons) {
   if (workerFailure) throw workerFailure;
   const main = $("prompt");
@@ -113,12 +100,11 @@ function prompt(title, body, buttons) {
       const btn = el("button", { textContent: b.label, className: b.ghost ? "ghost" : "" });
       btn.onclick = async () => {
         if (b.cancel) {
-          if ("value" in b) done(() => resolve(b.value)); // A worker decision can decline explicitly.
+          if ("value" in b) done(() => resolve(b.value));
           else dismissPrompt(new SignerError("Cancelled on the signer", 400));
           return;
         }
         for (const [i, x] of Array.from(actions.children).entries()) x.disabled = !(b.abortable && buttons[i].cancel);
-        // A credential prompt can be cancelled, but not a write already dispatched to the worker.
         const commit = () => {
           wait.signal.throwIfAborted();
           for (const x of actions.children) x.disabled = true;
@@ -138,7 +124,6 @@ function prompt(title, body, buttons) {
 }
 const cancelButton = { label: "Cancel", ghost: true, cancel: true };
 
-// ─── WebAuthn PRF (the custody secret is released here, on the signer origin) ─────────────
 const PRF_SALT = new TextEncoder().encode("loki/signer/share-kek/v1");
 const CRED = "loki_passkey_cred";
 const toHex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
@@ -164,9 +149,6 @@ async function createPasskey(name, attachment, signal) {
   return new Uint8Array(cred.rawId);
 }
 
-// A fresh user-verified assertion releasing the PRF secret. The remembered credential id is
-// only a hint: without it (cleared storage) the authenticator offers its discoverable Loki
-// passkeys for this rpId.
 function rememberedCredential() {
   try { const h = localStorage.getItem(CRED); if (/^(?:[0-9a-f]{2})+$/.test(h ?? "")) return fromHex(h); } catch {}
 }
@@ -194,32 +176,28 @@ async function prfSecret(id, signal) {
 async function submitPasskey(id, signal, commit, submit) {
   const assertion = await passkeyAssertion(id, signal);
   commit();
-  const result = await submit({ prfSecret: assertion.prfSecret });
-  // A valid WebAuthn assertion is not necessarily the passkey that opens this signer.
-  try { localStorage.setItem(CRED, assertion.id); } catch {}
+  const result = await submit({ prfSecret: assertion.prfSecret }, assertion.id);
+  if (embedded) rememberCredential(assertion.id);
   return result;
 }
 
-// Passphrase floor for the passphrase tier: long enough that the offline Argon2id guess
-// cost dominates. ponytail: length-only rule; add a strength estimator if users pick weak long phrases.
+function rememberCredential(id) {
+  try { localStorage.setItem(CRED, id); } catch {}
+}
+
 const MIN_PASSPHRASE = 12;
 function passField(label, autocomplete) {
   return el("input", { type: "password", autocomplete, spellcheck: false, placeholder: label });
 }
 
-// ─── custody: create / unlock / reauthorize ──────────────────────────────────
-let current = null; // { profile, se }
+let current = null;
 let persisted = null;
 
-// A share is sealed only while the browser keeps this origin's storage persistent
-// (storage-guard.js); each unlock re-reads it so a lost grant shows in status.
 async function persistent() {
   await requirePersistentStorage(navigator.storage);
   persisted = true;
 }
 
-// Ask for a new custody secret (a passphrase typed twice, or a new passkey) and pass it to
-// `submit`, which seals the signer under it.
 function newCustody(name, method, submit) {
   if (method === "passphrase") {
     const a = passField("Passphrase", "new-password"), b = passField("Repeat passphrase", "new-password");
@@ -268,8 +246,6 @@ async function unlock({ method }) {
   return { profile: result, persisted };
 }
 
-// A fresh proof the member is present, for one approval: a new passkey assertion, or the
-// passphrase typed again. The Worker checks it re-derives the unlocked KEK before signing.
 function reauthField() {
   return current?.se === "passkey" ? null : passField("Passphrase", "current-password");
 }
@@ -278,20 +254,25 @@ async function reauthValue(field, signal) {
 }
 
 // ─── recovery: 24 words shown once, backups sealed to them ──────────────────
-// The words exist only on this page, once; the signer keeps only their public keys. Each
+// The words are shown only in the separate signer tab; custody keeps only their public keys. Each
 // vault's recovery backup is ciphertext only the words open, so it is safe to download.
 async function recoverySetup() {
   if (!current) throw new SignerError("Unlock your signer", 401);
   const status = await call({ op: "recovery-status" });
   if (status.legacy_recovery) {
-    const saved = el("textarea", { autocomplete: "off", spellcheck: false, rows: 4 });
-    await prompt("Confirm your saved recovery words", [
-      el("p", { textContent: "Confirm your original words before making new backups. Existing backups will not change." }),
-      el("label", { textContent: "Your 24 recovery words" }, saved),
-    ], [cancelButton, { label: "Confirm", run: () => call({ op: "recovery-migrate", words: saved.value }) }]);
-    return { recovery: true };
+    await openRecovery("recovery-migrate", null, async (words) => {
+      await call({ op: "recovery-migrate", words });
+      return true;
+    });
+  } else {
+    const words = (await call({ op: "recovery-begin" })).split(" ");
+    await openRecovery("recovery-setup", words);
+    await call({ op: "recovery-confirm" });
   }
-  const words = (await call({ op: "recovery-begin" })).split(" ");
+  return { recovery: true };
+}
+
+async function showRecoverySetup(words) {
   await prompt("Write down your 24 recovery words", [
     el("p", { textContent: "They are shown only now. With them and a vault's recovery backup file, you can restore your signer in a new browser. Anyone who has both can sign as you." }),
     el("ol", { className: "mono" }, ...words.map((w) => el("li", { textContent: w }))),
@@ -300,22 +281,25 @@ async function recoverySetup() {
   while (chosen.size < 3) chosen.add(random(1)[0] % 24);
   const picks = [...chosen].sort((a, b) => a - b);
   const fields = picks.map(() => el("input", { autocomplete: "off", spellcheck: false }));
-  await prompt("Confirm your recovery words", [
+  return prompt("Confirm your recovery words", [
     ...picks.map((i, k) => el("label", { textContent: `Word ${i + 1}` }, fields[k])),
   ], [cancelButton, { label: "Confirm", run: async () => {
     if (picks.some((i, k) => fields[k].value.trim().toLowerCase() !== words[i])) {
       throw new SignerError("Those words do not match. Check what you wrote down.", 400);
     }
-    return call({ op: "recovery-confirm" });
+    return true;
   } }]);
-  return { recovery: true };
 }
 
-// Download a vault's recovery backup on this origin. The wallet gets the same opaque bytes.
 async function recoveryExport({ vault }) {
   const blob = await call({ op: "recovery-backup", vaultHex: vault });
+  await openRecovery("recovery-export", { vault, blob });
+  return null;
+}
+
+async function showRecoveryExport({ vault, blob }) {
   const fingerprint = toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", blob)));
-  await prompt("Save this vault's recovery backup", [
+  return prompt("Save this vault's recovery backup", [
     el("p", { textContent: "Keep the file anywhere you like. It opens only with your 24 recovery words." }),
     el("p", { textContent: "Write down this SHA-256 fingerprint separately to verify the file on restore:" }),
     el("code", { className: "mono", textContent: fingerprint }),
@@ -323,43 +307,54 @@ async function recoveryExport({ vault }) {
     const a = el("a", { href: URL.createObjectURL(new Blob([blob])), download: `loki-recovery-${vault}.bin` });
     a.click();
     URL.revokeObjectURL(a.href);
+    return true;
   } }]);
-  return { backup: toHex(blob) };
 }
 
-// Restore a vault member into this (fresh) browser from its words and backup file.
-// The backup is opaque ciphertext, so the wallet may hand it over (`backup`, hex, with its
-// `vault`), e.g. one the member kept with the coordinator; otherwise the member picks the file.
-async function restore({ vault, name, method, backup }) {
+async function restore({ vault, name, method = "platform", backup }) {
+  const existing = current !== null;
+  if (!existing && await call({ op: "has" })) throw new SignerError("Unlock your signer before restoring another vault", 401);
   await persistent();
+  name = String(name || "You");
+  const result = await openRecovery("restore", { vault, name, method, backup, existing }, async ({
+    input: { vaultHex, words, blob, fingerprint }, secret: { passphrase, prfSecret } = {}, credentialId,
+  }) => {
+    if (existing) return call({ op: "restore", method: "", vaultHex, words, blob, fingerprint });
+    const restored = await call({ op: "restore", method, name, vaultHex, words, blob, fingerprint, passphrase, prfSecret });
+    if (credentialId) rememberCredential(credentialId);
+    return restored;
+  });
+  if (!existing) current = { profile: result.profile, se: method === "passphrase" ? "software" : "passkey" };
+  return { ...result, persisted };
+}
+
+async function showRestore({ vault, name, method, backup, existing }, _context, submit) {
   const words = el("textarea", { autocomplete: "off", spellcheck: false, rows: 4 });
   const file = el("input", { type: "file" });
   const fingerprint = el("input", { autocomplete: "off", spellcheck: false });
   const given = typeof backup === "string" && /^([0-9a-f]{2})+$/i.test(backup) && /^[0-9a-f]{64}$/i.test(vault ?? "");
-  const input = await prompt("Restore your signer", [
+  const input = await prompt(existing ? "Restore another vault" : "Restore your signer", [
     el("label", { textContent: "Your 24 recovery words" }, words),
     given ? el("p", { className: "mono", textContent: `Backup for vault ${vault.slice(0, 16)}… provided by the wallet` })
       : el("label", { textContent: "The vault's recovery backup file" }, file),
     el("label", { textContent: "SHA-256 fingerprint saved separately from the backup" }, fingerprint),
     el("p", { textContent: "For an older backup you saved yourself, you can compute the fingerprint from that original offline copy. Do not use a value supplied with an untrusted file." }),
-  ], [cancelButton, { label: "Continue", abortable: true, run: async () => {
+  ], [cancelButton, { label: "Continue", abortable: true, run: async (_signal, commit) => {
     const typed = words.value.trim().toLowerCase().split(/\s+/).join(" ");
     const expected = fingerprint.value.trim();
     if (!/^[0-9a-f]{64}$/i.test(expected)) throw new SignerError("Enter the 64-character SHA-256 fingerprint.", 400);
-    if (given) return { vaultHex: vault, words: typed, blob: fromHex(backup), fingerprint: expected };
     const f = file.files[0];
     const vaultHex = vault || f?.name.match(/[0-9a-f]{64}/i)?.[0];
-    if (!f || !vaultHex) throw new SignerError("Choose the loki-recovery-<vault>.bin file you saved.", 400);
-    return { vaultHex, words: typed, blob: new Uint8Array(await f.arrayBuffer()), fingerprint: expected };
+    if (!given && (!f || !vaultHex)) throw new SignerError("Choose the loki-recovery-<vault>.bin file you saved.", 400);
+    const input = { vaultHex, words: typed, blob: given ? fromHex(backup) : new Uint8Array(await f.arrayBuffer()), fingerprint: expected };
+    if (!existing) return input;
+    commit();
+    return submit({ input });
   } }]);
-  name = String(name || "You");
-  const result = await newCustody(name, method, (secret) => call({ op: "restore", method, name, ...input, ...secret }));
-  current = { profile: result.profile, se: method === "passphrase" ? "software" : "passkey" };
-  return { ...result, persisted };
+  if (existing) return input;
+  return newCustody(name, method, (secret, credentialId) => submit({ input, secret, credentialId }));
 }
 
-// Only the tab opened by this signer frame can send a removal confirmation. Its private port
-// bridges the two storage partitions without giving the top-level tab a worker or a lock.
 function manageCustody() {
   return prompt("Open signer controls", [
     el("p", { textContent: `Continue in a separate tab. Check its address is ${location.origin} before verifying your identity there.` }),
@@ -469,8 +464,6 @@ async function showCustodyControls() {
   void prompt("Signer removed", [el("p", { textContent: "This wallet's local shares were removed. Return to the wallet to restore from a recovery backup." })], []);
 }
 
-// The locked-down tab cannot read the wallet's storage partition. Send only the public
-// derivation from this frame's unlocked worker, and never accept operations on the port.
 async function openReceiveAddress(payment) {
   const receive = await call({ op: "address", payment });
   return prompt("Verify receive address", [
@@ -524,21 +517,10 @@ async function showReceiveAddress() {
   $("actions").append(copy);
 }
 
-// ─── Worker asks: on-device decisions ────────────────────────────────────────
 const zec = (zat) => `${(Number(zat) / 1e8).toFixed(8)} TAZ`;
 const asks = {
-  // The full member list, before this member tells the creator it agrees.
-  "roster-members": (d) => prompt(`Join "${d.name}"?`, [
-    el("p", { textContent: `${d.threshold} of ${d.members.length} members must approve each payment. Network: ${d.network}. You are member ${d.slot}.` }),
-    el("ul", {}, ...d.members.map((m) => el("li", { className: "mono", textContent: `#${m.id}${m.id === d.slot ? " (you)" : ""} signing ${m.signing.slice(0, 16)}… relay ${m.encryption.slice(0, 16)}…` }))),
-  ], [{ label: "Reject", ghost: true, value: false }, { label: "These are the members", value: true }]),
-
-  // The 24-digit roster code, compared out of band with every other member.
-  "roster-code": (d) => prompt("Compare this code with every other member", [
-    el("p", { className: "code", textContent: d.code }),
-    el("p", { textContent: "Every member's signer must show exactly these digits. If any differ, someone changed the vault setup." }),
-    ...(d.birth_height != null ? [facts([["Vault birth height", d.birth_height]])] : []),
-  ], [{ label: "Codes differ", ghost: true, value: false }, { label: "All codes match", value: true }]),
+  "roster-members": (d) => openTopLevelConsent(joinPath, "roster-members", d),
+  "roster-code": (d) => openTopLevelConsent(joinPath, "roster-code", d),
 
   "nonce-witnesses": (endpoints) => {
     const code = el("input", { type: "text", autocomplete: "off", spellcheck: false, maxLength: 64 });
@@ -555,22 +537,26 @@ const asks = {
     } }]);
   },
 
-  "payment-terms": (d) => openPaymentConsent("payment-terms", d),
-  "payment-sign": (d) => openPaymentConsent("payment-sign", d),
+  "payment-terms": (d) => openTopLevelConsent(paymentPath, "payment-terms", d),
+  "payment-sign": (d) => openTopLevelConsent(paymentPath, "payment-sign", d),
 };
 
-// This port belongs to one worker ask for one payment. Only the tab opened here can
-// connect; the wallet neither supplies the displayed details nor sees the answer.
-function openPaymentConsent(kind, details) {
+async function openRecovery(kind, details, submit) {
+  const value = await openTopLevelConsent(recoveryPath, kind, details, submit);
+  if (value === null) throw new SignerError("Cancelled on the signer", 400);
+  return value;
+}
+
+function openTopLevelConsent(path, kind, details, submit) {
   const openedFor = current;
   return prompt("Continue in the Loki signer tab", [
-    el("p", { textContent: `Review the payment in a separate tab. Check its address starts with ${location.origin}${paymentPath} before approving or entering any credentials.` }),
-  ], [{ ...cancelButton, value: null }, { label: "Open signer tab", abortable: true, run: (signal) => {
-    if (!openedFor || current !== openedFor) throw new SignerError("The signer session changed. Return to the wallet and try again.", 401);
-    const tab = window.open(paymentPath, "_blank");
+    el("p", { textContent: `Open a separate tab. Before approving or entering secrets, check that its address is ${location.origin}${path}.` }),
+  ], [{ ...cancelButton, value: null }, { label: "Open signer tab", abortable: true, run: (signal, commit) => {
+    if (current !== openedFor) throw new SignerError("The signer session changed. Return to the wallet and try again.", 401);
+    const tab = window.open(path, "_blank");
     if (!tab) throw new SignerError("Allow the signer to open a new tab and try again.", 400);
     return new Promise((resolve, reject) => {
-      let port;
+      let port, committing = false;
       const finish = () => {
         removeEventListener("message", connect);
         signal.removeEventListener("abort", cancel);
@@ -581,22 +567,35 @@ function openPaymentConsent(kind, details) {
       };
       const cancel = () => { finish(); resolve(null); };
       const connect = (e) => {
-        if (e.source !== tab || e.origin !== location.origin || e.data?.cmd !== "payment-connect" || !e.ports[0]) return;
+        if (e.source !== tab || e.origin !== location.origin || e.data?.cmd !== `consent:${path}` || !e.ports[0]) return;
         removeEventListener("message", connect);
         clearTimeout(timeout);
         if (current !== openedFor || tab.closed) { cancel(); return; }
         port = e.ports[0];
-        port.onmessage = ({ data }) => {
+        port.onmessage = async ({ data }) => {
+          if (committing) return;
           if (current !== openedFor || tab.closed) { cancel(); return; }
-          finish();
-          resolve(data);
+          if (data === null) { cancel(); return; }
+          try {
+            let result = data;
+            if (submit) {
+              commit();
+              committing = true;
+              result = await submit(data);
+            }
+            finish();
+            resolve(result);
+          } catch (e) {
+            if (tab.closed || current !== openedFor) { cancel(); return; }
+            port.postMessage({ error: e.message || String(e) });
+          } finally { committing = false; }
         };
-        const passkey = openedFor.se === "passkey";
+        const passkey = path === paymentPath && openedFor?.se === "passkey";
         port.postMessage({ kind, details, passkey, credentialId: passkey ? rememberedCredential() : undefined });
       };
       addEventListener("message", connect);
       signal.addEventListener("abort", cancel, { once: true });
-      const closed = setInterval(() => { if (tab.closed || current !== openedFor) cancel(); }, 500);
+      const closed = setInterval(() => { if (!committing && (tab.closed || current !== openedFor)) cancel(); }, 500);
       const timeout = setTimeout(() => {
         finish();
         reject(new SignerError("The signer tab could not connect. Allow tabs opened by the signer and try again.", 409));
@@ -605,7 +604,32 @@ function openPaymentConsent(kind, details) {
   } }]);
 }
 
-// These prompts are only rendered by showPaymentConsent on the unframeable route.
+const joinPrompts = {
+  "roster-members": (d) => prompt(`Join "${d.name}"?`, [
+    el("p", { textContent: `${d.threshold} of ${d.members.length} members must approve each payment. Network: ${d.network}. You are member ${d.slot}.` }),
+    el("ul", {}, ...d.members.map((m) => el("li", { className: "mono", textContent: `#${m.id}${m.id === d.slot ? " (you)" : ""} signing ${m.signing.slice(0, 16)}… relay ${m.encryption.slice(0, 16)}…` }))),
+  ], [{ label: "Reject", ghost: true, value: false }, { label: "These are the members", value: true }]),
+
+  "roster-code": (d) => prompt("Compare this code with every other member", [
+    el("p", { className: "code", textContent: d.code }),
+    el("p", { textContent: "Every member's signer must show exactly these digits. If any differ, someone changed the vault setup." }),
+    ...(d.birth_height != null ? [facts([["Vault birth height", d.birth_height]])] : []),
+  ], [{ label: "Codes differ", ghost: true, value: false }, { label: "All codes match", value: true }]),
+};
+
+const recoveryPrompts = {
+  "recovery-setup": showRecoverySetup,
+  "recovery-migrate": (_details, _context, submit) => {
+    const saved = el("textarea", { autocomplete: "off", spellcheck: false, rows: 4 });
+    return prompt("Confirm your saved recovery words", [
+      el("p", { textContent: "Confirm your original words before making new backups. Existing backups will not change." }),
+      el("label", { textContent: "Your 24 recovery words" }, saved),
+    ], [cancelButton, { label: "Confirm", run: () => submit(saved.value) }]);
+  },
+  "recovery-export": showRecoveryExport,
+  restore: showRestore,
+};
+
 const paymentPrompts = {
   "payment-terms": (d) => prompt("Approve this payment request?", [
     facts([["To", d.recipient, true], ["Amount", zec(d.amount_zat)], ["Fee", zec(d.fee_zat)], ["Memo", d.memo || "(none)"],
@@ -614,8 +638,6 @@ const paymentPrompts = {
     el("p", { textContent: "Nothing is signed yet: the transaction itself is checked against these terms before you sign." }),
   ], [{ label: "Decline", ghost: true, value: false }, { label: "Approve request", value: true }]),
 
-  // The signer's OWN parse of the candidate transaction, after it matched the approved terms.
-  // Signing needs a fresh passkey assertion (or the passphrase again).
   "payment-sign": (d, { passkey, credentialId }) => {
     const field = passkey ? null : passField("Passphrase", "current-password");
     return prompt("Sign this transaction?", [
@@ -629,16 +651,26 @@ const paymentPrompts = {
   },
 };
 
-async function showPaymentConsent() {
-  const connection = await connectToSignerFrame("payment-connect");
-  if (!connection) {
-    void prompt("Payment review unavailable", [el("p", { textContent: "Return to the wallet and use the signer’s Open signer tab button to review a payment." })], []);
+async function showTopLevelConsent(prompts) {
+  const connection = await connectToSignerFrame(`consent:${location.pathname}`);
+  window.opener = null;
+  if (!connection || !Object.hasOwn(prompts, connection.context.kind)) {
+    connection?.port.close();
+    void prompt("Signer request unavailable", [el("p", { textContent: "Return to the wallet and use the signer’s Open signer tab button." })], []);
     return;
   }
   const { port, context } = connection;
-  const value = await paymentPrompts[context.kind](context.details, context);
-  port.postMessage(value);
-  port.close();
+  const submit = (data) => new Promise((_, reject) => {
+    port.onmessage = ({ data: { error } }) => reject(new SignerError(error));
+    port.postMessage(data);
+  });
+  try {
+    port.postMessage(await prompts[context.kind](context.details, context, submit));
+  } catch {
+    port.postMessage(null);
+  } finally {
+    port.close();
+  }
 }
 
 async function answerAsk(d) {
@@ -648,9 +680,6 @@ async function answerAsk(d) {
   if (!workerFailure) worker.postMessage(reply);
 }
 
-// ─── enrollment: the device-login key lives on the signer origin ────────────────────────
-// A non-extractable P-256 key in this origin's IndexedDB, authorized by the member identity in
-// wasm. The wallet sees only public enrollment material and the transcript signature.
 function idb() {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open("loki_signer", 1);
@@ -684,8 +713,6 @@ async function enrollBegin() {
   enrollment = { signing_pubkey: material.signing_pubkey, relay_pubkey: material.relay_pubkey, device_pubkey, authorization };
   return enrollment;
 }
-// Sign the coordinator's registration transcript. The coordinator is the wallet origin; the
-// transcript binds it, the enrollment above and the coordinator's challenge — nothing else.
 async function enrollSign({ challenge, replacement_generation, relay_challenge_pubkey }) {
   if (!enrollment) throw new SignerError("Start enrollment first", 400);
   if (typeof challenge !== "string" || !/^[0-9a-f]{64}$/.test(challenge)) throw new SignerError("invalid challenge", 400);
@@ -703,7 +730,6 @@ async function enrollSign({ challenge, replacement_generation, relay_challenge_p
   return proof;
 }
 
-// ─── the wallet bridge ───────────────────────────────────────────────────────
 const relay = (p) => ({ ...p, frostdUrl: cfg.frostdUrl, nonceWitnesses: cfg.nonceWitnesses });
 const ops = {
   has: () => call({ op: "has" }),
@@ -716,10 +742,9 @@ const ops = {
   lock: async () => { if (worker) await call({ op: "lock" }); current = null; enrollment = null; return null; },
   "enroll-begin": enrollBegin,
   "enroll-sign": enrollSign,
-  // A vault backup must also seal to recovery words, so set them up before the first join.
   join: async (p) => {
     if (!(await call({ op: "recovery-status" })).recovery_identity) await recoverySetup();
-    return call({ op: "join", join: relay(p) });
+    return call({ op: "join", join: { ...relay(p), network: cfg.network } });
   },
   "payment-review": (p) => call({ op: "payment-review", payment: relay(p) }),
   "payment-approve": (p) => call({ op: "payment-approve", payment: relay(p) }),
@@ -736,15 +761,13 @@ const ops = {
   "manage-custody": manageCustody,
 };
 const UNLOCKED = new Set(["join", "payment-review", "payment-approve", "pending", "vaults", "address", "verify-address", "chain", "payment-status", "recovery-setup", "recovery-export", "recovery-status", "manage-custody"]);
-// Ops that may show a prompt run one at a time; the read-only ones answer alongside them
-// (the Worker refuses them with "busy" while a join or payment holds the vault).
 const PROMPTING = new Set(["create", "unlock", "join", "verify-address", "payment-approve", "recovery-setup", "recovery-export", "restore", "manage-custody"]);
 
-let queue = Promise.resolve(); // one op (and so one prompt) at a time
+let queue = Promise.resolve();
 addEventListener("message", (e) => {
   if (!embedded || e.origin !== wallet || e.source !== parent) return;
   const { id, op, params } = e.data ?? {};
-  if (typeof id !== "number" || !Object.hasOwn(ops, op)) return;
+  if (typeof id !== "number" || typeof op !== "string" || !Object.hasOwn(ops, op)) return;
   const run = async () => {
     try {
       if (workerFailure) throw workerFailure;
@@ -758,7 +781,7 @@ addEventListener("message", (e) => {
   else run();
 });
 if (embedded) {
-  if (!owner) parent.postMessage({ cmd: "ready" }, wallet); // Report the existing other-tab error per call.
+  if (!owner) parent.postMessage({ cmd: "ready" }, wallet);
   else try {
     worker = new Worker("./signer-worker.js", { type: "module" });
     worker.addEventListener("message", receiveWorker);
@@ -767,5 +790,7 @@ if (embedded) {
   } catch { failWorker(); }
 }
 if (!framed && location.pathname === custodyPath) void showCustodyControls();
-if (!framed && location.pathname === paymentPath) void showPaymentConsent();
+if (!framed && location.pathname === paymentPath) void showTopLevelConsent(paymentPrompts);
+if (!framed && location.pathname === joinPath) void showTopLevelConsent(joinPrompts);
+if (!framed && location.pathname === recoveryPath) void showTopLevelConsent(recoveryPrompts);
 if (!framed && location.pathname === receivePath) void showReceiveAddress();

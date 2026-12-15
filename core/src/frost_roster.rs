@@ -1,9 +1,7 @@
-//! Public vault membership and frostd addresses for FROST drivers.
-
 use std::collections::BTreeMap;
 
 use blake2b_simd::Params;
-use reddsa_frost::frost::redpallas as frost;
+use reddsa_frost::redpallas as frost;
 
 use crate::setup_transport::PublicIdentity;
 use crate::transport::Peer;

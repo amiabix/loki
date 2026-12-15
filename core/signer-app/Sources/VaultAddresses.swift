@@ -143,7 +143,6 @@ final class VaultAddressesWindow: NSObject {
             row.orientation = .vertical
             row.alignment = .leading
             row.spacing = 6
-            // The creator's label is plain, single-line display text, not part of an instruction.
             let label = NSTextField(labelWithString: "Vault name (set by creator):")
             label.textColor = .secondaryLabelColor
             let name = untrustedLine(vault.name ?? "Unavailable")
@@ -154,19 +153,19 @@ final class VaultAddressesWindow: NSObject {
 
             if let slot = vault.slot {
                 let network = vault.network.map { "Network: \($0)    ·    " } ?? ""
-                row.addArrangedSubview(NSTextField(labelWithString: "\(network)Member slot: \(slot)"))
+                row.addArrangedSubview(NSTextField(labelWithString: "\(network)Member \(slot) in this vault"))
             }
             if let id = vault.vault, let address = vault.address, vault.error == nil {
                 row.addArrangedSubview(NSTextField(labelWithString: "Vault ID:"))
                 let identifier = NSTextField(wrappingLabelWithString: id)
-                identifier.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+                identifier.font = SignerReview.font(13, mono: true)
                 identifier.lineBreakMode = .byCharWrapping
                 identifier.isSelectable = true
                 identifier.setAccessibilityLabel("Vault ID")
                 row.addArrangedSubview(identifier)
                 identifier.widthAnchor.constraint(equalTo: row.widthAnchor).isActive = true
                 let field = NSTextField(wrappingLabelWithString: address)
-                field.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+                field.font = SignerReview.font(13, mono: true)
                 field.lineBreakMode = .byCharWrapping
                 field.isSelectable = true
                 field.setAccessibilityLabel("Receive address")

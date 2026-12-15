@@ -1,18 +1,24 @@
 import { createHmac, createPublicKey, randomBytes, timingSafeEqual, verify } from "node:crypto";
-import { closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isLokiSignerUrl } from "./lokisigner-url.ts";
-import { freeSlot, grantDigest, grantedSlot, MAX_SLOT, registrationSlot } from "./member-admission.ts";
-import { registrationLock } from "./registration-lock.ts";
+import { admitClient, admitResume, checkSignups, logRefusal, maxMembers } from "./admission-limits.ts";
+import { freeSlot, registrationSlot } from "./member-admission.ts";
+import { registrationLock, type RegistrationPool } from "./registration-lock.ts";
 import { newRelayChallenge, verifyRelayProof } from "./relay-registration.ts";
 
 export type Member = { slot: number; signing_pubkey: string; relay_pubkey: string; advertise_url: string; lokisigner_url?: string };
 type Enrollment = Omit<Member, "slot"> & { slot?: number; device_pubkey: string; authorization: string };
-type Challenge = { challenge: string; origin: string; enrollment?: Enrollment; pairing_slot?: number; expires: number; generation?: number; grant?: string; paired?: boolean; relay?: ReturnType<typeof newRelayChallenge> };
+type Challenge = { challenge: string; origin: string; enrollment?: Enrollment; pairing_slot?: number; expires: number; generation?: number; relay?: ReturnType<typeof newRelayChallenge> };
 type Device = { slot: number; signing_pubkey: string; device_pubkey: string; generation: number; retired: string[] };
-type GrantUse = { slot: number; retry_after: number; used: boolean };
-type Registry = { version: 1; access: Member[]; devices: Device[]; challenges: Challenge[]; grants: Record<string, GrantUse>; retired: string[]; replacement_key?: string };
+type Registry = { version: 1; access: Member[]; devices: Device[]; challenges: Challenge[]; signups: number[]; retired: string[]; replacement_key?: string };
 const CHALLENGE_TTL = 120_000;
+// Reservations and pending enrollments held by identities the coordinator does not know yet.
+// Registered members are not counted: each holds at most one pending registration.
+const MAX_PENDING_SLOTS = 8;
+const MAX_PENDING_ENROLLMENTS = 32;
+// The unfiltered directory listing is served in pages of this many members.
+export const MEMBER_PAGE = 100;
 const publicFields = ["slot", "signing_pubkey", "relay_pubkey", "advertise_url", "lokisigner_url"];
 const enrollmentFields = [...publicFields, "device_pubkey", "authorization"];
 
@@ -52,9 +58,6 @@ function publicOrigin(value: unknown): string {
   }
   return value;
 }
-// A frostd-only member (an in-browser signer) advertises no peer origin: peer-over-frostd
-// removed inbound peer HTTP, so "" means "reachable only via the frostd relay". A native
-// member still advertises its loopback origin, which must be a valid origin.
 function optionalOrigin(value: unknown): string {
   return value === undefined || value === "" ? "" : publicOrigin(value);
 }
@@ -74,15 +77,68 @@ function publicRoster(data: Record<string, unknown>): Member[] {
   return data.access.map(publicMember).sort((a, b) => a.slot - b.slot);
 }
 
-/** Never include private registry metadata in the public roster. */
 export function slots(): Member[] {
-  const data = object(read(registryPath(), { access: [] }));
-  checkRegistryFields(data);
-  return publicRoster(data);
+  return registrySnapshot().access;
+}
+
+const signingIndexes = new WeakMap<Member[], Map<string, Member | null>>();
+function rosterBySigningKey(roster: Member[], key: string): Member | undefined {
+  let index = signingIndexes.get(roster);
+  if (!index) {
+    index = new Map();
+    for (const member of roster) {
+      index.set(member.signing_pubkey, index.has(member.signing_pubkey) ? null : member);
+    }
+    signingIndexes.set(roster, index);
+  }
+  const row = index.get(key);
+  if (row === null) throw new Error("duplicate registration identity");
+  return row;
+}
+
+function firstSlotAfter(sorted: Member[], after: number): number {
+  let low = 0, high = sorted.length;
+  while (low < high) {
+    const middle = low + Math.floor((high - low) / 2);
+    if (sorted[middle].slot <= after) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+// The registry sorts its snapshot once. Each page then finds its cursor and copies at most 100 rows.
+export function memberPage(roster: Member[], after: number): { slots: Member[]; next?: number } {
+  const start = firstSlotAfter(roster, after);
+  const page = roster.slice(start, start + MEMBER_PAGE);
+  return start + page.length < roster.length ? { slots: page, next: page[page.length - 1].slot } : { slots: page };
+}
+
+/** GET /api/members: a member's own row by key, whether a slot is taken, or the full roster for the operator's token. */
+export function rosterQuery(params: URLSearchParams, authorization: string | null, roster: () => Member[], token = process.env.LOKI_ROSTER_TOKEN): { status: number; body: unknown } {
+  const signing = params.get("signing_pubkey"), wanted = params.get("slot");
+  if (signing !== null && wanted !== null) return { status: 400, body: { error: "use signing_pubkey or slot, not both" } };
+  if (signing !== null) {
+    if (!/^[0-9a-f]{64}$/.test(signing)) return { status: 400, body: { error: "invalid signing key" } };
+    const row = rosterBySigningKey(roster(), signing);
+    return { status: 200, body: { slots: row ? [row] : [] } };
+  }
+  if (wanted !== null) {
+    let slot: number;
+    try { slot = registrationSlot(/^[0-9]{1,10}$/.test(wanted) ? Number(wanted) : NaN); }
+    catch { return { status: 400, body: { error: "invalid slot" } }; }
+    const rows = roster();
+    return { status: 200, body: { slots: rows[firstSlotAfter(rows, slot - 1)]?.slot === slot ? [{ slot }] : [] } };
+  }
+  const mac = (value: string) => createHmac("sha256", "loki-roster-token").update(value).digest();
+  const operator = !!token && authorization !== null && timingSafeEqual(mac(authorization), mac(`Bearer ${token}`));
+  if (!operator) return { status: 200, body: { slots: [] } };
+  const after = params.get("after") ?? "0";
+  if (!/^(0|[1-9][0-9]{0,9})$/.test(after) || Number(after) > 0xffffffff) return { status: 400, body: { error: "invalid cursor" } };
+  return { status: 200, body: memberPage(roster(), Number(after)) };
 }
 
 function checkRegistryFields(data: Record<string, unknown>) {
-  fields(data, data.version === 1 ? ["version", "access", "devices", "challenges", "grants", "retired", "replacement_key"] : ["access"]);
+  fields(data, data.version === 1 ? ["version", "access", "devices", "challenges", "signups", "retired", "replacement_key"] : ["access"]);
 }
 
 function loadRegistry(file: string): Registry {
@@ -91,7 +147,6 @@ function loadRegistry(file: string): Registry {
   const access = publicRoster(data);
   const legacy = data.version === undefined;
   const bindings = legacy ? read(`${file}.devices`, []) : data.devices;
-  // Legacy nonces are not bound to a generation. Let users obtain fresh pairing links.
   const challenges = legacy ? [] : data.challenges;
   if (!Array.isArray(bindings) || !Array.isArray(challenges)) throw new Error("invalid registration store");
   const devices = bindings.map((raw): Device => {
@@ -106,17 +161,15 @@ function loadRegistry(file: string): Registry {
   });
   const retired = data.retired === undefined ? [] : data.retired;
   if (!Array.isArray(retired)) throw new Error("invalid retired identities");
-  const grants = Object.fromEntries(Object.entries(object(data.grants === undefined ? {} : data.grants)).map(([key, raw]) => {
-    const use = object(raw);
-    fields(use, ["slot", "retry_after", "used"]);
-    if (typeof use.retry_after !== "number" || !Number.isSafeInteger(use.retry_after) || typeof use.used !== "boolean") throw new Error("invalid onboarding history");
-    return [hex(key, 32), { slot: registrationSlot(use.slot), retry_after: use.retry_after, used: use.used }];
-  }));
-  return { version: 1, access, devices, challenges, grants, retired: retired.map((key) => hex(key, 32)),
+  const signups = data.signups === undefined ? [] : data.signups;
+  if (!Array.isArray(signups) || signups.some((at) => typeof at !== "number" || !Number.isSafeInteger(at))) throw new Error("invalid sign-up history");
+  return { version: 1, access, devices, challenges, signups, retired: retired.map((key) => hex(key, 32)),
     replacement_key: data.replacement_key === undefined ? undefined : hex(data.replacement_key, 32) };
 }
 export function memberById(id: number): Member | null {
-  return slots().find((m) => m.slot === id) ?? null;
+  const rows = slots();
+  const row = rows[firstSlotAfter(rows, id - 1)];
+  return row?.slot === id ? row : null;
 }
 
 function write(file: string, value: unknown) {
@@ -129,18 +182,55 @@ function write(file: string, value: unknown) {
   } finally { rmSync(temp, { force: true }); }
 }
 
-/** One durable snapshot for nonce consumption, device bindings and roster writes. */
-async function changeRegistry<T>(change: (state: Registry, now: number) => T | Error): Promise<T> {
+function liveChallenges(state: Registry, now: number) {
+  state.challenges = state.challenges.filter((c) => c.expires > now && (c.enrollment ? !!c.relay : c.pairing_slot !== undefined));
+}
+
+const cache = globalThis as typeof globalThis & { lokiRegistrySnapshot?: { key: string; state: Registry } };
+
+function fileKey(file: string): string {
+  const stamp = (path: string) => {
+    try {
+      const s = statSync(path, { bigint: true });
+      return `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "-";
+      throw error;
+    }
+  };
+  return `${file}\0${stamp(file)}\0${stamp(`${file}.devices`)}`;
+}
+
+function registrySnapshot(): Registry {
   const file = registryPath();
-  const unlock = await registrationLock(file);
+  const key = fileKey(file);
+  let snapshot = cache.lokiRegistrySnapshot;
+  if (snapshot?.key !== key) {
+    snapshot = cache.lokiRegistrySnapshot = { key, state: loadRegistry(file) };
+  }
+  return snapshot.state;
+}
+
+function peekRegistry(now: number): Registry {
+  const live = { ...registrySnapshot() };
+  liveChallenges(live, now);
+  return live;
+}
+
+async function changeRegistry<T>(pool: RegistrationPool, change: (state: Registry, now: number) => T | Error): Promise<T> {
+  const file = registryPath();
+  const unlock = await registrationLock(file, pool);
   try {
     const state = loadRegistry(file);
     const before = JSON.stringify(state);
     const now = Date.now();
-    state.challenges = state.challenges.filter((c) => c.expires > now && (c.enrollment ? !!c.relay : !!c.grant));
+    liveChallenges(state, now);
     const result = change(state, now);
-    // An explicit Error result commits consumption of a rejected proof, then reports it.
-    if (JSON.stringify(state) !== before) write(file, state);
+    state.access.sort((a, b) => a.slot - b.slot);
+    if (JSON.stringify(state) !== before) {
+      write(file, state);
+      cache.lokiRegistrySnapshot = { key: fileKey(file), state: structuredClone(state) };
+    }
     if (result instanceof Error) throw result;
     return result;
   } finally { unlock(); }
@@ -150,7 +240,6 @@ function identityKey(signing_pubkey: string) {
   return createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(signing_pubkey, "hex")]), format: "der", type: "spki" });
 }
 
-// Same Ed25519 authorization of SEC1 P-256 bytes as signer/device_auth.rs::enroll.
 function enrollment(raw: unknown): Enrollment {
   const e = object(raw);
   fields(e, enrollmentFields);
@@ -158,7 +247,7 @@ function enrollment(raw: unknown): Enrollment {
   const relay_pubkey = hex(e.relay_pubkey, 32);
   if (relay_pubkey === "00".repeat(32)) throw new Error("invalid relay key");
   const device_pubkey = hex(e.device_pubkey, 65);
-  deviceKey(device_pubkey); // Reject invalid points before issuing a challenge.
+  deviceKey(device_pubkey);
   const authorization = hex(e.authorization, 64);
   const identity = identityKey(signing_pubkey);
   if (!verify(null, Buffer.from(device_pubkey, "hex"), identity, Buffer.from(authorization, "hex"))) throw new Error("device authorization does not verify");
@@ -168,7 +257,6 @@ function deviceKey(key: string) {
   if (!key.startsWith("04")) throw new Error("expected uncompressed P-256 key");
   return createPublicKey({ key: Buffer.concat([Buffer.from("3059301306072a8648ce3d020106082a8648ce3d030107034200", "hex"), Buffer.from(key, "hex")]), format: "der", type: "spki" });
 }
-// Removed keys keep their original identity binding even after a replacement.
 function checkDevice(e: Enrollment, bindings: Device[]): Device | undefined {
   for (const d of bindings) {
     if ((d.device_pubkey === e.device_pubkey || d.retired.includes(e.device_pubkey)) && d.signing_pubkey !== e.signing_pubkey) throw new Error("registered device cannot change identity");
@@ -185,6 +273,14 @@ function occupied(state: Registry, signing?: string): Set<number> {
   ]);
 }
 
+function checkPendingSlots(state: Registry) {
+  const held = new Set(state.challenges.flatMap((c) => c.pairing_slot === undefined ? [] : [c.pairing_slot]));
+  if (held.size >= MAX_PENDING_SLOTS) {
+    logRefusal("pending slots");
+    throw new Error("too many pending registrations");
+  }
+}
+
 function existingMember(e: Enrollment, state: Registry): Member | undefined {
   if (state.retired.includes(e.signing_pubkey)) throw new Error("registration identity retired");
   const existing = state.access.find((m) => m.signing_pubkey === e.signing_pubkey);
@@ -194,16 +290,9 @@ function existingMember(e: Enrollment, state: Registry): Member | undefined {
   return existing;
 }
 
-function availableGrant(state: Registry, digest: string) {
-  const pinned = grantedSlot(digest);
-  const prior = state.grants[digest];
-  if (prior?.used) throw new Error("onboarding grant already used");
-  return { pinned, prior };
-}
-
 export async function retireMember(signing: string): Promise<void> {
   hex(signing, 32);
-  await changeRegistry((state) => {
+  await changeRegistry("member", (state) => {
     if (state.retired.includes(signing)) return;
     if (!state.access.some((m) => m.signing_pubkey === signing) && !state.devices.some((d) => d.signing_pubkey === signing)) throw new Error("unknown member identity");
     state.retired.push(signing);
@@ -228,11 +317,35 @@ function replacementMessage(e: Enrollment, origin: string, challenge: string, ge
   return Buffer.from(["loki-member-device-replacement-v1", origin, e.signing_pubkey, e.device_pubkey, generation, challenge].join("\n"));
 }
 
-// Replacement issuance proves nothing fresh. Carry the enrollment and generation in a MAC,
-// not in an exclusive database reservation. A successful proof advances the generation atomically.
 function replacementTag(key: string, prefix: Buffer, e: Enrollment, origin: string, generation: number) {
   return createHmac("sha256", Buffer.from(key, "hex")).update("replacement/v1\0").update(prefix)
     .update(JSON.stringify([origin, generation, e])).digest().subarray(0, 16);
+}
+
+function replacementChallengeValid(key: string, challenge: string, e: Enrollment, origin: string, generation: number, now: number) {
+  const wire = Buffer.from(challenge, "hex");
+  const timestamp = wire.readBigUInt64BE();
+  return timestamp <= BigInt(now) && timestamp > BigInt(now - CHALLENGE_TTL)
+    && timingSafeEqual(wire.subarray(16), replacementTag(key, wire.subarray(0, 16), e, origin, generation));
+}
+
+// The optional operator cap (LOKI_MAX_MEMBERS). New identities can't push the directory,
+// counting the slots their reservations hold, past it; registered members are unaffected.
+function checkCapacity(state: Registry, reserving: boolean) {
+  const cap = maxMembers();
+  if (cap === undefined) return;
+  const held = reserving ? new Set(state.challenges.flatMap((c) => c.pairing_slot === undefined ? [] : [c.pairing_slot])).size : 0;
+  if (state.access.length + held >= cap) {
+    logRefusal("member cap");
+    throw new Error("no free slot");
+  }
+}
+
+function checkNewcomer(state: Registry, now: number, desired: number | undefined, signing?: string) {
+  checkCapacity(state, true);
+  checkPendingSlots(state);
+  checkSignups(state.signups, now);
+  freeSlot(occupied(state, signing), desired);
 }
 
 function replacementRelay(key: string, challenge: string) {
@@ -240,45 +353,53 @@ function replacementRelay(key: string, challenge: string) {
   try { return newRelayChallenge(seed); } finally { seed.fill(0); }
 }
 
-export async function issuePairingChallenge(raw: unknown, origin: string) {
+export async function issuePairingChallenge(raw: unknown, origin: string, client?: string) {
   const body = object(raw);
-  fields(body, ["slot", "onboarding_grant"]);
+  fields(body, ["slot"]);
   publicOrigin(origin);
-  const grant = grantDigest(body.onboarding_grant);
-  grantedSlot(grant);
   const requested = body.slot === undefined ? undefined : registrationSlot(body.slot);
-  return changeRegistry((state, now) => {
-    const { pinned, prior } = availableGrant(state, grant);
-    if (requested !== undefined && requested !== (pinned ?? prior?.slot)) throw new Error("slot not authorized by onboarding grant");
-    let reservation = state.challenges.find((c) => c.grant === grant);
-    if (reservation) {
-      if (reservation.enrollment || reservation.origin !== origin || (pinned !== undefined && reservation.pairing_slot !== pinned)) throw new Error("onboarding grant already has a pending registration");
-    } else {
-      if (prior && now < prior.retry_after) throw new Error("onboarding grant issuance is rate limited");
-      if (state.access.length >= MAX_SLOT) throw new Error("no free slot (1..16)");
-      // Pairing alone cannot reserve the entire supported slot range.
-      if (state.challenges.filter((c) => !c.enrollment).length >= MAX_SLOT / 2) throw new Error("too many pending registrations");
-      const id = freeSlot(occupied(state), pinned ?? requested);
-      const expires = now + CHALLENGE_TTL;
-      reservation = { challenge: randomBytes(32).toString("hex"), origin, pairing_slot: id, grant, expires };
-      state.challenges.push(reservation);
-      state.grants[grant] = { slot: id, retry_after: expires, used: false };
-    }
-    const { pairing_slot: id, challenge, expires } = reservation;
-    if (id === undefined) throw new Error("invalid pairing reservation");
+  if (client !== undefined) admitClient(client);
+  checkNewcomer(peekRegistry(Date.now()), Date.now(), requested);
+  return changeRegistry("newcomer", (state, now) => {
+    checkCapacity(state, true);
+    checkPendingSlots(state);
+    state.signups = checkSignups(state.signups, now);
+    const id = freeSlot(occupied(state), requested);
+    const expires = now + CHALLENGE_TTL;
+    const challenge = randomBytes(32).toString("hex");
+    state.challenges.push({ challenge, origin, pairing_slot: id, expires });
     const query = new URLSearchParams({ origin, slot: String(id), challenge });
     return { slot: id, challenge, expires, url: `loki://pair?${query}` };
   });
 }
 
-export async function issueRegistrationChallenge(raw: unknown, origin: string) {
-  const { pairing_challenge, onboarding_grant, ...identity } = object(raw);
-  const suppliedGrant = onboarding_grant === undefined ? undefined : grantDigest(onboarding_grant);
-  if (suppliedGrant !== undefined) grantedSlot(suppliedGrant);
+export async function issueRegistrationChallenge(raw: unknown, origin: string, client?: string) {
+  const { pairing_challenge, ...identity } = object(raw);
   const e = enrollment(identity);
   publicOrigin(origin);
   const nonce = pairing_challenge === undefined ? undefined : hex(pairing_challenge, 32);
-  return changeRegistry((state, now) => {
+  const seen = peekRegistry(Date.now());
+  if (seen.retired.includes(e.signing_pubkey)) throw new Error("registration identity retired");
+  const registered = seen.access.some((m) => m.signing_pubkey === e.signing_pubkey) || seen.devices.some((d) => d.signing_pubkey === e.signing_pubkey);
+  const pending = seen.challenges.find((c) => c.enrollment?.signing_pubkey === e.signing_pubkey);
+  const resuming = pending !== undefined;
+  if (nonce === undefined && pending) {
+    const generation = seen.devices.find((d) => d.signing_pubkey === e.signing_pubkey)?.generation ?? 0;
+    if (pending.relay && pending.origin === origin && pending.generation === generation && JSON.stringify(pending.enrollment) === JSON.stringify(e)) {
+      return { challenge: pending.challenge, relay_challenge_pubkey: pending.relay.publicKey };
+    }
+    admitResume(e.signing_pubkey);
+  }
+  let charged = false;
+  if (nonce !== undefined) {
+    if (!seen.challenges.some((c) => c.challenge === nonce && !c.enrollment)) throw new Error("unknown, expired or changed pairing challenge");
+  } else if (!registered && !resuming) {
+    if (client !== undefined) admitClient(client);
+    charged = true;
+    checkNewcomer(seen, Date.now(), e.slot, e.signing_pubkey);
+  }
+  const pool: RegistrationPool = nonce === undefined && registered ? "member" : "newcomer";
+  return changeRegistry(pool, (state, now) => {
     let claimed: Challenge | undefined;
     if (nonce !== undefined) {
       claimed = state.challenges.find((c) => c.challenge === nonce && !c.enrollment);
@@ -300,7 +421,6 @@ export async function issueRegistrationChallenge(raw: unknown, origin: string) {
         const challenge = Buffer.concat([prefix, replacementTag(key, prefix, e, origin, generation)]).toString("hex");
         return { challenge, relay_challenge_pubkey: replacementRelay(key, challenge).publicKey, replacement_generation: generation };
       }
-      // Exclude pre-upgrade replacement holds from renewal and capacity accounting.
       state.challenges = challenges.filter((c) => !c.enrollment ||
         replacementGeneration(c.enrollment, state, state.devices.find((d) => d.signing_pubkey === c.enrollment!.signing_pubkey)) === undefined);
       const pending = state.challenges.find((c) => c.enrollment?.signing_pubkey === e.signing_pubkey);
@@ -310,39 +430,33 @@ export async function issueRegistrationChallenge(raw: unknown, origin: string) {
         const moved = old.lokisigner_url !== undefined && e.lokisigner_url !== undefined && old.slot === e.slot
           && old.device_pubkey === e.device_pubkey && old.relay_pubkey === e.relay_pubkey;
         if (claimed || pending.origin !== origin || pending.generation !== boundGeneration || (!same && !moved)) throw new Error("identity already has a pending registration");
-        if (pending.grant) {
-          availableGrant(state, pending.grant);
-          // A native/headless retry can resume its claimed link; direct signup still needs its grant.
-          if (!pending.paired && suppliedGrant !== pending.grant) throw new Error("a valid onboarding grant is required");
-        }
         pending.enrollment = e;
         return { challenge: pending.challenge, relay_challenge_pubkey: pending.relay!.publicKey };
       }
-      if (state.challenges.filter((c) => c.enrollment).length >= MAX_SLOT * 2) throw new Error("too many pending registrations");
-      let grant: string | undefined;
+      const known = new Set([...state.access.map((m) => m.signing_pubkey), ...state.devices.map((d) => d.signing_pubkey)]);
+      if (!known.has(e.signing_pubkey)
+        && state.challenges.filter((c) => c.enrollment && !known.has(c.enrollment.signing_pubkey)).length >= MAX_PENDING_ENROLLMENTS) {
+        throw new Error("too many pending registrations");
+      }
       let reserved: number | undefined;
       const expires = claimed?.expires ?? now + CHALLENGE_TTL;
-      if (!existing && state.access.length >= MAX_SLOT) throw new Error("no free slot (1..16)");
       if (existing) {
         registrationSlot(existing.slot);
       } else if (previous) {
-        // An orphan from the legacy split write already owns this slot and device binding.
         freeSlot(occupied(state, e.signing_pubkey), previous.slot);
+      } else if (claimed) {
+        reserved = freeSlot(occupied(state, e.signing_pubkey), claimed.pairing_slot);
       } else {
-        grant = claimed?.grant ?? suppliedGrant;
-        if (grant === undefined) throw new Error("a valid onboarding grant is required");
-        const { pinned, prior } = availableGrant(state, grant);
-        if (!claimed && prior && now < prior.retry_after) throw new Error("onboarding grant issuance is rate limited");
-        if (state.challenges.some((c) => c.grant === grant)) throw new Error("onboarding grant already has a pending registration");
-        const permitted = pinned ?? claimed?.pairing_slot ?? prior?.slot;
-        const desired = e.slot;
-        if (desired !== undefined && desired !== permitted) throw new Error("slot not authorized by onboarding grant");
-        reserved = freeSlot(occupied(state, e.signing_pubkey), pinned ?? claimed?.pairing_slot ?? desired);
-        state.grants[grant] = { slot: reserved, retry_after: expires, used: false };
+        if (pool === "member") throw new Error("registration changed; request a new challenge");
+        checkCapacity(state, true);
+        checkPendingSlots(state);
+        state.signups = checkSignups(state.signups, now);
+        reserved = freeSlot(occupied(state, e.signing_pubkey), e.slot);
+        if (!charged && client !== undefined) admitClient(client);
       }
       const challenge = randomBytes(32).toString("hex");
       const relay = newRelayChallenge();
-      state.challenges.push({ challenge, origin, enrollment: e, generation: boundGeneration, pairing_slot: reserved, grant, paired: claimed !== undefined || undefined, relay, expires });
+      state.challenges.push({ challenge, origin, enrollment: e, generation: boundGeneration, pairing_slot: reserved, relay, expires });
       return { challenge, relay_challenge_pubkey: relay.publicKey };
     } catch (error) {
       if (claimed && error instanceof Error) return error;
@@ -359,7 +473,16 @@ export async function registerMember(raw: unknown, origin: string): Promise<Memb
   const challenge = hex(rawChallenge, 32);
   const signature = typeof rawSignature === "string" && /^[0-9a-f]{128,144}$/.test(rawSignature) ? Buffer.from(rawSignature, "hex") : null;
   if (!signature) throw new Error("invalid device signature");
-  return changeRegistry((state, now) => {
+  const now = Date.now();
+  const seen = peekRegistry(now);
+  if (!seen.challenges.some((c) => c.challenge === challenge && c.enrollment)) {
+    let next: number | undefined;
+    try { next = replacementGeneration(e, seen, seen.devices.find((d) => d.signing_pubkey === e.signing_pubkey)); } catch { next = undefined; }
+    if (next === undefined || !seen.replacement_key || !replacementChallengeValid(seen.replacement_key, challenge, e, origin, next, now)) {
+      throw new Error("unknown, expired or changed registration challenge");
+    }
+  }
+  return changeRegistry("member", (state, now) => {
     const issued = state.challenges.find((c) => c.challenge === challenge && c.enrollment);
     if (issued) state.challenges = state.challenges.filter((c) => c !== issued);
     try {
@@ -369,10 +492,7 @@ export async function registerMember(raw: unknown, origin: string): Promise<Memb
       let relay = issued?.relay;
       if (next !== undefined) {
         const key = state.replacement_key;
-        const wire = Buffer.from(challenge, "hex");
-        const timestamp = wire.readBigUInt64BE();
-        if (issued || !key || timestamp > BigInt(now) || timestamp <= BigInt(now - CHALLENGE_TTL) ||
-            !timingSafeEqual(wire.subarray(16), replacementTag(key, wire.subarray(0, 16), e, origin, next))) {
+        if (issued || !key || !replacementChallengeValid(key, challenge, e, origin, next, now)) {
           throw new Error("unknown, expired or changed registration challenge");
         }
         if (replacement_authorization === undefined) throw new Error("replacement authorization is required");
@@ -388,18 +508,17 @@ export async function registerMember(raw: unknown, origin: string): Promise<Memb
       if (!verify("sha256", bytes, key, signature) && !(signature.length === 64 && verify("sha256", bytes, { key, dsaEncoding: "ieee-p1363" }, signature))) throw new Error("device signature does not verify");
       if (!relay || !verifyRelayProof(relay.privateKey, hex(relay_proof, 32), origin, e.signing_pubkey, e.relay_pubkey, challenge)) throw new Error("relay proof does not verify");
       if (state.access.some((m) => m.signing_pubkey !== e.signing_pubkey && m.relay_pubkey === e.relay_pubkey)) throw new Error("relay key already registered");
-      if (!existing && state.access.length >= MAX_SLOT) throw new Error("no free slot (1..16)");
       let id: number;
       if (existing) {
         id = registrationSlot(existing.slot);
       } else if (previous) {
         id = freeSlot(occupied(state, e.signing_pubkey), previous.slot);
       } else {
-        if (!issued?.grant || issued.pairing_slot === undefined) throw new Error("a valid onboarding grant is required");
-        const { pinned, prior } = availableGrant(state, issued.grant);
-        if (!prior || prior.slot !== issued.pairing_slot || (pinned !== undefined && pinned !== prior.slot)) throw new Error("slot not authorized by onboarding grant");
+        if (!issued || issued.pairing_slot === undefined) throw new Error("unknown, expired or changed registration challenge");
+        checkCapacity(state, false);
+        state.signups = checkSignups(state.signups, now);
         id = freeSlot(occupied(state, e.signing_pubkey), issued.pairing_slot);
-        prior.used = true;
+        state.signups.push(now);
       }
       const member: Member = { slot: id, signing_pubkey: e.signing_pubkey, relay_pubkey: e.relay_pubkey, advertise_url: e.advertise_url, ...lokiSignerField(e.lokisigner_url) };
       if (!previous || next !== undefined) {
@@ -416,7 +535,6 @@ export async function registerMember(raw: unknown, origin: string): Promise<Memb
   });
 }
 
-/** Limit the stream, including chunked requests, before JSON parsing. */
 export async function readRegistrationBody(req: Request): Promise<unknown> {
   const reader = req.body?.getReader();
   if (!reader) throw new Error("missing registration body");
