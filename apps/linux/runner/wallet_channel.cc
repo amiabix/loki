@@ -1109,6 +1109,33 @@ void handle(FlMethodChannel *, FlMethodCall *raw, gpointer) {
     cancel_prompt();
     if (file_picker)
       gtk_dialog_response(file_picker, GTK_RESPONSE_CANCEL);
+  } else if (method == "discardPendingProfile") {
+    if (running || closing || active_prompt || file_picker || workers) {
+      fail(call, "Finish the current signer operation first.", "409");
+      return;
+    }
+    auto state = reply(loki_member_app_profile(base_launch.c_str(), 0));
+    if (text(state.get(), "profile") != "profile" ||
+        !flag(state.get(), "pairing_pending")) {
+      fail(call, "Could not set this profile aside.");
+      return;
+    }
+    if (!check("Remove this unfinished setup?",
+               "Your coordinator never finished adding this device, so this "
+               "profile has no recovery words or vaults yet.\n\nNothing is "
+               "deleted. Loki renames the local data folder and goes back to "
+               "the start. Then connect again with your coordinator address.",
+               "Remove and connect again")) {
+      fail(call, kCancelled, "499");
+      return;
+    }
+    auto result = reply(loki_member_app_profile(base_launch.c_str(), 2));
+    if (text(result.get(), "profile") == "fresh")
+      ok(call);
+    else
+      fail(call, "Could not set this profile aside.");
+  } else if (method == "recoverWalletKey") {
+    fail(call, "Not available on Linux.");
   } else if (method == "pair" || method == "unlock" ||
              (method == "restore" && !ready)) {
     if (running || closing || active_prompt || file_picker || workers) {
