@@ -65,7 +65,8 @@ struct Prompt {
 Prompt *active_prompt;
 std::string base_launch, notice;
 Call starting, locking;
-bool running = false, ready = false, closing = false, cleaned = false;
+bool running = false, ready = false, closing = false, cleaned = false,
+     registration_notice = false;
 unsigned workers = 0, generation = 0;
 
 // Always queue work on GTK's thread, even if the main context is momentarily
@@ -204,21 +205,21 @@ void style_prompts(bool dark) {
       border-radius: 16px;
       padding: 18px;
       color: @loki_ink;
-      font: 13px Inter, sans-serif;
+      font: 13px "IBM Plex Sans", sans-serif;
     }
     .loki-prompt viewport { background: transparent; }
     .loki-prompt .loki-kicker {
       color: @loki_mint;
-      font: 9px "Martian Mono", monospace;
+      font: 9px "IBM Plex Mono", monospace;
       letter-spacing: 1.4px;
     }
-    .loki-prompt .loki-title { font: 600 31px Inter, sans-serif; }
+    .loki-prompt .loki-title { font: 600 31px "IBM Plex Sans", sans-serif; }
     .loki-prompt .loki-value {
       background-color: @loki_secondary;
       border: 1px solid @loki_stroke;
       border-radius: 10px;
       padding: 10px 12px;
-      font: 11px "Martian Mono", monospace;
+      font: 11px "IBM Plex Mono", monospace;
     }
     .loki-prompt .loki-field-label { color: @loki_muted; font-size: 12px; }
     .loki-prompt entry, .loki-prompt button {
@@ -537,9 +538,54 @@ int notify(const char *kind, const char *message) {
           prompt("Save your 24 recovery words", "I saved my words", nullptr);
       if (!d)
         return 0;
-      label(d, "Write these down privately. Keep them separate from the "
-               "encrypted backup. Do not record this screen.");
-      label(d, message);
+      label(d, "Write all 24 words down privately, in their numbered order. "
+               "Keep them separate from the encrypted backup. Do not record "
+               "this screen.");
+      g_auto(GStrv) words = g_strsplit(message, " ", -1);
+      Secret numbered;
+      numbered.bytes.reserve(strlen(message) * 2 + 128); // Never reallocate.
+      for (int i = 0; words[i]; ++i) {
+        g_autofree char *line = g_strdup_printf("%02d %s\n", i + 1, words[i]);
+        numbered.bytes.insert(numbered.bytes.end(), line, line + strlen(line));
+        explicit_bzero(line, strlen(line));
+        explicit_bzero(words[i], strlen(words[i]));
+      }
+      if (numbered.bytes.empty())
+        numbered.bytes.push_back('\0');
+      else
+        numbered.bytes.back() = '\0'; // Drop the last newline.
+      label(d, numbered.bytes.data(), true);
+      // Copy without closing the prompt; clear our copy after 60 s.
+      auto *copy = gtk_button_new_with_label("Copy words");
+      g_object_set_data_full(
+          G_OBJECT(copy), "words", g_strdup(numbered.bytes.data()),
+          +[](gpointer data) {
+            explicit_bzero(data, strlen(static_cast<char *>(data)));
+            g_free(data);
+          });
+      g_signal_connect(copy, "clicked",
+                       G_CALLBACK(+[](GtkWidget *button, gpointer) {
+                         auto *board =
+                             gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+                         gtk_clipboard_set_text(
+                             board,
+                             static_cast<char *>(g_object_get_data(
+                                 G_OBJECT(button), "words")),
+                             -1);
+                         // Clears only while this app still owns the
+                         // clipboard. ponytail: also clears a later copy made
+                         // inside Loki itself within the 60 s.
+                         g_timeout_add_seconds(
+                             60,
+                             [](gpointer board) -> gboolean {
+                               gtk_clipboard_clear(GTK_CLIPBOARD(board));
+                               return G_SOURCE_REMOVE;
+                             },
+                             board);
+                       }),
+                       nullptr);
+      gtk_box_pack_start(d->actions, copy, FALSE, FALSE, 0);
+      gtk_box_reorder_child(d->actions, copy, 0);
       const bool saved = show(d) == GTK_RESPONSE_ACCEPT;
       dismiss(d);
       return saved ? 1 : 0;
@@ -584,9 +630,15 @@ int notify(const char *kind, const char *message) {
   } else if (type == "registration-warning" ||
              type == "payment-fee-unverified") {
     post([type, copy = std::string(message)] {
+      registration_notice = type == "registration-warning";
       notice = type == "payment-fee-unverified"
                    ? "The signer could not verify the fee. No share was signed."
                    : copy;
+    });
+  } else if (type == "registration-ok") {
+    post([] {
+      if (std::exchange(registration_notice, false))
+        notice.clear();
     });
   }
   return 0;
@@ -646,7 +698,13 @@ int roster(const char *summary) {
   return on_ui([summary] {
     auto data = decode(summary);
     const auto code = text(data.get(), "roster_code");
-    if (!ready || code.empty() || text(data.get(), "network") != "testnet")
+    const auto threshold = number(data.get(), "threshold");
+    bool valid = code.size() == 29;
+    for (size_t i = 0; valid && i < code.size(); ++i)
+      valid = i % 5 == 4 ? code[i] == ' ' : g_ascii_isdigit(code[i]);
+    if (!ready || !valid || text(data.get(), "network") != "testnet" ||
+        number(data.get(), "member") <= 0 || threshold <= 0 ||
+        number(data.get(), "members") < threshold)
       return 0;
     auto *d = prompt("Compare vault roster codes", "Codes match");
     if (!d)
@@ -662,7 +720,23 @@ int roster(const char *summary) {
                  std::to_string(number(data.get(), "threshold")) + " of " +
                  std::to_string(number(data.get(), "members")));
     label(d, code, true);
+    // Give up after 10 minutes, like macOS.
+    struct Timeout {
+      Prompt *prompt;
+      guint id;
+    } timeout{d, 0};
+    timeout.id = g_timeout_add_seconds(
+        600,
+        [](gpointer data) -> gboolean {
+          auto *timeout = static_cast<Timeout *>(data);
+          timeout->id = 0;
+          timeout->prompt->finish(GTK_RESPONSE_CANCEL);
+          return G_SOURCE_REMOVE;
+        },
+        &timeout);
     const auto answer = show(d);
+    if (timeout.id)
+      g_source_remove(timeout.id);
     dismiss(d);
     return answer == GTK_RESPONSE_ACCEPT   ? 1
            : answer == GTK_RESPONSE_REJECT ? 2
@@ -1127,6 +1201,10 @@ void handle(FlMethodChannel *, FlMethodCall *raw, gpointer) {
     }
     fl_value_set_string_take(profile.get(), "running",
                              fl_value_new_bool(ready));
+    const auto slot = number(profile.get(), "slot");
+    gtk_window_set_title(
+        window,
+        slot >= 0 ? ("Loki — Member " + std::to_string(slot)).c_str() : "Loki");
     ok(call, profile.get());
   } else if (method == "nativePromptActive") {
     g_autoptr(FlValue) value = fl_value_new_bool(active_prompt != nullptr);
