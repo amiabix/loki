@@ -1,0 +1,14 @@
+<!doctype html><meta charset=utf8><title>frostd browser transport</title>
+<body style="font:14px system-ui;margin:2rem"><h3>Browser → TLS frostd transport check</h3>
+<pre id=out style="background:#111;color:#0f0;padding:1rem;white-space:pre-wrap"></pre>
+<script type=module>
+import init,{FrostdClient} from "./pkg/loki_wasm_transport.js";
+const out=document.getElementById("out"), log=m=>out.textContent+=m+"\n";
+try{
+  await init(); log("wasm-transport loaded");
+  const c=new FrostdClient("https://plastic-transition-speak-selections.trycloudflare.com","a03b44b8e7dff28a105734e35492fe5fe8e46a8e4ee7b7cbe20c43561a19f76a","035592bf41815bec0cbd59a25f7e5e7adf462a9a085e83daf92febb648ebba7a");
+  log("constructed client");
+  await c.login(); log("LOGIN OK (challenge -> XEdDSA -> bearer token, over TLS+CORS)");
+  const s=await c.list_sessions(); log("list_sessions = "+JSON.stringify(s));
+}catch(e){ log("ERR "+(e&&e.message||e)); }
+</script></body>

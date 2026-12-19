@@ -1,0 +1,20 @@
+<!doctype html><meta charset=utf8><title>browser DKG join</title>
+<body style="font:13px system-ui;margin:1.5rem;max-width:760px">
+<h3>Browser member — join vault DKG (slot 2) — birth_height from creator</h3>
+<button id=go>Unlock/Create signer + Join vault</button>
+<pre id=out style="background:#111;color:#0f0;padding:1rem;white-space:pre-wrap;word-break:break-all"></pre>
+<script type=module>
+import { createSignerClient } from "./signer-client.js";
+const out=document.getElementById("out"), log=m=>{out.textContent+=m+"\n";console.log(m)};
+const s=createSignerClient("./signer-worker.js");
+document.getElementById("go").onclick=async()=>{ try{
+  const have=await s.hasSigner();
+  const p= have ? await s.unlock({method:"passphrase",passphrase:"browser-pass-1"})
+                : await s.createSigner({method:"passphrase",name:"Browser",passphrase:"browser-pass-1"});
+  log((have?"unlocked":"created")+" signer = "+JSON.stringify(p));
+  log("joining vault (enroll → roster → agree → session[+birth_height] → DKG)…");
+  const r=await s.join({ invite:"eyJ2YXVsdCI6ImRiZDA5MjVjYzZjMWNmZDRhMTY3ZmQzY2QwMDcyZDI1YWMyZTM2NGVkYzI3MTcwMWY2NGU0ZTdkNjE2YTczNmYiLCJzbG90IjoyLCJjcmVhdG9yX2Jhc2VfdXJsIjoiaHR0cHM6Ly90cmFja2VkLWNvYXN0LWdpZnRzLWtlZXAudHJ5Y2xvdWRmbGFyZS5jb20iLCJ0b2tlbiI6IkNrd1lUcE1wVmR4b3d2ZXdmMnZFZG1sODVQQ0xKVFBoc1BQNmE2OHJCbU0iLCJtZW1iZXJzIjozLCJ0aHJlc2hvbGQiOjIsIm5hbWUiOiJCcm93c2VyREtHIn0",
+    transportUrl:"/wasm-transport/pkg/loki_wasm_transport.js", frostdUrl:"https://plastic-transition-speak-selections.trycloudflare.com" });
+  log("JOIN RESULT = "+JSON.stringify(r));
+}catch(e){ log("ERR "+(e&&e.message||e)); } };
+</script></body>
