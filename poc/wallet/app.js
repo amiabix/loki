@@ -1,7 +1,21 @@
 'use strict';
 const token = location.hash.slice(1);
 const $ = (id) => document.getElementById(id);
-let selectedVault = null;
+/* Which vault is open survives a reload. Setup takes minutes and spans three
+   people; refreshing the page mid-step used to drop the member back to the
+   vault list. Session storage, not local: closing the tab ends it. */
+const OPEN_VAULT = 'loki-open-vault';
+const openVault = {
+  read() { try { return sessionStorage.getItem(OPEN_VAULT); } catch { return null; } },
+  write(value) {
+    try {
+      if (value) sessionStorage.setItem(OPEN_VAULT, value);
+      else sessionStorage.removeItem(OPEN_VAULT);
+    } catch { /* a lost place on reload is not worth failing over */ }
+  },
+};
+
+let selectedVault = openVault.read();
 let linkChallenge = null;
 let memberSlot = null;
 let renderedPaymentVault = null;
@@ -14,6 +28,7 @@ const paymentActivity = new Map();
 
 function selectVault(vault) {
   selectedVault = vault;
+  openVault.write(vault);
   linkChallenge = null;
   memberSlot = null;
   renderedPaymentVault = null;
@@ -537,7 +552,7 @@ const steps = {
   waiting_for_members: ['Setup · step 2 of 6', 'Waiting for the other members'],
   compare_roster: ['Setup · step 3 of 6', 'Compare the roster fingerprint'],
   creating_keys: ['Setup · step 4 of 6', 'Creating the group keys'],
-  back_up: ['Setup · step 5 of 6', 'Save your words and first card'],
+  back_up: ['Setup · step 5 of 6', 'Write down your recovery words'],
   waiting_for_backups: ['Setup · step 5 of 6', 'Waiting for the other members to check their cards'],
   final_backup: ['Setup · step 6 of 6', 'Save your final recovery card'],
   active: ['', 'Receive and pay'],
@@ -573,12 +588,44 @@ function rosterList(state) {
   list.hidden = !(state.confirmations || []).length;
 }
 
+/* ── final backups across the vault ─────────────────────────────────────────
+   Each app can only report its own card. Shown so a member can see who is
+   outstanding; never phrased as a guarantee, because the courier is untrusted
+   and a checked card can still be lost afterwards. */
+
+function backupList(state) {
+  const list = $('backup-list');
+  list.replaceChildren();
+  for (const entry of state.backups || []) {
+    const row = document.createElement('div');
+    row.className = `roster-row ${entry.reported ? 'agreed' : 'waiting'}`;
+    const who = document.createElement('strong');
+    who.textContent = entry.slot === state.slot ? `Member ${entry.slot} · you` : `Member ${entry.slot}`;
+    const said = document.createElement('span');
+    said.textContent = entry.reported
+      ? 'reported a checked final card'
+      : 'has not reported a final card yet';
+    row.append(who, said);
+    list.append(row);
+  }
+  $('backup-status').hidden = !(state.backups || []).length;
+}
+
 async function refresh() {
   try {
-    const state = await api('status' + (selectedVault ? `?vault=${encodeURIComponent(selectedVault)}` : ''));
+    let state;
+    try {
+      state = await api('status' + (selectedVault ? `?vault=${encodeURIComponent(selectedVault)}` : ''));
+    } catch (error) {
+      /* the remembered vault is gone, or belongs to a profile that is not open:
+         forget it and show the list rather than stranding on an error */
+      if (!selectedVault) throw error;
+      selectVault(null);
+      state = await api('status');
+    }
     if ((state.phase === 'new_profile' || state.phase === 'locked') && selectedVault) selectVault(null);
     paymentsLive = false;
-    for (const id of ['new-profile', 'locked', 'home', 'invites', 'connect-account', 'setup', 'backup', 'waiting', 'final-backup', 'active']) $(id).hidden = true;
+    for (const id of ['new-profile', 'locked', 'home', 'invites', 'connect-account', 'setup', 'backup', 'waiting', 'final-backup', 'backup-status', 'active']) $(id).hidden = true;
     const inVault = !!selectedVault;
     $('back').hidden = !inVault;
     $('lock').hidden = !state.profile && state.phase !== 'home';
@@ -623,6 +670,7 @@ async function refresh() {
       else if (state.phase === 'waiting_for_backups') $('waiting').hidden = false;
       else if (state.phase === 'final_backup') {
         $('final-backup').hidden = false;
+        backupList(state);
         $('make-final-backup').hidden = !!state.final_card_created;
         $('download-final').hidden = !state.final_card_created;
         $('final-words-fallback').hidden = !state.final_card_needs_words;
@@ -630,6 +678,7 @@ async function refresh() {
       }
       else if (state.phase === 'active') {
         $('active').hidden = false;
+        backupList(state);
         memberSlot = state.slot;
         const paymentAvailable = state.total_members === 3;
         $('payment-unavailable').hidden = paymentAvailable;
@@ -695,7 +744,7 @@ action('make-backup', async () => {
   const result = await api('backup', {vault: selectedVault});
   $('words').textContent = result.words;
   $('backup-made').hidden = false;
-  message('Save the words and first card separately, then load the card back below. A final card follows after the group checks its backups.');
+  message('Write down these words, then enter them below to check your copy. The final recovery card follows after the other members finish.');
 });
 async function downloadCard(path, filename) {
   try {
@@ -708,14 +757,13 @@ async function downloadCard(path, filename) {
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   } catch (error) { message(error.message, true); }
 }
-$('download').addEventListener('click', () => downloadCard('card', 'loki-provisional.card'));
 $('download-final').addEventListener('click', () => downloadCard('final-card', 'loki-vault.card'));
 action('check-backup', async (form) => {
   const value = fields(form);
-  await api('verify', {vault: selectedVault, words: value.words, card: await cardBase64(value.card)});
+  await api('verify', {vault: selectedVault, words: value.words});
   $('words').textContent = '';
   $('backup-made').hidden = true;
-  message('Your first card checked. Waiting for the other members before you save the final card.');
+  message('Your words match this vault. Waiting for the other members before you save the final card.');
 });
 action('activate', async () => {
   await api('activate', {vault: selectedVault});

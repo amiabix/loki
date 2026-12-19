@@ -493,12 +493,17 @@ class MemberWalletTest(unittest.TestCase):
                 self.assertEqual(wallet.status(vault)["phase"], "back_up")
 
             saved_words = []
-            for wallet in wallets:
+            for index, wallet in enumerate(wallets):
                 words = wallet.backup(vault)["words"]
                 saved_words.append(words)
                 card = (wallet.data / "vaults" / vault / "card" / "vault.card").read_bytes()
-                self.assertEqual(wallet.verify(vault, words, base64.b64encode(card).decode()),
-                                 {"verified": True})
+                if index == 0:
+                    with self.assertRaises(ValueError):
+                        wallet.verify(vault, "wrong words")
+                    self.assertEqual(wallet.verify(vault, words), {"verified": True})
+                else:
+                    self.assertEqual(wallet.verify(vault, words, base64.b64encode(card).decode()),
+                                     {"verified": True})
             for wallet in wallets:
                 wallet.activate(vault)
                 self.assertEqual(wallet.status(vault)["phase"], "final_backup")
@@ -653,6 +658,37 @@ class MemberWalletTest(unittest.TestCase):
             (folder / "confirm-2.json").write_text("not json")
             self.assertEqual(wallet.confirmations(vault, mine)[1],
                              {"slot": 2, "confirmed": False, "matches": False, "at": None})
+
+    def test_backup_reports_are_published_and_never_claim_more(self):
+        """A member's app reports its own final card; it cannot see another's.
+
+        The report exists so an app can say who is outstanding. It is a claim
+        from a shared courier, so the test pins what it does NOT establish: a
+        report is present or absent, and nothing about it is verified here."""
+        with tempfile.TemporaryDirectory(prefix="loki-backups-") as temp:
+            root = Path(temp)
+            exchange = root / "exchange"
+            wallet = Wallet(root / "member", exchange)
+            self.addCleanup(wallet.close)
+            vault = "b" * 64
+            folder = exchange / vault
+            folder.mkdir(mode=0o700, parents=True)
+            (folder / "draft.json").write_text(json.dumps({"vault": vault, "members": 3}))
+
+            self.assertEqual([r["reported"] for r in wallet.backup_reports(vault)],
+                             [False, False, False])
+
+            (folder / "backup-2.json").write_text(json.dumps({"slot": 2, "at": 1700000000}))
+            reports = wallet.backup_reports(vault)
+            self.assertEqual([r["reported"] for r in reports], [False, True, False])
+            self.assertEqual(reports[1]["at"], 1700000000)
+
+            # an unreadable report still counts as present: the file is the
+            # claim, and dropping it would silently under-report
+            (folder / "backup-3.json").write_text("not json")
+            reports = wallet.backup_reports(vault)
+            self.assertEqual([r["reported"] for r in reports], [False, True, True])
+            self.assertIsNone(reports[2]["at"])
 
     def test_rejects_exchange_inside_private_root(self):
         with tempfile.TemporaryDirectory() as temp:

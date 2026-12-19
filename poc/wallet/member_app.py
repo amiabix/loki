@@ -838,11 +838,16 @@ class Wallet:
         words = self.command("backup-create", member_dir, "@pass", card)
         return {"words": words}
 
-    def verify(self, vault, words, card_bytes):
+    def verify(self, vault, words, card_bytes=None):
         member_dir, _ = self.vault_dir(vault)
-        if not isinstance(words, str) or not isinstance(card_bytes, str):
-            raise ValueError("Load the words and saved card")
-        raw = base64.b64decode(card_bytes, validate=True)
+        if not isinstance(words, str):
+            raise ValueError("Enter the 24 words you wrote down")
+        if card_bytes is None:
+            raw = (member_dir / "card" / "vault.card").read_bytes()
+        else:
+            if not isinstance(card_bytes, str):
+                raise ValueError("Invalid backup card")
+            raw = base64.b64decode(card_bytes, validate=True)
         if len(raw) > 64 * 1024 or not raw.startswith(b"LOKISEAL\x01"):
             raise ValueError("Invalid backup card")
         with tempfile.TemporaryDirectory(prefix=".check-", dir=member_dir) as temp:
@@ -894,7 +899,35 @@ class Wallet:
         marker = member_dir / "final-backup-checked"
         if not marker.exists():
             write_new(marker, b"checked\n")
+        # Tell the other members this one reports a checked final card. It holds
+        # no backup material and proves nothing — the courier is untrusted and a
+        # member could check a card and still lose it — but without it no app
+        # can say anything at all about anyone else's backup.
+        _, local = self.vault_dir(vault)
+        write_replace(self.exchange_vault(vault) / f"backup-{local['slot']}.json",
+                      json.dumps({"slot": local["slot"], "at": int(time.time())}).encode())
         return {"verified": True}
+
+    def backup_reports(self, vault):
+        """What each member's app reported about its own final card. Claims from
+        a shared courier, never evidence: this app cannot see another member's
+        card, and a checked card can still be lost afterwards."""
+        folder = self.exchange_vault(vault)
+        try:
+            total = int(read_json(folder / "draft.json").get("members", 3))
+        except (OSError, ValueError):
+            total = 3
+        reports = []
+        for slot in range(1, total + 1):
+            path = folder / f"backup-{slot}.json"
+            at = None
+            if path.exists():
+                try:
+                    at = read_json(path).get("at")
+                except (ValueError, OSError):
+                    at = None
+            reports.append({"slot": slot, "reported": path.exists(), "at": at})
+        return reports
 
     def restore_vault(self, name, words, card_bytes):
         profile = self.require_profile()
@@ -1340,6 +1373,11 @@ class Wallet:
             state["phase"] = "active" if (member_dir / "final-backup-checked").is_file() else "final_backup"
             state["final_card_created"] = (member_dir / "final-card" / "vault.card").is_file()
             state["final_card_needs_words"] = not (member_dir / "secrets" / "backup-words.sealed").is_file()
+            # what every member's app reported about its own final card
+            try:
+                state["backups"] = self.backup_reports(vault)
+            except (OSError, ValueError):
+                state["backups"] = []
         if self.setup_errors.get(vault):
             state["phase"] = "stopped"
         return state

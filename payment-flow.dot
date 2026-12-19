@@ -1,0 +1,61 @@
+digraph LokiPayment {
+  graph [rankdir=TB, compound=true, splines=polyline, nodesep=0.45, ranksep=0.52, pad=0.25, bgcolor="white", fontname="Helvetica", fontsize=18, label="Loki 2-of-3 payment: Alice proposes, Bob + Carol sign", labelloc=t];
+  node [shape=box, style="filled", color="#6f8798", fillcolor="white", fontname="Helvetica", fontsize=11, margin="0.17,0.11"];
+  edge [color="#36576c", penwidth=1.5, arrowsize=0.7, fontname="Helvetica", fontsize=10];
+
+  subgraph cluster_offchain {
+    label="OFF CHAIN: member devices and encrypted relay mailboxes";
+    color="#9cb7c7"; style="rounded";
+
+    a1 [fillcolor="#e4f2ea", label="1  ALICE — prepare payment\nScan vault notes at current height. Choose inputs.\nFix recipient, amount, memo, fee, vault change, expiry.\nHash exact intent → payment ID; new random attempt ID."];
+    a2 [fillcolor="#e4f2ea", label="2  ALICE — publish proposal [TARGET]\nSign and encrypt one intent copy for each member.\nCurrent main instead copies payment.json into each work dir."];
+    r1 [fillcolor="#e0f1f8", label="3  RELAYS — store and deliver proposal\nOpaque per-recipient ciphertext + signed Stored receipts.\nRecipient polls, authenticates sender, persists, returns Received ack.\nStored ≠ Received ≠ human approval."];
+
+    b1 [fillcolor="#e4f2ea", label="4a  BOB — check intent; make nonce\nCheck vault, proposer, effects, payment/attempt IDs.\nGenerate secret one-use FROST nonces locally.\nSend PUBLIC commitments only; seal local nonce state."];
+    c1 [fillcolor="#e4f2ea", label="4b  CAROL — check intent; make nonce\nSame checks on her own device.\nGenerate independent secret one-use nonces.\nSend PUBLIC commitments only; seal local nonce state."];
+    r2 [fillcolor="#e0f1f8", label="5  RELAYS — exchange commitments\nDeliver authenticated encrypted envelopes.\nRelay never receives secret nonce or share plaintext."];
+
+    b2 [fillcolor="#e4f2ea", label="6  BOB — build candidate PCZT\nUse fixed intent + both commitment sets.\nBuild exact unsigned effects and FROST signing package.\nCurrent harness preselects pair; product should allow any eligible two."];
+    r3 [fillcolor="#e0f1f8", label="7  PACKAGE DISTRIBUTION\nBob saves his exact package locally.\nRelays carry encrypted copies to Carol and Alice (finisher)."];
+
+    b3 [fillcolor="#e4f2ea", label="8a  BOB — independently review\nRecompute sighash; check recipient, amount, memo, fee,\nchange, inputs, expiry, commitments, vault, candidate hash.\nDisplay verified facts; require Bob's explicit approval."];
+    c3 [fillcolor="#e4f2ea", label="8b  CAROL — independently review\nPerform the same checks against her own intent and share.\nDisplay verified facts; require Carol's explicit approval.\nBob's approval cannot approve for Carol."];
+
+    rb [fillcolor="#e0f1f8", label="9a  TWO PINNED RELAYS — Bob's nonce claim\nFirst write of nonce ID + encrypted exact-package record.\nEach returns fresh signed receipt; duplicate is rejected."];
+    rc [fillcolor="#e0f1f8", label="9b  TWO PINNED RELAYS — Carol's nonce claim\nIndependent first write for Carol's nonce IDs.\nEach returns fresh signed receipt; duplicate is rejected."];
+    b4 [fillcolor="#e4f2ea", label="10a  BOB — consume nonce; sign\nVerify both first-write receipts. Persist decision.\nRemove local nonces; compute Bob's signature shares."];
+    c4 [fillcolor="#e4f2ea", label="10b  CAROL — consume nonce; sign\nVerify both first-write receipts. Persist decision.\nRemove local nonces; compute Carol's signature shares."];
+    r4 [fillcolor="#e0f1f8", label="11  RELAYS — deliver shares\nBob and Carol each encrypt shares for peer + finisher.\nRelay stores ciphertext; Alice receives both exact sets.\nDrop/delay/replay can stop progress, not create a valid share."];
+
+    a3 [fillcolor="#e4f2ea", label="12  ALICE — aggregate and finalize\nOpen candidate from step 7; authenticate both share sets.\nVerify against exact package; aggregate spend signatures.\nScan current anchor/witnesses; add proof; recheck signed effects."];
+    abort [shape=note, color="#a54846", fillcolor="#fbe8e6", label="AT ANY FAILED CHECK: STOP\nBad identity, changed effects, refused review,\nmissing or reused nonce claim, invalid share,\nmissing note, or expired transaction.\nRetry only with a fresh signing attempt."];
+
+    a1 -> a2 -> r1;
+    r1 -> b1; r1 -> c1;
+    {rank=same; b1; c1;}
+    b1 -> c1 [style=invis];
+    b1 -> r2; c1 -> r2;
+    r2 -> b2 -> r3;
+    r3 -> b3 [label="saved locally"];
+    r3 -> c3 [label="delivered"];
+    {rank=same; b3; c3;}
+    b3 -> c3 [style=invis];
+    b3 -> rb -> b4; c3 -> rc -> c4;
+    {rank=same; rb; rc;}
+    rb -> rc [style=invis];
+    {rank=same; b4; c4;}
+    b4 -> c4 [style=invis];
+    b4 -> r4; c4 -> r4;
+    r4 -> a3;
+  }
+
+  subgraph cluster_chain {
+    label="ON CHAIN: only the completed Zcash transaction";
+    color="#c89118"; style="rounded";
+    tx [fillcolor="#fff0bd", color="#ad7a17", label="13  ALICE broadcasts ONE final v6 transaction\nShielded spends + outputs, encrypted recipient memo,\nnullifiers, aggregate spend signatures, proof, nExpiryHeight.\nNO Loki roster, individual approvals, or relay transcript."];
+    mined [fillcolor="#fff0bd", color="#ad7a17", label="14  ZCASH nodes verify; block includes transaction\nConsensus checks transaction validity and expiry.\nEach member's chain scan observes confirmation; reorg rolls it back."];
+    tx -> mined;
+  }
+
+  a3 -> tx [color="#ad7a17", penwidth=2.5, label="the chain boundary", ltail=cluster_offchain, lhead=cluster_chain];
+}

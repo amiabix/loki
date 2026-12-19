@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Loki detailed payment flowchart</title>
+  <style>
+    body { margin: 0; padding: 16px; background: white; color: #17324b; font: 16px/1.4 Arial, sans-serif; }
+    header { max-width: 1100px; margin: 0 auto 16px; }
+    h1 { font-size: 22px; margin: 0 0 5px; }
+    p { margin: 0 0 8px; }
+    a { color: #075e8e; margin-right: 16px; }
+    .diagram { max-width: 1300px; margin: auto; overflow: auto; border: 1px solid #b8c8d3; }
+    img { display: block; width: 100%; min-width: 850px; height: auto; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Loki payment flowchart</h1>
+    <p>Alice proposes, Bob and Carol sign, relays deliver, and Zcash settles. Each box lists the message or check at that step.</p>
+    <a href="payment-flow.svg">Open zoomable SVG</a><a href="payment-flow.png">Open PNG</a><a href="payment-flow.dot">Diagram source</a>
+  </header>
+  <div class="diagram"><img src="payment-flow.svg" alt="Detailed Loki payment flowchart from Alice's intent through Bob and Carol's FROST signing, encrypted relays, final transaction broadcast, and Zcash confirmation."></div>
+</body>
+</html>
