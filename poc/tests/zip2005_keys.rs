@@ -25,6 +25,15 @@ fn frost_viewing_key_keeps_the_zip2005_nullifier_key_but_changes_rivk() {
         frost.address_at(0u64, orchard::keys::Scope::External),
         ordinary.address_at(0u64, orchard::keys::Scope::External)
     );
+    // Raw receiver independently derived by upstream orchard 0.16.0 (tag 8190e4d9).
+    assert_eq!(
+        hex::encode(
+            frost
+                .address_at(0u64, orchard::keys::Scope::External)
+                .to_raw_address_bytes()
+        ),
+        "26f3b55913d4f5517979ab0b8f2163b65c59166834d527fdae4c760a5906ba1e53a4b56e8c2f1e4991f929"
+    );
 }
 
 #[test]
@@ -44,5 +53,12 @@ fn frost_viewing_key_matches_second_independent_vector() {
             "415e752227cb69652e2afa94816f630dcec1acdf3c3fb02e1e6b046e12a43111",
             "f614d417e6b2f1643c49a974d0c16062cf5c4c724d7ec921e08c6edaf5d38508"
         )
+    );
+    assert_eq!(
+        hex::encode(
+            fvk.address_at(0u64, orchard::keys::Scope::External)
+                .to_raw_address_bytes()
+        ),
+        "04792b0857c4ee8bdeda1d7b81173947f8be44ae3e3788ca846107ae99baceeb717e2406e5381e3119ce0a"
     );
 }

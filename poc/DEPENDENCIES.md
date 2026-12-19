@@ -216,12 +216,13 @@ explicit canonicality check on both sides. The current seed flow retains explici
 
 ## B1 — ZIP 2005 `use_qsk` derivation: **local implementation, not yet a G1 pass**
 
-9 October update: `src/zip2005.rs` implements the current proposed derivation for
-separate-member regtest setup. Its FVK bytes match an independently calculated
-Python `hashlib`/`blake3` vector. Orchard still has no upstream API, the implementation
-has no independent security review, and no payment from this derived FVK has been
-mined. The compile probe below now records the **upstream API gap**, not the absence
-of a local implementation. Public testnet and custody use remain blocked.
+12 October update: `src/zip2005.rs` implements the current proposed derivation for
+separate-member regtest setup. Its FVK bytes match independently calculated
+Python `hashlib`/`blake3` vectors. A payment from the derived FVK has been mined
+on regtest (see `SIGNING-SESSION.md`). Orchard still has no upstream ZIP 2005 API,
+and the derivation and backup flow have not had upstream cryptographic review.
+The compile probe below records the **upstream API gap**, not the absence of a
+local implementation. Public testnet and custody use remain blocked.
 
 The brief requires an FVK from a DKG-derived `ak` plus the ZIP 2005 `use_qsk = true`
 derivation, and states that a pre-ZIP-2005 method alone is **not a pass**.
